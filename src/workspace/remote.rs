@@ -31,6 +31,8 @@ const MAX_BLOCKS: usize = 300;
 const MAX_OUTPUT: usize = 3000;
 /// The longest message a phone may send.
 const MAX_TEXT: usize = 100_000;
+/// Where a phone puts a file in its message's text (the object replacement character).
+const PLACED: char = '\u{FFFC}';
 const WIDTH: f32 = 300.;
 /// The popover's anchor on the rail.
 pub(super) const ANCHOR: &str = "remote";
@@ -234,16 +236,22 @@ enum Request {
         #[serde(default)]
         skip: bool,
     },
+    /// Put a project just above `before`, or last; by key. Chats stay first.
+    MoveProject {
+        project: String,
+        #[serde(default)]
+        before: Option<String>,
+    },
     Ping,
 }
 
 /// A file the phone sent ahead of a message, by the token it was given back,
 /// and the name it had there.
 #[derive(Deserialize)]
-struct SentFile {
+pub(super) struct SentFile {
     #[serde(rename = "ref")]
-    token: String,
-    name: String,
+    pub(super) token: String,
+    pub(super) name: String,
 }
 
 #[derive(Serialize)]
@@ -256,6 +264,8 @@ struct ProjectInfo {
     unread: usize,
     latest: Option<String>,
     active_at: Option<i64>,
+    /// Folded away at the foot of the Mac's rail; the phone lists it last too.
+    folded: bool,
 }
 
 #[derive(Serialize)]
@@ -280,7 +290,7 @@ fn state_name(state: ThreadState) -> &'static str {
 }
 
 /// How a phone names a project: its folder, or `chats` for the folderless one.
-fn project_key(project: &Project) -> String {
+pub(super) fn project_key(project: &Project) -> String {
     project.path.as_ref().map_or_else(|| "chats".into(), |p| p.display().to_string())
 }
 
@@ -555,6 +565,18 @@ impl Workspace {
     fn remote_request(&mut self, conn: ConnId, request: Request, cx: &mut Context<Self>) {
         match request {
             Request::Ping => self.remote_send(conn, json!({"type": "pong"})),
+            Request::MoveProject { project, before } => {
+                let at = |key: &str| self.projects.iter().position(|p| project_key(p) == key);
+                let Some(from) = at(&project) else { return };
+                let to = match before.as_deref().map(at) {
+                    Some(Some(b)) if from < b => b - 1,
+                    Some(Some(b)) => b,
+                    Some(None) => return,
+                    None => self.projects.len() - 1,
+                };
+                self.move_project(from, to, cx);
+                self.remote_tick(cx);
+            }
             Request::View { project, thread } => {
                 if let Some((p, i)) = thread.and_then(|t| self.locate(t)) {
                     self.load_thread(p, i);
@@ -692,19 +714,33 @@ impl Workspace {
         Ok(())
     }
 
-    /// Send a phone's message to a thread, as the composer would.
-    /// A phone's message as the composer would hold it: a chip for each file
-    /// it sent (ones the Mac doesn't know are left out), then the text.
-    fn remote_message(&self, conn: ConnId, text: &str, files: &[SentFile]) -> super::composer::Draft {
-        let mut draft = super::composer::Draft::default();
-        for file in files {
-            let Some(path) = self.remote.server.as_ref().and_then(|s| s.upload(conn, &file.token)) else { continue };
+    /// A phone's message as the composer would hold it, with a chip for each
+    /// file it sent (ones the Mac doesn't know are left out). Each U+FFFC in the
+    /// text marks where the next file goes; files without a mark (all of them,
+    /// from a phone that doesn't place them) go first, as before.
+    pub(super) fn remote_message(&self, conn: ConnId, text: &str, files: &[SentFile]) -> super::composer::Draft {
+        let chip = |file: &SentFile| {
+            let path = self.remote.server.as_ref().and_then(|s| s.upload(conn, &file.token))?;
             let name: String = file.name.chars().filter(|c| !c.is_control()).take(120).collect();
             let mention = super::mentions::path_mention(&path, None);
-            draft.push_chip(FileMention { label: if name.trim().is_empty() { mention.label.clone() } else { name }, ..mention });
-            draft.push_text(" ");
+            Some(FileMention { label: if name.trim().is_empty() { mention.label.clone() } else { name }, ..mention })
+        };
+        let text: String = text.trim().chars().take(MAX_TEXT).collect();
+        let parts: Vec<&str> = text.split(PLACED).collect();
+        let marks = parts.len() - 1;
+        let mut draft = super::composer::Draft::default();
+        for file in files.iter().skip(marks) {
+            if let Some(chip) = chip(file) {
+                draft.push_chip(chip);
+                draft.push_text(" ");
+            }
         }
-        draft.push_text(&text.trim().chars().take(MAX_TEXT).collect::<String>());
+        for (i, part) in parts.iter().enumerate() {
+            draft.push_text(part);
+            if let Some(chip) = files.get(i).filter(|_| i < marks).and_then(chip) {
+                draft.push_chip(chip);
+            }
+        }
         draft
     }
 
@@ -806,6 +842,7 @@ impl Workspace {
     }
 
     fn project_infos(&self) -> Vec<ProjectInfo> {
+        let folds = self.rail_folds();
         self.projects
             .iter()
             .enumerate()
@@ -821,6 +858,7 @@ impl Workspace {
                     unread: shown.clone().filter(|t| t.unread).count(),
                     latest: latest.map(|t| t.title.to_string()),
                     active_at: latest.and_then(|t| t.active_at.or(t.created_at)),
+                    folded: folds[lane],
                 }
             })
             .collect()

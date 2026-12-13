@@ -3019,6 +3019,28 @@ fn serves_a_paired_phone(cx: &mut TestAppContext) {
     let key = project.display().to_string();
     assert!(projects.last().unwrap()["projects"].as_array().unwrap().iter().any(|p| p["key"] == key.as_str()), "the project is listed");
 
+    // Projects dragged on the phone move on the rail, as dragged there.
+    let base = project.parent().unwrap().to_path_buf();
+    for name in ["second", "third"] {
+        std::fs::create_dir_all(base.join(name)).unwrap();
+        d.act(|s, cx| s.open_folder(base.join(name), cx));
+    }
+    let rail = |d: &mut Driver| -> Vec<String> { d.read(|s| s.projects.iter().map(super::remote::project_key).collect()) };
+    let order = rail(&mut d);
+    assert_eq!(order.len(), 4, "chats and three projects");
+    let (a, b, c) = (order[1].clone(), order[2].clone(), order[3].clone());
+    line(&mut d, 1, serde_json::json!({"type": "move_project", "project": c, "before": a}));
+    assert_eq!(rail(&mut d)[1..], [c.clone(), a.clone(), b.clone()], "moved above");
+    line(&mut d, 1, serde_json::json!({"type": "move_project", "project": c, "before": null}));
+    assert_eq!(rail(&mut d)[1..], [a.clone(), b.clone(), c.clone()], "moved last");
+    line(&mut d, 1, serde_json::json!({"type": "move_project", "project": a, "before": c}));
+    assert_eq!(rail(&mut d)[1..], [b.clone(), a.clone(), c.clone()], "moved down, above another");
+    line(&mut d, 1, serde_json::json!({"type": "move_project", "project": a, "before": "chats"}));
+    assert_eq!(rail(&mut d)[1..], [b.clone(), a.clone(), c.clone()], "nothing goes above chats");
+    let listed = sent(&mut d, 1, "projects");
+    let keys: Vec<&str> = listed.last().unwrap()["projects"].as_array().unwrap().iter().filter_map(|p| p["key"].as_str()).collect();
+    assert_eq!(keys[1..], [b.as_str(), a.as_str(), c.as_str()], "the phone hears the new order");
+
     // Start a thread from the phone; the mock agent asks before editing.
     line(&mut d, 1, serde_json::json!({"type": "new_thread", "project": key, "text": "greet the user"}));
     let id = sent(&mut d, 1, "created")[0]["thread"].as_u64().unwrap() as usize;
@@ -3123,6 +3145,15 @@ fn serves_a_paired_phone(cx: &mut TestAppContext) {
     let asked = thread["blocks"][0]["text"].as_str().unwrap().to_string();
     assert!(asked.starts_with("[IMG\\_0001.png](<chip:") && asked.contains(&format!("|@{}>)", shot.display())), "{asked}");
     assert!(asked.ends_with(" what's this?") && !asked.contains("secret"), "{asked}");
+
+    // A phone that places its files: each goes where its mark is in the text.
+    let placed = d.read(|s| {
+        use super::composer_view::{Mentions, replace_file_mentions};
+        let files = [("tok", "a.png"), ("forged", "b.txt")]
+            .map(|(token, name)| super::remote::SentFile { token: token.into(), name: name.into() });
+        replace_file_mentions(&s.remote_message(1, "compare \u{FFFC} with \u{FFFC} please", &files), Mentions::Names)
+    });
+    assert_eq!(placed, "compare a.png with  please");
 
     // A known phone comes back in without the secret; removed, it's turned away.
     d.act(|s, cx| s.remote_incoming(Incoming::Hello { conn: 2, device: "phone".into(), name: "Test phone".into(), secret: None }, cx));

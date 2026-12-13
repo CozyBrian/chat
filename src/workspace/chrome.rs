@@ -663,20 +663,30 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// Which projects fold away at the foot of the rail, by index: stale ones
+    /// with nothing to show, once there are more than two of them. The one
+    /// open never folds.
+    pub(super) fn rail_folds(&self) -> Vec<bool> {
+        let folds: Vec<bool> = self
+            .projects
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let last = p.threads.iter().filter_map(|t| t.last_active()).max();
+                p.path.is_some()
+                    && self.project != i
+                    && last.is_some_and(|at| crate::model::now_ms() - at > STALE_MS)
+                    && !p.threads.iter().any(|t| t.unread || matches!(t.state, ThreadState::Running | ThreadState::Waiting))
+            })
+            .collect();
+        if folds.iter().filter(|f| **f).count() > 2 { folds } else { vec![false; folds.len()] }
+    }
+
     /// Projects pinned down the far left; regular chat sits above them.
     pub(super) fn rail(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
         let mut list = col().items_center().pt_2().gap(px(2.));
-        // Stale projects with nothing to show fold away behind one tile, once
-        // there are more than two of them. The one open never folds.
-        let folds = |i: usize, p: &crate::model::Project| {
-            let last = p.threads.iter().filter_map(|t| t.last_active()).max();
-            p.path.is_some()
-                && self.project != i
-                && last.is_some_and(|at| crate::model::now_ms() - at > STALE_MS)
-                && !p.threads.iter().any(|t| t.unread || matches!(t.state, ThreadState::Running | ThreadState::Waiting))
-        };
-        let folding = self.projects.iter().enumerate().filter(|(i, p)| folds(*i, p)).count() > 2;
+        let folds = self.rail_folds();
         let mut folded = Vec::new();
         for (i, p) in self.projects.iter().enumerate() {
             let active = self.project == i;
@@ -839,7 +849,7 @@ impl Workspace {
                         }
                     }))
                 });
-            if folding && folds(i, p) {
+            if folds[i] {
                 folded.push(item);
                 continue;
             }

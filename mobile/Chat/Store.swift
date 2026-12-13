@@ -396,15 +396,28 @@ final class Store {
         bridge.send(request)
     }
 
-    func send(_ text: String, to thread: Int) {
-        let files = takeAttachments(Store.composerKey(thread: thread))
+    /// `text` marks each placed file with U+FFFC, `placed` naming them in order.
+    func send(_ text: String, placed: [UUID] = [], to thread: Int) {
+        let (text, files) = takeAttachments(Store.composerKey(thread: thread), text: text, placed: placed)
         bridge.send(["type": "send", "thread": thread, "text": text, "files": files])
     }
 
-    func newThread(in project: String, text: String) {
+    func newThread(in project: String, text: String, placed: [UUID] = []) {
         created = nil
-        let files = takeAttachments(Store.composerKey(newIn: project))
+        let (text, files) = takeAttachments(Store.composerKey(newIn: project), text: text, placed: placed)
         bridge.send(["type": "new_thread", "project": project, "text": text, "files": files])
+    }
+
+    /// Put a project just above `before`, or last, as dragging it on the Mac's
+    /// rail would. Shown moved here at once; the Mac's next list confirms it.
+    func moveProject(_ key: String, before: String?) {
+        guard key != before, let from = projects.firstIndex(where: { $0.key == key }) else { return }
+        let project = projects.remove(at: from)
+        let to = before.flatMap { b in projects.firstIndex { $0.key == b } } ?? projects.endIndex
+        projects.insert(project, at: to)
+        var request: [String: Any] = ["type": "move_project", "project": key]
+        request["before"] = before ?? NSNull()
+        bridge.send(request)
     }
 
     func stop(_ thread: Int) {

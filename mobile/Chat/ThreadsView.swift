@@ -153,18 +153,20 @@ struct NewThreadSheet: View {
     @Environment(Store.self) private var store
     @Environment(\.dismiss) private var dismiss
     let project: ProjectInfo
-    @State private var text = ""
-    @FocusState private var focused: Bool
+    @State private var draft = ComposerDraft()
 
     var body: some View {
         let key = Store.composerKey(newIn: project.key)
-        let empty = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !store.hasAttachments(key)
+        let empty = draft.isBlank && !store.hasAttachments(key)
+        let submit = {
+            guard !empty && !store.attachmentsSending(key) else { return }
+            store.newThread(in: project.key, text: draft.text, placed: draft.placed)
+            dismiss()
+        }
         NavigationStack {
             VStack(alignment: .leading, spacing: 8) {
-                TextField("Ask for a change, or how something works…", text: $text, axis: .vertical)
-                    .lineLimit(4...12)
-                    .focused($focused)
-                AttachmentStrip(key: key)
+                ComposerField(key: key, placeholder: "Ask for a change, or how something works…",
+                              draft: $draft, lines: 4...12, focusOnAppear: true, send: submit)
                 AttachButton(key: key).padding(.leading, -6)
             }
                 .padding()
@@ -175,16 +177,12 @@ struct NewThreadSheet: View {
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("Send") {
-                            store.newThread(in: project.key, text: text)
-                            dismiss()
-                        }
+                        Button("Send", action: submit)
                         .disabled(empty || store.attachmentsSending(key))
                     }
                 }
         }
         .presentationDetents([.medium, .large])
-        .onAppear { focused = true }
     }
 }
 

@@ -10,6 +10,8 @@ struct ProjectInfo: Decodable, Identifiable, Hashable {
     let unread: Int
     let latest: String?
     let activeAt: Int64?
+    /// Folded away at the foot of the Mac's rail. Missing from older Macs.
+    let folded: Bool?
     var id: String { key }
 
     var initials: String {

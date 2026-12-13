@@ -88,16 +88,59 @@ extension Store {
         attachments[key, default: []].contains { if case .sent = $0.state { true } else { false } }
     }
 
-    /// What a message names of its composer's attachments, which are cleared:
-    /// the ones the Mac has. Ones that failed stay, to try again or remove.
-    func takeAttachments(_ key: String) -> [[String: String]] {
-        var files: [[String: String]] = []
-        for item in attachments[key, default: []] {
-            guard case .sent(let token) = item.state else { continue }
-            files.append(["ref": token, "name": item.name])
-            removeAttachment(item.id, from: key)
+    /// The text and files of a message from a composer, whose attachments are
+    /// cleared: the ones the Mac has. Ones that failed stay, to try again or remove.
+    /// Each U+FFFC in `text` is where the file in the same place in `placed` goes;
+    /// a mark whose file isn't on the Mac is dropped, and files without a mark
+    /// go before the text, unplaced, as they did before files could be placed.
+    func takeAttachments(_ key: String, text: String, placed: [UUID]) -> (String, [[String: String]]) {
+        let items = attachments[key, default: []]
+        func token(_ id: UUID) -> String? {
+            guard case .sent(let token)? = items.first(where: { $0.id == id })?.state else { return nil }
+            return token
         }
-        return files
+        var files: [[String: String]] = []
+        var taken: [UUID] = []
+        for item in items where !placed.contains(item.id) {
+            guard let token = token(item.id) else { continue }
+            files.append(["ref": token, "name": item.name])
+            taken.append(item.id)
+        }
+        var out = ""
+        var next = placed.makeIterator()
+        for ch in text {
+            guard ch == Store.placedMark else { out.append(ch); continue }
+            guard let id = next.next(), let token = token(id), let item = items.first(where: { $0.id == id }) else { continue }
+            files.append(["ref": token, "name": item.name])
+            taken.append(id)
+            out.append(ch)
+        }
+        for id in taken { removeAttachment(id, from: key) }
+        return (out, files)
+    }
+
+    /// Where a file sits in a message's text (the object replacement character).
+    nonisolated static let placedMark: Character = "\u{FFFC}"
+
+    /// Whether what's copied is a picture or file rather than text. Asking what
+    /// kinds are copied doesn't read them, so there's no paste prompt.
+    static var canPasteFiles: Bool {
+        UIPasteboard.general.hasImages || UIPasteboard.general.contains(pasteboardTypes: pasteKinds)
+    }
+    private static let pasteKinds = [UTType.pdf, .movie, .zip].map(\.identifier)
+
+    /// Attach what's copied: pictures and files.
+    func attachPasted(to key: String) {
+        let providers = UIPasteboard.general.itemProviders.filter { AttachmentFiles.fileType(of: $0) != nil }
+        if providers.isEmpty, let image = UIPasteboard.general.image, let png = image.pngData() {
+            if let (file, name) = try? AttachmentFiles.write(png, name: "Pasted image.png") { attach(file, name: name, to: key) }
+            return
+        }
+        Task {
+            for provider in providers {
+                if let (file, name) = await AttachmentFiles.load(provider) { attach(file, name: name, to: key) }
+            }
+        }
     }
 }
 
@@ -229,83 +272,6 @@ private struct PickedMovie: Transferable {
 
 // MARK: Views
 
-/// What's attached to a composer, in a row above what's typed.
-struct AttachmentStrip: View {
-    @Environment(Store.self) private var store
-    let key: String
-
-    var body: some View {
-        let items = store.attachments[key, default: []]
-        if !items.isEmpty {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(items) { item in tile(item) }
-                }
-                .padding(.top, 6)
-                .padding(.trailing, 6)
-            }
-        }
-    }
-
-    private func tile(_ item: Attachment) -> some View {
-        HStack(spacing: 8) {
-            Group {
-                if let preview = item.preview {
-                    Image(uiImage: preview).resizable().aspectRatio(contentMode: .fill)
-                } else {
-                    Image(systemName: symbol(item.name)).font(.system(size: 18)).foregroundStyle(Theme.blue)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Theme.panel)
-                }
-            }
-            .frame(width: 40, height: 40)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-            .overlay {
-                if case .sending(let fraction) = item.state {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 8).fill(.black.opacity(0.35))
-                        if let fraction { ProgressView(value: fraction).progressViewStyle(.circular).tint(.white).controlSize(.small) }
-                        else { ProgressView().tint(.white).controlSize(.small) }
-                    }
-                }
-            }
-            VStack(alignment: .leading, spacing: 1) {
-                Text(item.name).font(.footnote.weight(.medium)).lineLimit(1).truncationMode(.middle)
-                if case .failed(let reason) = item.state {
-                    Button { store.upload(item.id, in: key) } label: {
-                        Text("\(Image(systemName: "arrow.clockwise")) \(reason)").font(.caption2).foregroundStyle(Theme.red).lineLimit(1)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Couldn't send: \(reason). Try again")
-                }
-            }
-            .frame(maxWidth: 150, alignment: .leading)
-        }
-        .padding(4)
-        .padding(.trailing, 6)
-        .background(Theme.panel.opacity(0.6), in: RoundedRectangle(cornerRadius: 12))
-        .overlay(alignment: .topTrailing) {
-            Button { withAnimation { store.removeAttachment(item.id, from: key) } } label: {
-                Image(systemName: "xmark.circle.fill").font(.system(size: 17)).symbolRenderingMode(.palette)
-                    .foregroundStyle(.white, Theme.muted)
-            }
-            .buttonStyle(.plain)
-            .offset(x: 6, y: -6)
-            .accessibilityLabel("Remove \(item.name)")
-        }
-    }
-
-    private func symbol(_ name: String) -> String {
-        guard let type = UTType(filenameExtension: (name as NSString).pathExtension) else { return "doc" }
-        if type.conforms(to: .movie) { return "film" }
-        if type.conforms(to: .image) { return "photo" }
-        if type.conforms(to: .pdf) { return "doc.richtext" }
-        if type.conforms(to: .sourceCode) || type.conforms(to: .text) { return "doc.text" }
-        if type.conforms(to: .archive) { return "doc.zipper" }
-        return "doc"
-    }
-}
-
 /// The paperclip: pictures from Photos, files from Files, or what's been copied.
 struct AttachButton: View {
     @Environment(Store.self) private var store
@@ -318,9 +284,8 @@ struct AttachButton: View {
         Menu {
             Button { choosingPhotos = true } label: { Label("Photo Library", systemImage: "photo.on.rectangle") }
             Button { choosingFiles = true } label: { Label("Choose File…", systemImage: "folder") }
-            // Asking what kinds are copied doesn't read them (no paste prompt).
-            if UIPasteboard.general.hasImages || UIPasteboard.general.contains(pasteboardTypes: Self.fileKinds) {
-                Button { paste() } label: { Label("Paste", systemImage: "doc.on.clipboard") }
+            if Store.canPasteFiles {
+                Button { store.attachPasted(to: key) } label: { Label("Paste", systemImage: "doc.on.clipboard") }
             }
         } label: {
             Image(systemName: "paperclip").font(.system(size: 17, weight: .medium))
@@ -350,21 +315,6 @@ struct AttachButton: View {
                 if let (file, name) = try? AttachmentFiles.copy(url, name: url.lastPathComponent) {
                     store.attach(file, name: name, to: key)
                 }
-            }
-        }
-    }
-
-    private static let fileKinds = [UTType.pdf, .movie, .zip].map(\.identifier)
-
-    private func paste() {
-        let providers = UIPasteboard.general.itemProviders
-        if providers.isEmpty, let image = UIPasteboard.general.image, let png = image.pngData() {
-            if let (file, name) = try? AttachmentFiles.write(png, name: "Pasted image.png") { store.attach(file, name: name, to: key) }
-            return
-        }
-        Task {
-            for provider in providers {
-                if let (file, name) = await AttachmentFiles.load(provider) { store.attach(file, name: name, to: key) }
             }
         }
     }

@@ -8,7 +8,7 @@ struct ThreadView: View {
     let projectKey: String
     /// On iPad: whether the thread has the whole window, the lists put away.
     var expanded: Binding<Bool>?
-    @State private var draft = ""
+    @State private var draft = ComposerDraft()
     @State private var openTools: Set<Int> = []
     /// The waiting permission or questions put away, by block, until "Review" or "Answer" brings them back.
     @State private var dismissedPrompt: Int?
@@ -260,12 +260,15 @@ struct ThreadView: View {
     private func composer(_ thread: ThreadDetail) -> some View {
         let key = Store.composerKey(thread: threadId)
         let sending = store.attachmentsSending(key)
-        let empty = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !store.hasAttachments(key)
+        let empty = draft.isBlank && !store.hasAttachments(key)
+        let submit = {
+            guard !empty && !sending else { return }
+            store.send(draft.text, placed: draft.placed, to: threadId)
+            draft = ComposerDraft()
+        }
         return VStack(alignment: .leading, spacing: 12) {
-            AttachmentStrip(key: key)
-            TextField(thread.busy ? "Queue a message" : "Reply", text: $draft, axis: .vertical)
-                .lineLimit(1...6)
-                .font(.body)
+            ComposerField(key: key, placeholder: thread.busy ? "Queue a message" : "Reply", draft: $draft, send: submit)
+                .id(threadId)
             HStack(spacing: 10) {
                 AttachButton(key: key)
                     .padding(.leading, -6)
@@ -292,10 +295,7 @@ struct ThreadView: View {
                     .keyboardShortcut(".", modifiers: .command)
                     .accessibilityLabel("Stop")
                 } else {
-                    Button {
-                        store.send(draft, to: threadId)
-                        draft = ""
-                    } label: {
+                    Button(action: submit) {
                         Image(systemName: "arrow.up").font(.system(size: 15, weight: .bold))
                             .frame(width: 36, height: 36)
                             .foregroundStyle(.white)

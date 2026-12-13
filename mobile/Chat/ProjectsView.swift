@@ -58,6 +58,19 @@ struct ProjectsView: View {
         .onAppear { if selection == nil { store.watch(project: nil) } }
     }
 
+    /// The projects, chats aside, as the Mac's rail shows them: its order,
+    /// the ones folded away at its foot last.
+    private var railProjects: [ProjectInfo] {
+        let projects = store.projects.filter { $0.key != "chats" }
+        return projects.filter { $0.folded != true } + projects.filter { $0.folded == true }
+    }
+
+    /// Drag a project to a new place, on the Mac too.
+    private func move(_ projects: [ProjectInfo], from source: IndexSet, to offset: Int) {
+        guard let from = source.first, source.count == 1 else { return }
+        store.moveProject(projects[from].key, before: offset < projects.count ? projects[offset].key : nil)
+    }
+
     /// The current Mac; tap to switch to another or add one.
     private var macSwitcher: some View {
         Menu {
@@ -107,14 +120,18 @@ struct ProjectsView: View {
     /// needs you isn't listed twice: its count stands out instead.
     private func sidebar(_ selection: Binding<String?>) -> some View {
         let chats = store.projects.first { $0.key == "chats" }
-        let projects = store.projects.filter { $0.key != "chats" }
-        return List(selection: selection) {
+        let projects = railProjects
+        // Rows choose their project themselves rather than through the list's
+        // selection, which turns the row accent-blue once the sidebar has focus;
+        // a grey tile alone marks the open project, as in the threads beside it.
+        return List {
             if let chats {
-                Section { sidebarRow(chats) }
+                Section { sidebarRow(chats, selection) }
             }
             if !projects.isEmpty {
                 Section("Projects") {
-                    ForEach(projects) { sidebarRow($0) }
+                    ForEach(projects) { sidebarRow($0, selection) }
+                        .onMove { move(projects, from: $0, to: $1) }
                 }
             }
         }
@@ -122,7 +139,22 @@ struct ProjectsView: View {
         .refreshable { store.watch(project: selection.wrappedValue) }
     }
 
-    private func sidebarRow(_ p: ProjectInfo) -> some View {
+    private func sidebarRow(_ p: ProjectInfo, _ selection: Binding<String?>) -> some View {
+        let chosen = selection.wrappedValue == p.key
+        return Button { selection.wrappedValue = p.key } label: {
+            sidebarLabel(p).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .listRowBackground(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(chosen ? Color(.systemGray4).opacity(0.6) : .clear)
+                .padding(.horizontal, 8)
+        )
+        .accessibilityAddTraits(chosen ? .isSelected : [])
+        .accessibilityHint(p.waiting > 0 ? "Needs you" : "")
+    }
+
+    private func sidebarLabel(_ p: ProjectInfo) -> some View {
         HStack(spacing: 10) {
             // The same tiles as the phone's list and the Mac's rail.
             if p.key == "chats" {
@@ -140,15 +172,13 @@ struct ProjectsView: View {
                 Text("\(p.unread)").font(.subheadline).foregroundStyle(.secondary).monospacedDigit()
             }
         }
-        .tag(p.key)
-        .accessibilityHint(p.waiting > 0 ? "Needs you" : "")
     }
 
     /// iPhone: grouped cards, anything waiting on you first.
     private var cards: some View {
-        let waiting = store.projects.filter { $0.waiting > 0 }
         let chats = store.projects.first { $0.key == "chats" }
-        let projects = store.projects.filter { $0.key != "chats" }
+        let projects = railProjects
+        let waiting = (chats.map { [$0] } ?? []).filter { $0.waiting > 0 } + projects.filter { $0.waiting > 0 }
         return List {
             if !waiting.isEmpty {
                 Section("Needs you") {
@@ -164,6 +194,7 @@ struct ProjectsView: View {
             if !projects.isEmpty {
                 Section("Projects") {
                     ForEach(projects) { row($0, needs: false) }
+                        .onMove { move(projects, from: $0, to: $1) }
                 }
             }
         }
