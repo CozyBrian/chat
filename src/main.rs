@@ -4,8 +4,8 @@
 // The non-UI half lives in crates/core; re-exported here so `crate::agent`
 // and friends keep resolving across the app.
 use chat_core::{
-    agent, canvas, copy, editors, git, git_watch, graph, icons, lsp, missions, model, notify, pasteboard, reap, remote,
-    settings, stats, store, worktree_tool,
+    agent, canvas, copy, editors, git, git_watch, graph, icons, lsp, missions, model, notify, pasteboard, project_icon, rank, reap, remote,
+    settings, stats, store, task, thread_tool, worktree_tool,
 };
 use chat_widgets::{menu, theme};
 mod workspace;
@@ -19,6 +19,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("secondary-b", ToggleThreads, None),
         KeyBinding::new("secondary-alt-b", ToggleSide, None),
         KeyBinding::new("secondary-n", NewThread, None),
+        KeyBinding::new("secondary-shift-n", NewWindow, None),
         KeyBinding::new("secondary-o", AddProject, None),
         KeyBinding::new("secondary-w", CloseTab, None),
         KeyBinding::new("secondary-s", Save, None),
@@ -70,11 +71,26 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("up", FoundUp, Some("FileFind > Input")),
         KeyBinding::new("down", FoundDown, Some("FileFind > Input")),
         KeyBinding::new("escape", CloseFileFind, Some("FileFind > Input")),
+        // Search across the project's files, in a tab of its own.
+        KeyBinding::new("secondary-shift-f", SearchProject, None),
+        KeyBinding::new("secondary-shift-f", SearchProject, Some("Composer > Input")),
+        KeyBinding::new("alt-secondary-c", SearchCase, Some("ProjectSearch")),
+        KeyBinding::new("alt-secondary-w", SearchWord, Some("ProjectSearch")),
+        KeyBinding::new("alt-secondary-x", SearchRegex, Some("ProjectSearch")),
+        KeyBinding::new("alt-secondary-r", SearchReplace, Some("ProjectSearch")),
+        KeyBinding::new("alt-secondary-f", SearchFilters, Some("ProjectSearch")),
+        KeyBinding::new("up", SearchUp, Some("ProjectSearchQuery > Input")),
+        KeyBinding::new("down", SearchDown, Some("ProjectSearchQuery > Input")),
+        KeyBinding::new("enter", SearchPick, Some("ProjectSearchQuery > Input")),
+        KeyBinding::new("enter", SearchReplaceAll, Some("ProjectSearchReplace > Input")),
+        KeyBinding::new("secondary-enter", SearchReplaceAll, Some("ProjectSearch")),
         // The ⌘ K panel: tabs, threads, projects and commands in one list.
         KeyBinding::new("secondary-k", OpenLauncher, None),
         // Off the Mac a terminal sends Ctrl K to the shell; Ctrl Shift K still opens it.
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-shift-k", OpenLauncher, Some("Terminal")),
+        KeyBinding::new("secondary-t", GoToSymbol, None),
+        KeyBinding::new("secondary-r", GoToSymbolInFile, None),
         KeyBinding::new("enter", LauncherPick, Some("Launcher > Input")),
         KeyBinding::new("up", LauncherUp, Some("Launcher > Input")),
         KeyBinding::new("down", LauncherDown, Some("Launcher > Input")),
@@ -168,6 +184,7 @@ fn main() {
                 name: "File".into(),
                 items: vec![
                     MenuItem::action("New Thread", NewThread),
+                    MenuItem::action("New Window", NewWindow),
                     MenuItem::action("Add Project…", AddProject),
                     MenuItem::action("Open Terminal", OpenTerminal),
                     MenuItem::action("Open Browser", OpenBrowser),
@@ -195,11 +212,17 @@ fn main() {
         cx.spawn(async move |cx| {
             use futures::StreamExt;
             while let Some(urls) = to_open.next().await {
-                let paths: Vec<_> = urls.iter().filter_map(|u| file_path(u)).filter(|p| p.is_file()).collect();
+                let paths: Vec<_> = urls.iter().filter_map(|u| file_path(u)).collect();
                 let _ = cx.update(|cx| {
                     for path in paths {
-                        let _ = workspace.update(cx, |s, cx| s.open_detached(path, cx));
+                        if path.is_dir() {
+                            // `chat .` from a terminal: open the folder as a project.
+                            let _ = workspace.update(cx, |s, cx| s.open_folder(path, cx));
+                        } else if path.is_file() {
+                            let _ = workspace.update(cx, |s, cx| s.open_detached(path, cx));
+                        }
                     }
+                    cx.activate(true);
                 });
             }
         })

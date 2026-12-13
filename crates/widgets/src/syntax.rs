@@ -5,7 +5,7 @@
 use gpui::{HighlightStyle, SharedString};
 use gpui_component::{
     Rope,
-    highlighter::{HighlightTheme, SyntaxHighlighter},
+    highlighter::{HighlightTheme, LanguageConfig, LanguageRegistry, SyntaxHighlighter},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -91,7 +91,7 @@ pub fn language(name: &str) -> Option<&'static str> {
         _ => {}
     }
     let ext = file.rsplit_once('.').map(|(_, e)| e).unwrap_or(file);
-    Some(match ext {
+    let lang = match ext {
         "rs" | "rust" => "rust",
         "ts" | "mts" | "cts" | "typescript" => "typescript",
         // The bundled TSX grammar carries only TypeScript's own highlight query (no
@@ -106,7 +106,8 @@ pub fn language(name: &str) -> Option<&'static str> {
         "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "c++" => "cpp",
         "cs" | "csharp" => "csharp",
         "css" | "scss" => "css",
-        "html" | "htm" => "html",
+        // No grammars of their own here; HTML's reads their tags well enough.
+        "html" | "htm" | "svg" | "xml" | "astro" => "html",
         "json" | "jsonc" | "json5" => "json",
         "yaml" | "yml" => "yaml",
         "toml" => "toml",
@@ -124,8 +125,31 @@ pub fn language(name: &str) -> Option<&'static str> {
         "ejs" => "ejs",
         "make" | "mk" => "make",
         "cmake" => "cmake",
+        "tf" | "tfvars" | "hcl" | "terraform" | "nomad" => "hcl",
+        "prisma" => "prisma",
         _ => return None,
-    })
+    };
+    register_extra_grammars();
+    Some(lang)
+}
+
+/// Grammars GPUI Component doesn't bundle, with our own highlight queries
+/// (written for its highlighter, where the first capture on a node wins).
+const EXTRA_GRAMMARS: &[(&str, tree_sitter_language::LanguageFn, &str)] = &[
+    ("hcl", tree_sitter_hcl::LANGUAGE, include_str!("syntax/hcl.scm")),
+    ("prisma", tree_sitter_prisma_io::LANGUAGE, include_str!("syntax/prisma.scm")),
+];
+
+/// Add [`EXTRA_GRAMMARS`] to GPUI Component's registry, once, before any
+/// highlighter or code editor looks a language up.
+fn register_extra_grammars() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        for &(name, language, highlights) in EXTRA_GRAMMARS {
+            let config = LanguageConfig::new(name, tree_sitter::Language::new(language), vec![], highlights, "", "");
+            LanguageRegistry::singleton().register(name, &config);
+        }
+    });
 }
 
 /// Read `lines` (already tab-expanded) as `lang`. This is the parse alone,
@@ -146,6 +170,7 @@ pub fn parse<S: AsRef<str>>(lang: &str, lines: &[S]) -> Option<Parsed> {
     if text.len() > MAX_BYTES {
         return None;
     }
+    register_extra_grammars();
     let mut highlighter = SyntaxHighlighter::new(lang);
     highlighter.update(None, &Rope::from_str(&text));
     Some(Parsed { highlighter, starts, lens, len: text.len() })
@@ -458,7 +483,12 @@ fn one(appearance: &str, c: Ui) -> HighlightTheme {
     serde_json::from_value(serde_json::json!({
         "name": format!("One {appearance}"),
         "appearance": appearance,
-        "style": { "editor.foreground": c.fg, "syntax": syntax },
+        "style": {
+            "editor.foreground": c.fg,
+            // The cursor's line: a faint wash, so it reads on any editor background.
+            "editor.active_line.background": if appearance == "dark" { "#ffffff0a" } else { "#0000000a" },
+            "syntax": syntax,
+        },
     }))
     .expect("One theme")
 }
@@ -500,6 +530,81 @@ mod tests {
         assert_eq!(language("Makefile"), Some("make"));
         assert_eq!(language("py"), Some("python"));
         assert_eq!(language("notes.txt"), None);
+        assert_eq!(language("infra/main.tf"), Some("hcl"));
+        assert_eq!(language("prod.tfvars"), Some("hcl"));
+        assert_eq!(language("prisma/schema.prisma"), Some("prisma"));
+    }
+    #[test]
+    fn editor_marks_the_cursor_line() {
+        for dark in [false, true] {
+            let line = super::editor_theme(dark).style.editor_active_line.expect("an active-line colour");
+            assert!(line.a > 0. && line.a < 0.1, "a faint wash, not a solid fill");
+        }
+    }
+    #[test]
+    fn query_predicates_see_the_node_text() {
+        // Rust's query colours `Vec` in `Vec::new()` as a type only through
+        // `#match? "^[A-Z]"`, which needs the node's own text.
+        let lines = ["fn main() { let v = Vec::new(); }"].map(SharedString::from);
+        let h = highlight("rust", &lines).expect("rust grammar");
+        let at = lines[0].find("Vec").unwrap();
+        let ty = super::editor_theme(true).style.syntax.style("type").and_then(|s| s.color);
+        let vec = h.line(true, 0).unwrap().into_iter().find(|(r, _)| r.start == at).and_then(|(_, s)| s.color);
+        assert!(ty.is_some() && vec == ty, "`Vec` is coloured as a type");
+    }
+    #[test]
+    fn colours_prisma() {
+        let lines = [
+            "datasource db {",
+            "  url   = env(\"DATABASE_URL\")",
+            "}",
+            "model User {",
+            "  id    Int    @id @default(autoincrement())",
+            "  email String @unique @db.VarChar(255) // login",
+            "  role  Role?  @default(USER)",
+            "  @@map(\"users\")",
+            "}",
+        ]
+        .map(SharedString::from);
+        let h = highlight(language("schema.prisma").unwrap(), &lines).expect("prisma grammar");
+        let colour = |n: usize, word: &str| {
+            let at = lines[n].find(word).unwrap();
+            h.line(true, n).unwrap().iter().find(|(r, _)| r.start <= at && at + word.len() <= r.end).and_then(|(_, s)| s.color)
+        };
+        for (n, word) in [
+            (0, "datasource"), (1, "url"), (1, "env"), (1, "\"DATABASE_URL\""), (3, "model"), (3, "User"),
+            (4, "Int"), (4, "@id"), (4, "default"), (4, "autoincrement"), (5, "db.VarChar"), (5, "255"),
+            (5, "// login"), (6, "USER"), (7, "@@"), (7, "map"), (7, "\"users\""),
+        ] {
+            let at = lines[n].find(word).unwrap();
+            let styles = h.line(true, n).unwrap();
+            let every = (at..at + word.len()).all(|i| styles.iter().any(|(r, s)| r.contains(&i) && s.color.is_some()));
+            assert!(every, "{word:?} on line {n} has a colour");
+        }
+        // Arguments keep their own colours rather than one for the whole call.
+        assert_ne!(colour(4, "default"), colour(4, "autoincrement"));
+        assert_ne!(colour(4, "id "), colour(4, "Int"), "field name and type differ");
+    }
+    #[test]
+    fn colours_terraform() {
+        let lines = [
+            "resource \"aws_instance\" \"web\" {",
+            "  ami   = var.ami # pinned",
+            "  tags  = { Name = \"web-${local.env}\" }",
+            "  count = length(var.zones)",
+            "}",
+        ]
+        .map(SharedString::from);
+        let h = highlight(language("main.tf").unwrap(), &lines).expect("hcl grammar");
+        let coloured = |n: usize, word: &str| {
+            let at = lines[n].find(word).unwrap();
+            // Coloured, and not just the editor's plain text colour.
+            let plain = super::editor_theme(true).style.editor_foreground;
+            h.line(true, n).unwrap().iter().any(|(r, s)| r.start <= at && at + word.len() <= r.end && s.color.is_some() && s.color != plain)
+        };
+        for (n, word) in [(0, "resource"), (0, "aws_instance"), (1, "ami"), (1, "var"), (1, "# pinned"), (2, "local"), (3, "length")] {
+            assert!(coloured(n, word), "{word:?} on line {n} has a colour");
+        }
     }
     #[test]
     fn styles_stay_within_their_lines() {

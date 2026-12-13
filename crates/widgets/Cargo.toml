@@ -17,6 +17,10 @@ markdown.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 unicode-segmentation.workspace = true
+tree-sitter-hcl = "1.1.0"
+tree-sitter = "0.25"
+tree-sitter-prisma-io = "1.6.0"
+tree-sitter-language = "0.1"
 
 [features]
 # Helpers the app's end-to-end tests drive the widgets with.

@@ -1,4 +1,4 @@
-# Chat for iPhone
+# Chat for iPhone and iPad
 
 A SwiftUI companion that reaches Chat on your Mac over [iroh](https://iroh.computer):
 phone and Mac dial each other by public key, end-to-end encrypted, directly when
@@ -9,8 +9,21 @@ The phone can browse projects and threads, read transcripts, send messages, star
 threads, stop turns, answer permission requests and answer the agent's questions.
 Pictures and videos a message points at (screenshots, screen recordings) show
 under it and open full screen; the Mac sends only files a transcript names, each
-on its own stream, and a download that breaks off resumes. It can't change a thread's mode,
+on its own stream, and a download that breaks off resumes. Going the other way, the
+paperclip in a composer attaches photos, videos, files or what's been copied, and on iPad
+files can be dropped anywhere on a thread (or the new-thread sheet). Each one goes to the
+Mac as soon as it's picked, on a stream of its own, and is kept where pasted images are
+(pictures the agent takes in the images folder, so they reach it as images; HEIC and very
+large photos are redrawn as JPEG first). The message then names them, and they show as
+chips, as if dropped on the Mac. It can't change a thread's mode,
 model or effort; raising what an agent may do stays on the Mac.
+
+On iPad (and any window wide enough for a regular size class) it lays out as a split view:
+projects in the sidebar, the chosen project's threads beside them, the thread filling the
+rest, with the context panel as an inspector column on the right. Narrower windows (Slide
+Over, a thin Split View) fall back to the iPhone's one-screen-at-a-time stack, and resizing
+between the two keeps the open project and thread. With a hardware keyboard, ⌘↩ sends,
+⌘. stops, ⌘N starts a thread and ⌥⌘I toggles the context panel.
 
 ## Build
 

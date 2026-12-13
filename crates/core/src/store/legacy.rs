@@ -90,6 +90,7 @@ pub(super) fn import_json(tx: &rusqlite::Transaction, dir: &Path) -> rusqlite::R
                 turn_began: s.turn_began,
                 created_at: s.created_at,
                 active_at: s.active_at,
+                links: None,
                 blocks: Some(BlockChanges { len: s.blocks.len() as i64, writes }),
                 turns: Vec::new(),
             };

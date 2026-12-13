@@ -506,6 +506,40 @@ impl Workspace {
             )
     }
 
+    fn set_confetti(&mut self, confetti: Confetti, cx: &mut Context<Self>) {
+        self.settings.confetti = confetti;
+        let _ = self.settings.save();
+        if confetti != Confetti::Off {
+            self.throw_confetti(cx);
+        }
+        cx.notify();
+    }
+
+    fn confetti_picker(&self, cx: &mut Context<Self>) -> Div {
+        const CHOICES: [(Confetti, &str); 3] = [(Confetti::Button, "From the button"), (Confetti::Window, "Full window"), (Confetti::Off, "Off")];
+        let colors = palette(cx);
+        let label = CHOICES.iter().find(|(c, _)| *c == self.settings.confetti).map_or("", |(_, name)| name);
+        self.popover_trigger(
+            "pref-confetti",
+            picker(colors, "pref-confetti-button", crate::theme::ui_font(), label.into()),
+            Corner::TopRight,
+            CONTROL,
+            None,
+            |s, weak, _| {
+                CHOICES
+                    .iter()
+                    .map(|&(mode, name)| {
+                        let weak = weak.clone();
+                        MenuEntry::Item(Item::new(name).checked(s.settings.confetti == mode).on_click(move |_, cx| {
+                            let _ = weak.update(cx, |s, cx| s.set_confetti(mode, cx));
+                        }))
+                    })
+                    .collect()
+            },
+            cx,
+        )
+    }
+
     fn set_save_mode(&mut self, mode: SaveMode, cx: &mut Context<Self>) {
         self.settings.save_mode = mode;
         let _ = self.settings.save();
@@ -722,6 +756,7 @@ impl Workspace {
         if self.settings.save_mode == SaveMode::AfterDelay {
             rows.push(row(Editor, "Editing", "Save delay", "How long typing pauses before the file is saved.", self.save_delay_picker(cx).into_any_element()));
         }
+        rows.push(row(Editor, "Git", "Confetti on push", "A little celebration when a push or sync lands: a burst from the push button, or a shower across the window.", self.confetti_picker(cx).into_any_element()));
         rows.extend([
             row(
                 Chat,

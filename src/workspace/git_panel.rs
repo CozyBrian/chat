@@ -425,7 +425,13 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(60)).await;
-                if this.update(cx, |s, cx| s.fetch_quietly(cx)).is_err() {
+                if this
+                    .update(cx, |s, cx| {
+                        s.fetch_quietly(cx);
+                        s.check_for_update(cx);
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -565,6 +571,8 @@ impl Workspace {
                     s.refresh_git(cx);
                 }
                 s.fetch_quietly(cx);
+                // A commit or pull in Chat's own repository is a build to install.
+                s.check_for_update(cx);
                 cx.notify();
             });
         })
@@ -604,6 +612,7 @@ impl Workspace {
             _ => None,
         };
         let amended = matches!(operation, Operation::Amend { .. });
+        let pushing = matches!(operation, Operation::Push | Operation::Sync);
         let undone = matches!(operation, Operation::UndoCommit)
             .then(|| self.git_snapshot().and_then(|s| s.last_commit.as_ref()).map(|c| c.message.clone()))
             .flatten();
@@ -630,6 +639,9 @@ impl Workspace {
                         }
                         s.clear_commit_message = committed;
                         s.restore_commit_message = undone;
+                        if pushing {
+                            s.throw_confetti(cx);
+                        }
                     }
                 }
                 s.git_diffs.clear();
@@ -1264,6 +1276,7 @@ impl Workspace {
             .child(icon(IconName::ChevronDown).size(px(11.)).text_color(rgb(colors.muted)))
             .when(!self.popover_open(SYNC_MENU), |s| s.tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Fetch, pull, push or sync").build(window, cx)));
         let menu = self.popover_trigger(SYNC_MENU, more, Corner::BottomLeft, 180., None, sync_menu, cx);
+        let main = self.anchor(super::confetti::ANCHOR, main);
         row()
             .h(px(24.))
             .flex_shrink_0()

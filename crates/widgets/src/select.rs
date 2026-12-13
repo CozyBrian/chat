@@ -19,7 +19,14 @@ struct Segment {
 
 #[derive(Default)]
 pub struct Selection {
+    /// What was drawn on the last frame, and where.
     segments: BTreeMap<Key, Segment>,
+    /// The text of every segment drawn since the transcript was opened, kept
+    /// when it scrolls away: a list lays out only what's in view, and a
+    /// selection or a find can still reach further than that.
+    texts: BTreeMap<Key, SharedString>,
+    /// Whether `texts` outlives a frame. Off, only what's drawn counts.
+    pub keep_texts: bool,
     anchor: Option<Point2>,
     head: Option<Point2>,
     pub dragging: bool,
@@ -98,14 +105,61 @@ pub struct Find {
 pub type Shared = Rc<RefCell<Selection>>;
 
 impl Selection {
+    /// A selection whose segments' text outlives the frame they were drawn
+    /// in, for a view that draws only part of what can be selected.
+    pub fn keeping_texts() -> Self {
+        Self { keep_texts: true, ..Self::default() }
+    }
     pub fn clear(&mut self) {
         self.anchor = None;
         self.head = None;
         self.dragging = false;
     }
-    /// Forget where segments were drawn; each paints itself back in.
+    /// Forget where segments were drawn; each paints itself back in. A block
+    /// drawn last time keeps the text of just what it drew then, so a part
+    /// folded away since isn't copied or found.
     pub fn forget_layout(&mut self) {
+        if !self.keep_texts {
+            self.texts.clear();
+            self.segments.clear();
+            return;
+        }
+        let mut drawn: Vec<usize> = self.segments.keys().map(|k| k.0).collect();
+        drawn.dedup();
+        for block in drawn {
+            let gone: Vec<Key> = self.texts.range((block, 0)..=(block, usize::MAX)).map(|(k, _)| *k).filter(|k| !self.segments.contains_key(k)).collect();
+            for key in gone {
+                self.texts.remove(&key);
+            }
+        }
         self.segments.clear();
+    }
+    /// Forget the text drawn too: what's shown now is another transcript.
+    pub fn forget_texts(&mut self) {
+        self.segments.clear();
+        self.texts.clear();
+    }
+    /// Whether any of `block` was drawn on the last frame.
+    pub fn laid_out(&self, block: usize) -> bool {
+        self.segments.range((block, 0)..=(block, usize::MAX)).next().is_some()
+    }
+    /// Whether `block` has been drawn since the transcript was opened.
+    pub fn has_text(&self, block: usize) -> bool {
+        self.texts.range((block, 0)..=(block, usize::MAX)).next().is_some()
+    }
+    /// Where `needle` (lowercase) shows in `block`'s drawn text, in reading order.
+    pub fn matches_in(&self, block: usize, needle: &str) -> Vec<(Key, Range<usize>)> {
+        self.texts
+            .range((block, 0)..=(block, usize::MAX))
+            .flat_map(|(key, text)| super::search::find(text, needle).into_iter().map(move |r| (*key, r)))
+            .collect()
+    }
+    /// The same, among the segments laid out on the last frame.
+    pub fn laid_out_matches_in(&self, block: usize, needle: &str) -> Vec<(Key, Range<usize>)> {
+        self.segments
+            .range((block, 0)..=(block, usize::MAX))
+            .flat_map(|(key, segment)| super::search::find(&segment.text, needle).into_iter().map(move |r| (*key, r)))
+            .collect()
     }
     fn ordered(&self) -> Option<(Point2, Point2)> {
         let (a, b) = (self.anchor?, self.head?);
@@ -129,8 +183,8 @@ impl Selection {
     pub fn quoted_span(&self) -> Option<(Point2, Point2)> {
         let (start, mut end) = self.span()?;
         if end.1 == 0 && end.0 > start.0 {
-            if let Some((key, segment)) = self.segments.range(start.0..end.0).next_back() {
-                end = (*key, segment.text.len());
+            if let Some((key, text)) = self.texts.range(start.0..end.0).next_back() {
+                end = (*key, text.len());
             }
         }
         Some((start, end))
@@ -139,9 +193,9 @@ impl Selection {
     pub fn text(&self) -> Option<String> {
         let (start, end) = self.ordered().filter(|(a, b)| a != b)?;
         let mut parts = Vec::new();
-        for (key, segment) in self.segments.range(start.0..=end.0) {
-            if let Some(range) = self.range(*key, segment.text.len()) {
-                parts.push(segment.text.get(range).unwrap_or_default().to_string());
+        for (key, text) in self.texts.range(start.0..=end.0) {
+            if let Some(range) = self.range(*key, text.len()) {
+                parts.push(text.get(range).unwrap_or_default().to_string());
             } else if start.0 < *key && *key < end.0 {
                 parts.push(String::new());
             }
@@ -334,6 +388,7 @@ impl Element for Selectable {
         let (range, found, flash, quoted) = {
             let mut state = self.state.borrow_mut();
             state.segments.insert(self.key, Segment { layout: self.layout.clone(), bounds, text: self.text.clone() });
+            state.texts.insert(self.key, self.text.clone());
             if state.flash.as_ref().is_some_and(|f| f.strength() <= 0.) {
                 state.flash = None;
             }

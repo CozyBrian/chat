@@ -75,13 +75,26 @@ pub enum Glyph {
     Subagent,
     /// Settings: a wheel with spokes and teeth.
     Settings,
+    /// Project search's toggles: whole words, regex, and the file filters.
+    WholeWord,
+    Regex,
+    Filter,
+    /// Symbol kinds, in ⌘K's symbol search.
+    SquareFunction,
+    Variable,
+    Pi,
+    List,
+    Diamond,
+    TypeParam,
+    /// Folding every file of the search results.
+    ChevronsDownUp,
 }
 
 const PREFIX: &str = "app-icons/";
 
 impl Glyph {
     #[cfg(test)]
-    pub const ALL: [Glyph; 56] = [
+    pub const ALL: [Glyph; 66] = [
         Self::Message,
         Self::Compose,
         Self::Branch,
@@ -138,6 +151,16 @@ impl Glyph {
         Self::FolderTree,
         Self::Subagent,
         Self::Settings,
+        Self::WholeWord,
+        Self::Regex,
+        Self::Filter,
+        Self::SquareFunction,
+        Self::Variable,
+        Self::Pi,
+        Self::List,
+        Self::Diamond,
+        Self::TypeParam,
+        Self::ChevronsDownUp,
     ];
     fn file(self) -> &'static str {
         match self {
@@ -197,6 +220,16 @@ impl Glyph {
             Self::FolderTree => "folder-tree.svg",
             Self::Subagent => "subagent.svg",
             Self::Settings => "settings.svg",
+            Self::WholeWord => "whole-word.svg",
+            Self::Regex => "regex.svg",
+            Self::Filter => "list-filter.svg",
+            Self::SquareFunction => "square-function.svg",
+            Self::Variable => "variable.svg",
+            Self::Pi => "pi.svg",
+            Self::List => "list.svg",
+            Self::Diamond => "diamond.svg",
+            Self::TypeParam => "type.svg",
+            Self::ChevronsDownUp => "chevrons-down-up.svg",
         }
     }
 }
@@ -226,6 +259,32 @@ fn svg(file: &str) -> Option<&'static str> {
         }
         "git-fork.svg" => {
             r#"<circle cx="12" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><path d="M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9"/><path d="M12 12v3"/>"#
+        }
+        "whole-word.svg" => {
+            r#"<circle cx="7" cy="12" r="3"/><path d="M10 9v6"/><circle cx="17" cy="12" r="3"/><path d="M14 7v8"/><path d="M22 17v1c0 .5-.5 1-1 1H3c-.5 0-1-.5-1-1v-1"/>"#
+        }
+        "regex.svg" => {
+            r#"<path d="M17 3v10"/><path d="m12.67 5.5 8.66 5"/><path d="m12.67 10.5 8.66-5"/><path d="M9 17a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v2a2 2 0 0 0 2 2h2a2 2 0 0 0 2-2v-2z"/>"#
+        }
+        "list-filter.svg" => r#"<path d="M3 6h18"/><path d="M7 12h10"/><path d="M10 18h4"/>"#,
+        "chevrons-down-up.svg" => r#"<path d="m7 20 5-5 5 5"/><path d="m7 4 5 5 5-5"/>"#,
+        "square-function.svg" => {
+            r#"<rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><path d="M9 17c2 0 2.8-1 2.8-2.8V10c0-2 1-3.3 3.2-3"/><path d="M9 11.2h5.7"/>"#
+        }
+        "variable.svg" => {
+            r#"<path d="M8 21s-4-3-4-9 4-9 4-9"/><path d="M16 3s4 3 4 9-4 9-4 9"/><line x1="15" x2="9" y1="9" y2="15"/><line x1="9" x2="15" y1="9" y2="15"/>"#
+        }
+        "pi.svg" => {
+            r#"<line x1="9" x2="9" y1="4" y2="20"/><path d="M4 7c0-1.7 1.3-3 3-3h13"/><path d="M18 20c-1.7 0-3-1.3-3-3V4"/>"#
+        }
+        "list.svg" => {
+            r#"<path d="M3 12h.01"/><path d="M3 18h.01"/><path d="M3 6h.01"/><path d="M8 12h13"/><path d="M8 18h13"/><path d="M8 6h13"/>"#
+        }
+        "diamond.svg" => {
+            r#"<path d="M2.7 10.3a2.41 2.41 0 0 0 0 3.41l7.59 7.59a2.41 2.41 0 0 0 3.41 0l7.59-7.59a2.41 2.41 0 0 0 0-3.41l-7.59-7.59a2.41 2.41 0 0 0-3.41 0Z"/>"#
+        }
+        "type.svg" => {
+            r#"<polyline points="4 7 4 4 20 4 20 7"/><line x1="9" x2="15" y1="20" y2="20"/><line x1="12" x2="12" y1="4" y2="20"/>"#
         }
         "terminal.svg" => r#"<polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/>"#,
         "file-diff.svg" => {

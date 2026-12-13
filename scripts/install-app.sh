@@ -8,14 +8,18 @@ destination="$install_dir/Chat.app"
 
 usage() {
   cat <<USAGE
-Usage: $(basename "$0") [--choose-identity]
+Usage: $(basename "$0") [--choose-identity] [--no-cli]
 
 Builds Chat.app, signs it and installs it to \$CHAT_INSTALL_DIR (default /Applications).
 
   --choose-identity  List the code-signing identities in your keychain and pick
                      the one to sign with. The choice is saved to
                      .signing-identity and reused by later builds.
+  --no-cli           Don't install the `chat` command (see below).
   -h, --help         Show this help.
+
+Also installs the `chat` command (like VS Code's `code`) to \$CHAT_BIN_DIR
+(default ~/.local/bin), so `chat .` opens the current folder in Chat.
 
 \$CHAT_SIGN_IDENTITY, if set, overrides the saved choice. With neither, the build
 signs with the first Developer ID or Apple Development certificate it finds.
@@ -23,9 +27,11 @@ USAGE
 }
 
 choose_identity=false
+install_cli=true
 for arg in "$@"; do
   case "$arg" in
     --choose-identity) choose_identity=true ;;
+    --no-cli) install_cli=false ;;
     -h|--help) usage; exit 0 ;;
     *) printf 'Unknown option: %s\n\n' "$arg" >&2; usage >&2; exit 1 ;;
   esac
@@ -103,3 +109,15 @@ fi
 
 codesign --verify --deep --strict "$destination"
 printf 'Installed %s\n' "$destination"
+
+if $install_cli; then
+  bin_dir="${CHAT_BIN_DIR:-$HOME/.local/bin}"
+  mkdir -p "$bin_dir"
+  cp "$repo_root/scripts/chat" "$bin_dir/chat"
+  chmod +x "$bin_dir/chat"
+  printf 'Installed the chat command to %s/chat\n' "$bin_dir"
+  case ":$PATH:" in
+    *":$bin_dir:"*) ;;
+    *) printf 'Add %s to your PATH to use `chat .` (e.g. in ~/.zshrc: export PATH="%s:$PATH")\n' "$bin_dir" "$bin_dir" ;;
+  esac
+fi

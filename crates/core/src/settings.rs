@@ -63,6 +63,18 @@ impl SaveMode {
     }
 }
 
+/// Whether a push that lands throws confetti, and where.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Confetti {
+    /// A burst from the push button.
+    #[default]
+    Button,
+    /// A shower across the whole window.
+    Window,
+    Off,
+}
+
 /// A project on the rail: its main folder (where agents run and threads are
 /// filed), the name it goes by, and any further folders it spans.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -77,6 +89,10 @@ pub struct ProjectEntry {
     /// folder is another's too. Without one, that's the main folder's path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// A picture it goes by on the rail in place of its initials: one of its
+    /// own files, mostly, such as its favicon or app icon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<PathBuf>,
 }
 
 /// Earlier settings listed projects as bare paths.
@@ -92,13 +108,15 @@ enum SavedEntry {
         folders: Vec<PathBuf>,
         #[serde(default)]
         key: Option<String>,
+        #[serde(default)]
+        icon: Option<PathBuf>,
     },
 }
 impl From<SavedEntry> for ProjectEntry {
     fn from(saved: SavedEntry) -> Self {
         match saved {
-            SavedEntry::Path(path) => Self { path, name: None, folders: Vec::new(), key: None },
-            SavedEntry::Full { path, name, folders, key } => Self { path, name, folders, key },
+            SavedEntry::Path(path) => Self { path, name: None, folders: Vec::new(), key: None, icon: None },
+            SavedEntry::Full { path, name, folders, key, icon } => Self { path, name, folders, key, icon },
         }
     }
 }
@@ -144,6 +162,8 @@ pub struct Settings {
     pub commit_box_height: Option<f32>,
     /// Whether missions (tiny games from the status bar) are offered; unset means they are.
     pub missions: Option<bool>,
+    /// Whether a push that lands throws confetti, and where.
+    pub confetti: Confetti,
     /// Whether an image's change shows before above after rather than beside it.
     pub image_diff_stacked: bool,
     /// Language servers beside or instead of the defaults, matched by name.
@@ -164,6 +184,39 @@ pub struct Settings {
     /// Where the app was last, to open there again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_open: Option<LastOpen>,
+    /// The tabs open beside each project's chat, by what its threads are
+    /// filed under, to open again on the next launch.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub project_tabs: BTreeMap<String, SavedTabs>,
+}
+
+/// A project's tabs, in order. A launch opens on the chat, whichever was showing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedTabs {
+    pub tabs: Vec<SavedTab>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedTab {
+    pub kind: SavedTabKind,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+}
+
+/// The tabs that can be opened again from nothing but their paths. The rest
+/// (pages, commits' changes, logs, subagents) hold what a restart doesn't keep.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedTabKind {
+    Chat,
+    File(PathBuf),
+    /// A file's change from the Git panel, staged or not.
+    GitDiff(PathBuf, bool),
+    /// A shell in this folder: a new one, since the old one ended with the app.
+    Terminal(PathBuf),
+    /// A repository's commit graph, by its root.
+    Commits(PathBuf),
 }
 
 /// The project and thread on show: the project by what its threads are filed
@@ -254,7 +307,7 @@ mod tests {
     fn projects_read_bare_paths_and_full_entries() {
         let settings: Settings =
             serde_json::from_str(r#"{"projects": ["/a", {"path": "/b", "name": "Bee", "folders": ["/c"]}]}"#).unwrap();
-        assert_eq!(settings.projects[0], ProjectEntry { path: "/a".into(), name: None, folders: vec![], key: None });
+        assert_eq!(settings.projects[0], ProjectEntry { path: "/a".into(), name: None, folders: vec![], key: None, icon: None });
         assert_eq!(settings.projects[1].name.as_deref(), Some("Bee"));
         assert_eq!(settings.projects[1].folders, [PathBuf::from("/c")]);
         let again: Settings = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();

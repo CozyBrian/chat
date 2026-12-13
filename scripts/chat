@@ -1,0 +1,46 @@
+#!/bin/sh
+# Open folders (or files) in Chat from a terminal, like `code .`:
+#
+#   chat .            open the current folder as a project
+#   chat ~/code/app   open that folder
+#   chat notes.md     open a file
+#
+# With no arguments, just brings Chat forward.
+set -eu
+
+if [ "$(uname -s)" != "Darwin" ]; then
+  printf 'chat: only macOS is supported.\n' >&2
+  exit 1
+fi
+
+app="${CHAT_APP:-Chat}"
+
+if [ "$#" -eq 0 ]; then
+  exec open -a "$app"
+fi
+
+# Resolve each argument to an absolute path first: `open` hands the app
+# whatever it is given, and the app doesn't share this shell's directory.
+paths=""
+for arg in "$@"; do
+  if [ ! -e "$arg" ]; then
+    printf 'chat: %s: No such file or directory\n' "$arg" >&2
+    exit 1
+  fi
+  if [ -d "$arg" ]; then
+    abs=$(CDPATH= cd -- "$arg" && pwd -P)
+  else
+    dir=$(CDPATH= cd -- "$(dirname -- "$arg")" && pwd -P)
+    abs="$dir/$(basename -- "$arg")"
+  fi
+  paths="$paths
+$abs"
+done
+
+# One argument per line (paths may hold spaces), handed to `open` untouched.
+IFS='
+'
+set -f
+# shellcheck disable=SC2086
+set -- $paths
+exec open -a "$app" "$@"

@@ -5,12 +5,17 @@ Speaks just enough of the Agent Client Protocol (v1, JSON-RPC over stdio) to
 drive every part of a thread: streamed text, thoughts, tool calls, an edit that
 asks permission first, a plan, usage, switchable model / effort / mode, and
 reloading an earlier session (which replays it, as real agents do).
-A prompt containing "sign in" is refused the way a signed-out agent refuses one.
+A prompt containing "long" answers with some 900 blocks, for a very long
+transcript. A prompt containing "sign in" is refused the way a signed-out agent refuses one.
+"hand off: <task>" hands the task to a child thread through Chat's own tool
+server (delegate_task), and a hand-off's result Chat sends back gets a reply.
 
 Add it to settings.json under "agents":
     {"name": "Mock", "command": "python3", "args": ["scripts/mock-agent.py"]}
 """
 import json
+import os
+import subprocess
 import sys
 import threading
 import time
@@ -24,6 +29,7 @@ next_id = [1000]
 state = {"model": "large", "effort": "high", "mode": "ask"}
 turns = [0]
 client = {"forms": False}  # what the client said it can do
+servers = {}  # session -> the MCP servers the client offered it
 
 
 def send(message):
@@ -150,6 +156,25 @@ def turn(rid, session, prompt, cwd):
             for i, p in enumerate(plan)
         ]})
 
+    # What the person (or another thread) wrote, without the line Chat adds
+    # to say which thread sent it.
+    said = prompt.split("\n", 2)[-1] if prompt.startswith("[Chat:") else prompt
+    if said.startswith("Delegated task"):
+        # Chat waking this thread with what a hand-off came back with.
+        say(session, "agent_message_chunk", "The hand-off came back: " + said.splitlines()[0])
+        return finish(rid, session)
+    if "hand off:" in said.lower():
+        task = said[said.lower().index("hand off:") + len("hand off:"):].strip()
+        call = n + "-delegate"
+        arguments = {"task": task, "role": "review"}
+        update(session, {"sessionUpdate": "tool_call", "toolCallId": call, "title": "delegate_task", "kind": "other",
+                         "status": "in_progress", "rawInput": arguments})
+        ok, text = chat_tool(session, "delegate_task", arguments)
+        update(session, {"sessionUpdate": "tool_call_update", "toolCallId": call, "status": "completed" if ok else "failed",
+                         "content": [{"type": "content", "content": {"type": "text", "text": text}}]})
+        say(session, "agent_message_chunk", "Handed that to a review thread; it will wake me when it's done." if ok else "The hand-off failed: " + text)
+        return finish(rid, session)
+
     if "question" in prompt.lower() and client["forms"]:
         # Asked the way the Claude adapter forwards AskUserQuestion: one pick-one
         # question and its free-text "Other" companion.
@@ -163,6 +188,18 @@ def turn(rid, session, prompt, cwd):
         say(session, "agent_message_chunk", "Answer: " + json.dumps(answer, sort_keys=True))
         return finish(rid, session)
 
+    if "long" in prompt.lower():
+        # A turn of some 900 blocks, to exercise a very long transcript.
+        for i in range(300):
+            if cancelled.is_set():
+                break
+            update(session, {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": f"Step {i}: what next?"}})
+            tool(session, f"{n}-long-{i}", f"Read src/step_{i}.rs", "read", pause=0)
+            text = f"Paragraph {i}: the lighthouse keeper counted the waves again.\n\n```rust\nfn step_{i}() -> u32 {{\n    {i}\n}}\n```\n"
+            update(session, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}})
+            time.sleep(0.005)
+        return finish(rid, session)
+
     if "explain" in prompt.lower():
         # A long written answer, to exercise Markdown and scrolling.
         for line in ESSAY.split("\n"):
@@ -174,7 +211,7 @@ def turn(rid, session, prompt, cwd):
 
     show_plan(0)
     say(session, "agent_thought_chunk", "The user wants a change. I should look before I edit.")
-    say(session, "agent_message_chunk", f"Running on `{state['model']}` at {state['effort']} effort. You said: {prompt.strip()[:200]}\n\nI'll read the code first.")
+    say(session, "agent_message_chunk", f"Running on `{state['model']}` at {state['effort']} effort. You said: {prompt.strip()[:600]}\n\nI'll read the code first.")
     tool(session, n + "-read", "src/main.rs", "read", locations=[{"path": cwd + "/src/main.rs"}])
     tool(session, n + "-search", "fn main", "search", locations=[{"path": cwd + "/Cargo.toml"}, {"path": cwd + "/src/main.rs"}])
     show_plan(1)
@@ -206,6 +243,34 @@ def turn(rid, session, prompt, cwd):
     show_plan(3)
     say(session, "agent_message_chunk", "Done. `main` now greets the current user, and the build passes.")
     finish(rid, session)
+
+
+def chat_tool(session, name, arguments):
+    """Call one of Chat's tools the way a real agent does: start the `chat`
+    MCP server the client offered this session, and ask it over stdio."""
+    server = next((s for s in servers.get(session, []) if s.get("name") == "chat"), None)
+    if server is None:
+        return False, "Chat offered no tool server."
+    env = dict(os.environ)
+    env.update({e["name"]: e["value"] for e in server.get("env", [])})
+    proc = subprocess.Popen([server["command"], *server.get("args", [])], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            text=True, env=env)
+
+    def rpc(rid, method, params):
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}) + "\n")
+        proc.stdin.flush()
+        return json.loads(proc.stdout.readline())
+
+    try:
+        rpc(1, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "mock", "version": "0.1.0"}})
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+        reply = rpc(2, "tools/call", {"name": name, "arguments": arguments})
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=10)
+    result = reply.get("result") or {}
+    text = "".join(c.get("text", "") for c in result.get("content", []))
+    return "error" not in reply and not result.get("isError"), text or json.dumps(reply.get("error"))
 
 
 def finish(rid, session):
@@ -251,6 +316,7 @@ def main():
         elif method == "session/new":
             session = f"mock-{len(cwds) + 1}"
             cwds[session] = params.get("cwd", ".")
+            servers[session] = params.get("mcpServers") or []
             send({"id": rid, "result": {"sessionId": session, "configOptions": options()}})
             update(session, {"sessionUpdate": "available_commands_update", "availableCommands": [
                 {"name": "init", "description": "Write an AGENTS.md for this project"},
@@ -260,6 +326,7 @@ def main():
         elif method == "session/load":
             session = params["sessionId"]
             cwds[session] = params.get("cwd", ".")
+            servers[session] = params.get("mcpServers") or []
             # A real agent replays the conversation; the client should drop it.
             update(session, {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "REPLAYED"}})
             update(session, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "REPLAYED"}})

@@ -199,6 +199,11 @@ impl Store {
                 thread.turn_began = row.turn_began;
                 thread.created_at = row.created_at;
                 thread.active_at = row.active_at;
+                thread.parent = row.parent;
+                thread.root = row.root;
+                thread.hidden = row.hidden;
+                thread.last_mode = row.last_mode;
+                thread.queued = row.queued.into();
                 if thread.state.busy() {
                     self.load_blocks(&mut thread);
                     thread.settle(Some(row.saved_at));
@@ -211,7 +216,7 @@ impl Store {
     fn read_threads(&self, project: &str) -> rusqlite::Result<Vec<ThreadRow>> {
         let mut query = self.read.prepare_cached(
             "SELECT t.id, title, agent, state, unread, session, picks, worktrees, plan, usage, cost,
-                    turn_began, created_at, active_at, saved_at
+                    turn_began, created_at, active_at, saved_at, parent, root, hidden, last_mode, queued
              FROM threads t JOIN projects p ON p.id = t.project
              WHERE p.path = ?1 ORDER BY t.position",
         )?;
@@ -233,6 +238,11 @@ impl Store {
                 created_at: r.get(12)?,
                 active_at: r.get(13)?,
                 saved_at: r.get(14)?,
+                parent: r.get(15)?,
+                root: r.get(16)?,
+                hidden: r.get(17)?,
+                last_mode: r.get(18)?,
+                queued: parse(json(19)?).unwrap_or_default(),
             })
         })?;
         rows.collect()
@@ -263,6 +273,12 @@ impl Store {
         })
     }
 
+    /// A row id for a thread before its first save, for a tool that has to
+    /// name the thread at once (`thread_launch`, `delegate_task`).
+    pub fn reserve_id(&mut self) -> i64 {
+        self.next_id += 1;
+        self.next_id - 1
+    }
     /// What a save has to write for these projects, worked out on the main
     /// thread: every thread's details, and the blocks that changed since the
     /// last save. The threads are marked saved as of now.
@@ -299,6 +315,13 @@ impl Store {
                             turn_began: t.turn_began,
                             created_at: t.created_at,
                             active_at: t.active_at,
+                            links: Some(LinkPlan {
+                                parent: t.parent,
+                                root: t.root,
+                                hidden: t.hidden,
+                                last_mode: t.last_mode.clone(),
+                                queued: json(&t.queued),
+                            }),
                             blocks,
                             turns: std::mem::take(&mut t.finished),
                         }
@@ -307,7 +330,7 @@ impl Store {
                 ProjectPlan { key, threads }
             })
             .collect();
-        Plan { saved_at: now, projects, limits: std::mem::take(&mut self.limits) }
+        Plan { saved_at: now, projects, limits: std::mem::take(&mut self.limits), tasks: Vec::new() }
     }
 
     /// Keep an agent's usage limit readings for the next save, those that changed.
@@ -346,6 +369,14 @@ impl Store {
         &self.path
     }
 
+    /// Every saved hand-off, oldest first.
+    pub fn load_tasks(&self) -> Vec<crate::task::Task> {
+        read_tasks(&self.read).unwrap_or_else(|e| {
+            eprintln!("chat: couldn't read tasks: {e}");
+            Vec::new()
+        })
+    }
+
     /// Recent missions, newest first: enough for the one under way and the streak.
     pub fn load_missions(&self) -> Vec<Mission> {
         read_missions(&self.read).unwrap_or_else(|e| {
@@ -353,6 +384,27 @@ impl Store {
             Vec::new()
         })
     }
+}
+
+fn read_tasks(conn: &Connection) -> rusqlite::Result<Vec<crate::task::Task>> {
+    use crate::task::{Delivery, Task, TaskStatus, role_from};
+    let mut query = conn.prepare("SELECT id, parent, child, prompt, role, status, result, delivery, created_at, ended_at FROM tasks ORDER BY id")?;
+    let rows = query.query_map([], |r| {
+        let (role, status, delivery): (String, String, String) = (r.get(4)?, r.get(5)?, r.get(7)?);
+        Ok(Task {
+            id: r.get(0)?,
+            parent: r.get(1)?,
+            child: r.get(2)?,
+            prompt: r.get(3)?,
+            role: role_from(&role),
+            status: TaskStatus::parse(&status).unwrap_or(TaskStatus::Stopped),
+            result: r.get(6)?,
+            delivery: Delivery::parse(&delivery).unwrap_or(Delivery::Owed),
+            created_at: r.get(8)?,
+            ended_at: r.get(9)?,
+        })
+    })?;
+    rows.collect()
 }
 
 /// Missions read back, at most; a streak longer than this is counted as this.
@@ -438,6 +490,11 @@ struct ThreadRow {
     created_at: Option<i64>,
     active_at: Option<i64>,
     saved_at: i64,
+    parent: Option<i64>,
+    root: Option<i64>,
+    hidden: bool,
+    last_mode: Option<String>,
+    queued: Vec<crate::model::QueuedMessage>,
 }
 
 /// Everything one save writes. Plain data, so it can cross to the thread that
@@ -446,6 +503,8 @@ pub struct Plan {
     saved_at: i64,
     projects: Vec<ProjectPlan>,
     limits: Vec<LimitRow>,
+    /// Hand-offs as they stand, written after their threads.
+    pub tasks: Vec<crate::task::Task>,
 }
 impl Plan {
     /// The threads this save writes no blocks for: what they hold is already
@@ -479,10 +538,20 @@ struct ThreadPlan {
     turn_began: Option<i64>,
     created_at: Option<i64>,
     active_at: Option<i64>,
+    /// `None` for threads imported from before these columns existed.
+    links: Option<LinkPlan>,
     /// `None` for a thread whose blocks aren't read in: they stay as they are.
     blocks: Option<BlockChanges>,
     /// Turns finished since the last save.
     turns: Vec<TurnRecord>,
+}
+/// What a save writes of a thread's ties to others (see the thread_links migration).
+struct LinkPlan {
+    parent: Option<i64>,
+    root: Option<i64>,
+    hidden: bool,
+    last_mode: Option<String>,
+    queued: String,
 }
 struct BlockChanges {
     /// How many blocks the thread has; saved ones past this go.
@@ -521,6 +590,17 @@ pub fn write(conn: &Mutex<Connection>, plan: &Plan) -> rusqlite::Result<()> {
                 write_turn(&tx, t.id, &project.key, &t.agent, turn)?;
             }
         }
+    }
+    for t in &plan.tasks {
+        // Only while both its threads are saved: a deleted thread takes its tasks with it.
+        tx.prepare_cached(
+            "INSERT INTO tasks (id, parent, child, prompt, role, status, result, delivery, created_at, ended_at)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+             WHERE EXISTS (SELECT 1 FROM threads WHERE id = ?2) AND EXISTS (SELECT 1 FROM threads WHERE id = ?3)
+             ON CONFLICT(id) DO UPDATE SET status = excluded.status, result = excluded.result,
+                delivery = excluded.delivery, ended_at = excluded.ended_at",
+        )?
+        .execute(params![t.id, t.parent, t.child, t.prompt, t.role.name(), t.status.as_str(), t.result, t.delivery.as_str(), t.created_at, t.ended_at])?;
     }
     for l in &plan.limits {
         tx.prepare_cached("INSERT INTO limits (at, agent, window, status, used, resets_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?
@@ -647,6 +727,11 @@ fn write_thread(tx: &rusqlite::Transaction, project: i64, t: &ThreadPlan, saved_
         t.id, project, t.position, t.title, t.agent, t.state, t.unread, t.session, t.picks, t.worktrees,
         t.plan, t.usage, t.cost, t.turn_began, t.created_at, t.active_at, saved_at
     ])?;
+    // Apart from the rest: old threads are imported before these columns exist.
+    if let Some(l) = &t.links {
+        tx.prepare_cached("UPDATE threads SET parent = ?2, root = ?3, hidden = ?4, last_mode = ?5, queued = ?6 WHERE id = ?1")?
+            .execute(params![t.id, l.parent, l.root, l.hidden, l.last_mode, l.queued])?;
+    }
     let Some(blocks) = &t.blocks else { return Ok(()) };
     for block in &blocks.writes {
         tx.prepare_cached("INSERT OR REPLACE INTO blocks (thread, seq, body) VALUES (?1, ?2, ?3)")?
@@ -733,6 +818,73 @@ mod tests {
         write_mission(&store.writer(), &open).unwrap();
         let again = Store::open_in(&dir).unwrap();
         assert_eq!(again.load_missions(), vec![open, done]);
+    }
+
+    #[test]
+    fn links_and_queued_messages_survive_a_save_and_load() {
+        use crate::model::Sender;
+        let dir = temp("links");
+        let agents = AgentSpec::defaults();
+        let mut store = Store::open_in(&dir).unwrap();
+        let mut project = Project::chats();
+        let mut thread = Thread::new(1, 0);
+        thread.title = "Child".into();
+        thread.blocks.push(Block::User(Message::now("review it")));
+        thread.state = ThreadState::Done;
+        thread.parent = Some(1);
+        thread.root = Some(1);
+        thread.hidden = true;
+        thread.last_mode = Some("plan".into());
+        // Queued behind a turn that hasn't ended: kept with its sender.
+        thread.state = ThreadState::Running;
+        thread.submit_from(Sender::Thread { id: 1, title: "Parent".into() }, "and this", "and this".into(), false);
+        thread.state = ThreadState::Done;
+        project.threads.push(thread);
+        let mut projects = [project];
+        save(&mut store, &mut projects, &agents);
+
+        let store = Store::open_in(&dir).unwrap();
+        let mut next = 0;
+        let threads = store.load(&projects[0], &agents, 0, &mut next);
+        let t = &threads[0];
+        assert_eq!((t.parent, t.root, t.hidden, t.last_mode.as_deref()), (Some(1), Some(1), true, Some("plan")));
+        assert_eq!(t.queued.len(), 1);
+        assert_eq!(t.queued[0].from, Sender::Thread { id: 1, title: "Parent".into() });
+        assert_eq!(t.queued[0].shown.as_ref(), "and this");
+    }
+
+    #[test]
+    fn tasks_survive_a_save_and_load() {
+        use crate::task::{Delivery, Task, TaskStatus};
+        use crate::thread_tool::Role;
+        let dir = temp("tasks");
+        let agents = AgentSpec::defaults();
+        let mut store = Store::open_in(&dir).unwrap();
+        let mut project = Project::chats();
+        for (id, title) in [(1, "Parent"), (2, "Child")] {
+            let mut t = Thread::new(id, 0);
+            t.title = title.into();
+            t.blocks.push(Block::User(Message::now("hi")));
+            t.state = ThreadState::Done;
+            t.stored = Some(store.reserve_id());
+            project.threads.push(t);
+        }
+        let (parent, child) = (project.threads[0].stored.unwrap(), project.threads[1].stored.unwrap());
+        let mut projects = [project];
+        let task = Task { id: 7, parent, child, prompt: "review it".into(), role: Role::Review, status: TaskStatus::Completed, result: Some("looks fine".into()), delivery: Delivery::Owed, created_at: 1, ended_at: Some(2) };
+        // One for a thread that isn't saved is left out, not an error.
+        let stray = Task { id: 8, child: 999, ..task.clone() };
+        let mut plan = store.plan(&mut projects, &agents);
+        plan.tasks = vec![task.clone(), stray];
+        write(&store.writer(), &plan).unwrap();
+        let mut done = task.clone();
+        done.delivery = Delivery::Delivered;
+        let mut plan = store.plan(&mut projects, &agents);
+        plan.tasks = vec![done.clone()];
+        write(&store.writer(), &plan).unwrap();
+
+        let store = Store::open_in(&dir).unwrap();
+        assert_eq!(store.load_tasks(), vec![done]);
     }
 
     #[test]
@@ -924,16 +1076,16 @@ mod tests {
         };
         let answers = vec![Answer { id: "y".into(), name: "Allow".into(), allow: true }, Answer { id: "n".into(), name: "Reject".into(), allow: false }];
         let blocks = vec![
-            Block::User(Message { text: "one".into(), at: Some(1_000) }),
+            Block::User(Message { text: "one".into(), at: Some(1_000), from: Default::default() }),
             tool("r", Kind::Read, Vec::new()),
             tool("e", Kind::Edit, vec![FileDiff { path: "a.rs".into(), old: Some("a\n".into()), new: "a\nb\nc\n".into() }]),
             Block::Permission(Permission { id: 1, title: "Edit".into(), answers: answers.clone(), chosen: Some("Allow".into()), tool: String::new() }),
             Block::TurnEnded { at: 31_000, worked_ms: 30_000 },
-            Block::User(Message { text: "two".into(), at: Some(100_000) }),
+            Block::User(Message { text: "two".into(), at: Some(100_000), from: Default::default() }),
             Block::Permission(Permission { id: 2, title: "Run".into(), answers, chosen: Some("Reject".into()), tool: String::new() }),
             Block::TurnEnded { at: 190_000, worked_ms: 90_000 },
             // Counted live already: left be.
-            Block::User(Message { text: "three".into(), at: Some(500_000) }),
+            Block::User(Message { text: "three".into(), at: Some(500_000), from: Default::default() }),
             Block::TurnEnded { at: 560_000, worked_ms: 60_000 },
         ];
         {

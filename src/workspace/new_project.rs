@@ -97,30 +97,53 @@ impl Workspace {
     /// Put the project on the rail, based in its first folder, leaving the
     /// projects already there as they are. One with exactly these folders opens instead.
     pub(super) fn create_new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(mut folders) = self.new_project.take_if(|f| !f.is_empty()) else { return };
-        if let Some(existing) = self.same_project(&folders) {
-            self.select_project(existing, cx);
-        } else {
-            let name = self.new_project_input.read(cx).value().trim().to_string();
-            let path = folders.remove(0);
-            let name = (!name.is_empty() && name != crate::model::folder_name(&path)).then_some(name);
-            // Threads are filed under the main folder: one another project is
-            // based in too gets its own place, so the two don't mix.
-            let shared = self.projects.iter().any(|p| p.path.as_ref() == Some(&path));
-            let key = shared.then(|| format!("{}#{}", path.display(), crate::model::now_ms()));
-            let mut project = Project::open(crate::settings::ProjectEntry { path, name, folders, key });
-            // A folder added back keeps the threads it had.
-            if let Some(store) = &self.store {
-                project.threads = store.load(&project, &self.settings.agents, self.settings.agent, &mut self.next_thread);
-            }
-            self.projects.push(project);
-            self.select_project(self.projects.len() - 1, cx);
-            self.save_projects();
-            self.refresh_git(cx);
-            self.find_own_repo(cx);
-        }
+        let Some(folders) = self.new_project.take_if(|f| !f.is_empty()) else { return };
+        let typed_name = self.new_project_input.read(cx).value().trim().to_string();
+        self.add_or_select_project(folders, &typed_name, cx);
         self.composer.update(cx, |c, cx| c.focus(window, cx));
         cx.notify();
+    }
+
+    /// Open `path` as a project, as `chat <folder>` from a terminal does: the
+    /// project already on the rail with just this folder is selected, any
+    /// other is added. A path that isn't a folder is ignored.
+    pub fn open_folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if !path.is_dir() {
+            return;
+        }
+        // Canonical, so `chat .` and `chat ~/code/app` name the same project.
+        let path = path.canonicalize().unwrap_or(path);
+        self.add_or_select_project(vec![path], "", cx);
+        cx.notify();
+    }
+
+    /// Select the project with exactly these folders, or put a new one on the
+    /// rail based in the first. `typed_name` is used when it differs from the
+    /// first folder's own name.
+    fn add_or_select_project(&mut self, mut folders: Vec<PathBuf>, typed_name: &str, cx: &mut Context<Self>) {
+        if folders.is_empty() {
+            return;
+        }
+        if let Some(existing) = self.same_project(&folders) {
+            self.select_project(existing, cx);
+            return;
+        }
+        let path = folders.remove(0);
+        let name = (!typed_name.is_empty() && typed_name != crate::model::folder_name(&path)).then(|| typed_name.to_string());
+        // Threads are filed under the main folder: one another project is
+        // based in too gets its own place, so the two don't mix.
+        let shared = self.projects.iter().any(|p| p.path.as_ref() == Some(&path));
+        let key = shared.then(|| format!("{}#{}", path.display(), crate::model::now_ms()));
+        let mut project = Project::open(crate::settings::ProjectEntry { path, name, folders, key, icon: None });
+        // A folder added back keeps the threads it had.
+        if let Some(store) = &self.store {
+            project.threads = store.load(&project, &self.settings.agents, self.settings.agent, &mut self.next_thread);
+        }
+        self.projects.push(project);
+        self.select_project(self.projects.len() - 1, cx);
+        self.save_projects();
+        self.refresh_git(cx);
+        self.find_own_repo(cx);
     }
 
     pub(super) fn close_new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {

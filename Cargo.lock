@@ -1118,6 +1118,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-web-kit",
  "qrcode",
+ "resvg",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1152,6 +1153,7 @@ dependencies = [
  "notify",
  "objc",
  "rand 0.9.5",
+ "regex",
  "rusqlite",
  "security-framework",
  "serde",
@@ -1177,6 +1179,10 @@ dependencies = [
  "markdown",
  "serde",
  "serde_json",
+ "tree-sitter",
+ "tree-sitter-hcl",
+ "tree-sitter-language",
+ "tree-sitter-prisma-io",
  "unicode-segmentation",
 ]
 
@@ -9384,6 +9390,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tree-sitter-hcl"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a7b2cc3d7121553b84309fab9d11b3ff3d420403eef9ae50f9fd1cd9d9cf012"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
 name = "tree-sitter-html"
 version = "0.23.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9454,6 +9470,16 @@ name = "tree-sitter-md"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ed661bfe3c264961425f77cd89ad2998bf5d629e71ce8bab1e5d7e940d6246e"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-prisma-io"
+version = "1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c35912d65a6adb07f781db46d843bf0464935e267da6ed192705516adafc7c24"
 dependencies = [
  "cc",
  "tree-sitter-language",

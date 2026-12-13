@@ -80,6 +80,7 @@ impl Workspace {
             let mut selection = self.selection.borrow_mut();
             if !self.thread_find_open || needle.trim().is_empty() {
                 selection.find = None;
+                self.find_target.set(None);
                 cx.notify();
                 return;
             }
@@ -92,17 +93,22 @@ impl Workspace {
             });
         }
         if pick {
-            let top = self.transcript.bounds().top();
-            let matches = self.selection.borrow().matches();
+            let hits = self.thread_hits();
             let first = {
                 let selection = self.selection.borrow();
-                matches
-                    .iter()
-                    .find(|(key, r)| selection.position((*key, r.start)).is_some_and(|(p, _)| p.y >= top))
-                    .or(matches.first())
-                    .map(|(key, r)| (*key, r.start))
+                let top = self.transcript.bounds().top();
+                let top_row = self.transcript.0.logical_scroll_top().item_ix;
+                // Drawn where it can be seen, below the top of the view; not
+                // drawn, in a row below the top one.
+                hits.iter()
+                    .find(|hit| match hit {
+                        Hit::Drawn(at) if selection.laid_out(at.0.0) => selection.position(*at).is_some_and(|(p, _)| p.y >= top),
+                        _ => self.row_of_block(hit.block()).is_some_and(|row| row > top_row),
+                    })
+                    .or(hits.first())
+                    .copied()
             };
-            self.set_current_match(first);
+            self.aim_at(first);
         }
         cx.notify();
     }
@@ -112,37 +118,117 @@ impl Workspace {
         if !self.thread_find_open {
             return;
         }
-        let matches = self.selection.borrow().matches();
-        if matches.is_empty() {
+        let hits = self.thread_hits();
+        if hits.is_empty() {
             return;
         }
-        let current = self.selection.borrow().find.as_ref().and_then(|f| f.current);
-        let at = current.and_then(|c| matches.iter().position(|(key, r)| (*key, r.start) == c));
-        let n = matches.len();
+        let at = self.current_hit().and_then(|c| hits.iter().position(|h| *h == c));
+        let n = hits.len();
         let next = match (at, forward) {
             (Some(i), true) => (i + 1) % n,
             (Some(i), false) => (i + n - 1) % n,
             (None, true) => 0,
             (None, false) => n - 1,
         };
-        let (key, range) = &matches[next];
-        self.set_current_match(Some((*key, range.start)));
+        self.aim_at(Some(hits[next]));
         cx.notify();
     }
 
-    /// Make `current` the lit match and scroll it into view.
-    fn set_current_match(&mut self, current: Option<select::Point2>) {
-        let mut selection = self.selection.borrow_mut();
-        let Some(find) = selection.find.as_mut() else { return };
-        find.current = current;
-        let Some((at, line)) = current.and_then(|c| selection.position(c)) else { return };
-        let view = self.transcript.bounds();
-        let margin = px(48.);
-        if at.y >= view.top() + margin && at.y + line <= view.bottom() - margin {
-            return;
+    /// Every match of the find bar's needle in the thread, in reading order.
+    /// A block drawn since the thread opened is searched as drawn; one not
+    /// yet, in its own text. Runs folded away aren't searched.
+    fn thread_hits(&self) -> Vec<Hit> {
+        let selection = self.selection.borrow();
+        let (Some(find), Some(thread)) = (&selection.find, self.current_thread()) else { return Vec::new() };
+        let mut hits = Vec::new();
+        for row in &self.shown.borrow().rows {
+            let super::transcript::Row::Block(block) = *row else { continue };
+            if selection.has_text(block) {
+                hits.extend(selection.matches_in(block, &find.needle).into_iter().map(|(key, r)| Hit::Drawn((key, r.start))));
+            } else if let Some(text) = searchable(thread.blocks.get(block)) {
+                let n = chat_widgets::search::find(text, &find.needle).len();
+                hits.extend((0..n).map(|nth| Hit::Undrawn(block, nth)));
+            }
         }
-        scroll_to_third(&self.transcript, at.y);
-        self.follow = false;
+        hits
+    }
+
+    /// The match the bar counts from: the one on its way into view, else the lit one.
+    fn current_hit(&self) -> Option<Hit> {
+        self.find_target.get().map(|(hit, _)| hit).or_else(|| self.selection.borrow().find.as_ref()?.current.map(Hit::Drawn))
+    }
+
+    /// Make `hit` the match to light. It's lit once drawn (see `resolve_find`);
+    /// one out of view lets go of the end, as it scrolls there.
+    fn aim_at(&mut self, hit: Option<Hit>) {
+        let Some(hit) = hit else {
+            self.find_target.set(None);
+            return;
+        };
+        let in_view = match hit {
+            Hit::Drawn(at) => {
+                let selection = self.selection.borrow();
+                let view = self.transcript.bounds();
+                selection.position(at).is_some_and(|(p, line)| p.y >= view.top() + FIND_MARGIN && p.y + line <= view.bottom() - FIND_MARGIN)
+            }
+            Hit::Undrawn(..) => false,
+        };
+        if !in_view {
+            self.follow = false;
+        }
+        self.find_target.set(Some((hit, FIND_FRAMES)));
+    }
+
+    /// The transcript row block `block` shows in, unless it's folded away.
+    pub(super) fn row_of_block(&self, block: usize) -> Option<usize> {
+        let shown = self.shown.borrow();
+        let at = shown.rows.partition_point(|r| r.block() < block);
+        shown.rows[at..].iter().position(|r| *r == super::transcript::Row::Block(block)).map(|n| at + n)
+    }
+
+    /// Light the match `aim_at` picked once its block is drawn, scrolling it
+    /// to a third of the way down when it's near an edge or out of view. Not
+    /// drawn yet, its row is scrolled to first. Run before the segments are
+    /// forgotten for the next frame.
+    pub(super) fn resolve_find(&self, window: &Window) {
+        let Some((hit, frames)) = self.find_target.get() else { return };
+        let mut selection = self.selection.borrow_mut();
+        let Some(needle) = selection.find.as_ref().map(|f| f.needle.clone()) else {
+            self.find_target.set(None);
+            return;
+        };
+        let block = hit.block();
+        let at = match hit {
+            _ if !selection.laid_out(block) => None,
+            Hit::Drawn(at) => Some(at),
+            Hit::Undrawn(_, nth) => {
+                let drawn = selection.laid_out_matches_in(block, &needle);
+                drawn.get(nth).or(drawn.last()).map(|(key, r)| (*key, r.start))
+            }
+        };
+        let place = at.and_then(|at| selection.position(at).map(|p| (at, p)));
+        let Some((at, (p, line))) = place else {
+            // Bring its row in, and look again once it's drawn.
+            if frames == 0 {
+                self.find_target.set(None);
+                return;
+            }
+            if let Some(row) = self.row_of_block(block) {
+                self.transcript.0.scroll_to(ListOffset { item_ix: row, offset_in_item: px(0.) });
+            }
+            self.find_target.set(Some((hit, frames - 1)));
+            window.request_animation_frame();
+            return;
+        };
+        if let Some(find) = selection.find.as_mut() {
+            find.current = Some(at);
+        }
+        self.find_target.set(None);
+        let view = self.transcript.bounds();
+        if p.y < view.top() + FIND_MARGIN || p.y + line > view.bottom() - FIND_MARGIN {
+            scroll_to_third(&self.transcript, p.y);
+            window.request_animation_frame();
+        }
     }
 
     // ── From a search result ────────────────────────────────────────────────
@@ -168,6 +254,10 @@ impl Workspace {
         let mut selection = self.selection.borrow_mut();
         let Some(reveal) = selection.reveal.take() else { return };
         let Some(key) = selection.revealed(&reveal) else {
+            // A list draws only what's in view: bring the block's row in.
+            if let Some(row) = self.row_of_block(reveal.block) {
+                self.transcript.0.scroll_to(ListOffset { item_ix: row, offset_in_item: px(0.) });
+            }
             if reveal.frames > 0 {
                 selection.reveal = Some(select::Reveal { frames: reveal.frames - 1, ..reveal });
                 window.request_animation_frame();
@@ -188,11 +278,10 @@ impl Workspace {
 
     /// Where the current match is among them all, as the bar shows it.
     pub(super) fn thread_find_count(&self) -> Option<(Option<usize>, usize)> {
-        let selection = self.selection.borrow();
-        let find = selection.find.as_ref()?;
-        let matches = selection.matches();
-        let at = find.current.and_then(|c| matches.iter().position(|(key, r)| (*key, r.start) == c));
-        Some((at, matches.len()))
+        self.selection.borrow().find.as_ref()?;
+        let hits = self.thread_hits();
+        let at = self.current_hit().and_then(|c| hits.iter().position(|h| *h == c));
+        Some((at, hits.len()))
     }
 
     /// The bar floating over the transcript's top corner.
@@ -253,12 +342,44 @@ impl Workspace {
 
 /// Scroll the transcript so what's drawn at `y` sits a third of the way down,
 /// where the eye looks first.
-fn scroll_to_third(transcript: &ScrollHandle, y: Pixels) {
+fn scroll_to_third(transcript: &super::chat::Transcript, y: Pixels) {
     let view = transcript.bounds();
-    let offset = transcript.offset();
-    let max = transcript.max_offset().height;
-    let to = (offset.y - (y - (view.top() + view.size.height / 3.))).clamp(-max, px(0.));
-    transcript.set_offset(point(offset.x, to));
+    transcript.scroll_by(y - (view.top() + view.size.height / 3.));
+}
+
+/// How near the view's edges the current match may sit before it's scrolled
+/// to a third of the way down.
+const FIND_MARGIN: Pixels = px(48.);
+/// Frames to wait for a match's block to be drawn once its row is scrolled to.
+const FIND_FRAMES: u8 = 6;
+
+/// One match of the find bar's needle: where it is in drawn text, or which of
+/// a block's matches it is when the block hasn't been drawn yet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Hit {
+    Drawn(select::Point2),
+    Undrawn(usize, usize),
+}
+
+impl Hit {
+    fn block(self) -> usize {
+        match self {
+            Hit::Drawn(at) => at.0.0,
+            Hit::Undrawn(block, _) => block,
+        }
+    }
+}
+
+/// The text find looks through in a block not drawn yet: what it shows as
+/// selectable text, as written.
+fn searchable(block: Option<&crate::model::Block>) -> Option<&str> {
+    use crate::model::Block;
+    match block? {
+        Block::User(message) => Some(&message.text),
+        Block::Text(text) => Some(text),
+        Block::SignIn { command, .. } => command.as_deref(),
+        _ => None,
+    }
 }
 
 impl Workspace {

@@ -10,6 +10,8 @@ struct ProjectInfo: Decodable, Identifiable, Hashable {
     let unread: Int
     let latest: String?
     let activeAt: Int64?
+    /// Folded away at the foot of the Mac's rail. Missing from older Macs.
+    let folded: Bool?
     var id: String { key }
 
     var initials: String {
@@ -77,6 +79,8 @@ struct Block: Decodable, Identifiable, Hashable {
     let index: Int
     let text: String?
     let at: Int64?
+    /// Who sent a message the person didn't: another thread, or Chat.
+    let from: String?
     // Tools
     let title: String?
     let tool: String?
@@ -103,7 +107,7 @@ struct Block: Decodable, Identifiable, Hashable {
     var id: Int { index }
 
     enum CodingKeys: String, CodingKey {
-        case kind, index, text, at, title, tool, status, output, files, adds, dels
+        case kind, index, text, at, from, title, tool, status, output, files, adds, dels
         case permissionId = "id"
         case detail, answers, chosen, open, questions, answered, skipped
         case workedMs, media

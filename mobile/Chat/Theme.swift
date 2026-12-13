@@ -28,7 +28,9 @@ enum Theme {
         dynamic(lanesLight[i % 8], lanesDark[i % 8])
     }
 
-    static let mono = Font.system(size: 12, design: .monospaced)
+    /// Text styles rather than fixed sizes, so code grows with Dynamic Type.
+    static let mono = Font.caption.monospaced()
+    static let monoSmall = Font.caption2.monospaced()
 
     private static func dynamic(_ light: UInt32, _ dark: UInt32) -> Color {
         Color(UIColor { $0.userInterfaceStyle == .dark ? uiColor(dark) : uiColor(light) })
@@ -80,7 +82,7 @@ struct ProjectTile: View {
             // One path for tab and body, filled once: no seam, no darker overlap.
             FolderShape().fill(color.opacity(0.18))
             Text(project.initials)
-                .font(.system(size: 11, weight: .bold))
+                .font(.caption2.bold())
                 .foregroundStyle(color)
                 .offset(y: 2)
         }
@@ -123,6 +125,13 @@ func relative(_ ms: Int64?) -> String {
 }
 
 extension View {
+    /// Bar buttons in the label colour where bars are glass (iOS 26), as the
+    /// system's own apps have them; the app's tint before that.
+    @ViewBuilder
+    func barTint() -> some View {
+        if #available(iOS 26.0, *) { self.tint(.primary) } else { self }
+    }
+
     /// Liquid Glass where the system has it; frosted material before that.
     @ViewBuilder
     func glass<S: Shape>(_ shape: S) -> some View {

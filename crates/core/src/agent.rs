@@ -98,7 +98,7 @@ impl AgentSpec {
         }
     }
 
-    fn uses_claude_adapter(&self) -> bool {
+    pub(crate) fn uses_claude_adapter(&self) -> bool {
         Path::new(&self.command).file_name() == Some(OsStr::new("claude-agent-acp"))
             || self.args.iter().any(|arg| {
                 arg == CLAUDE_ACP_PACKAGE
@@ -112,7 +112,7 @@ impl AgentSpec {
         self.uses_codex_adapter()
     }
 
-    fn uses_codex_adapter(&self) -> bool {
+    pub(crate) fn uses_codex_adapter(&self) -> bool {
         Path::new(&self.command).file_name() == Some(OsStr::new("codex-acp"))
             || self.args.iter().any(|arg| {
                 arg == CODEX_ACP_PACKAGE
@@ -576,8 +576,23 @@ pub fn connect(
 ) -> (UnboundedSender<Command>, UnboundedReceiver<Event>, impl Future<Output = ()> + Send + 'static) {
     let (command_tx, command_rx) = unbounded();
     let (event_tx, event_rx) = unbounded();
+    // Shared so a retry picks up whatever was queued for the first attempt;
+    // nothing is read from it until the session is ready.
+    let commands = Arc::new(futures::lock::Mutex::new(command_rx));
     let run = async move {
-        let result = run(spec.clone(), cwd, extra, previous, picks, tool, thread, command_rx, event_tx.clone()).await;
+        let attempt = |stderr: Arc<Mutex<String>>| {
+            run(spec.clone(), cwd.clone(), extra.clone(), previous.clone(), picks.clone(), tool.clone(), thread.clone(), commands.clone(), event_tx.clone(), stderr)
+        };
+        let stderr = Arc::new(Mutex::new(String::new()));
+        let mut result = attempt(stderr.clone()).await;
+        // An install npx was cut off in leaves its cache unable to install
+        // again; cleared, the agent starts the next time.
+        if let Err(error) = &result
+            && let Some(dir) = npx_cache_failure(error, &stderr).await
+            && repair_npx_cache(dir).await
+        {
+            result = attempt(Arc::default()).await;
+        }
         let _ = event_tx.unbounded_send(Event::Closed(result.err().map(|e| spec.failure(e))));
     };
     (command_tx, event_rx, run)
@@ -666,7 +681,9 @@ and is faster on large trees. Fall back to `grep` only if `rg` is not installed.
 fn session_meta(spec: &AgentSpec) -> Option<serde_json::Map<String, serde_json::Value>> {
     spec.uses_claude_adapter().then(|| {
         let mut meta = serde_json::Map::new();
-        meta.insert("systemPrompt".into(), serde_json::json!({ "append": SESSION_PROMPT }));
+        // With the thread tools' rules, which other agents get from the tool server's instructions.
+        let prompt = format!("{SESSION_PROMPT}\n\n{}", crate::thread_tool::INSTRUCTIONS);
+        meta.insert("systemPrompt".into(), serde_json::json!({ "append": prompt }));
         meta
     })
 }
@@ -680,8 +697,9 @@ async fn run(
     picks: Vec<(String, String)>,
     tool: Option<Vec<String>>,
     thread: Option<String>,
-    mut commands: UnboundedReceiver<Command>,
+    commands: Arc<futures::lock::Mutex<UnboundedReceiver<Command>>>,
     events: UnboundedSender<Event>,
+    stderr: Arc<Mutex<String>>,
 ) -> Result<(), agent_client_protocol::Error> {
     // Found here rather than at spawn, so a missing command is named along with
     // where it was looked for instead of surfacing as a bare "os error 2".
@@ -715,17 +733,22 @@ async fn run(
         .into_iter()
         .collect();
     let meta = session_meta(&spec);
-    let mut agent = AcpAgent::new(config);
-    if std::env::var_os("CHAT_ACP_LOG").is_some() {
-        agent = agent.with_debug(|line, direction| {
+    let log = std::env::var_os("CHAT_ACP_LOG").is_some();
+    // Stderr is kept for telling why the agent didn't start: the error for a
+    // process that died may or may not carry it.
+    let agent = AcpAgent::new(config).with_debug(move |line, direction| {
+        if matches!(direction, LineDirection::Stderr) {
+            keep_tail(&mut stderr.lock().unwrap_or_else(|e| e.into_inner()), line);
+        }
+        if log {
             let arrow = match direction {
                 LineDirection::Stdin => "→",
                 LineDirection::Stdout => "←",
                 LineDirection::Stderr => "!",
             };
             eprintln!("{arrow} {line}");
-        });
-    }
+        }
+    });
     // Permission requests wait here until the user answers.
     let waiting = Arc::new(Mutex::new(HashMap::new()));
     // And questions, likewise; both share one run of ids.
@@ -841,16 +864,52 @@ async fn run(
                     (session.session_id, session.config_options, session.modes, history)
                 }
             };
+            let mut offered = settings(options.unwrap_or_default(), modes);
+            // The thread's mode is set before it's sent anything, so its first
+            // turn can't run in the agent's own default. A mode filed under
+            // MODE_PICK is one Chat chose for a thread an agent started: if
+            // the agent doesn't take it, the thread doesn't run.
+            let mode_at = offered.iter().position(|s| s.role == Role::Mode);
+            let wanted = picks
+                .iter()
+                .find(|(id, _)| id == MODE_PICK)
+                .map(|(_, v)| (v.clone(), true))
+                .or_else(|| picks.iter().find(|(id, _)| Some(id) == mode_at.map(|at| &offered[at].id)).map(|(_, v)| (v.clone(), false)));
+            if let Some((want, required)) = wanted {
+                let refused = || agent_client_protocol::Error::new(ErrorCode::INVALID_PARAMS, format!("{} doesn't offer mode {want}, so Chat didn't start this thread.", spec.name));
+                match mode_at.filter(|&at| offered[at].choices.iter().any(|c| c.id == want)) {
+                    None if required => return Err(refused()),
+                    None => {}
+                    Some(at) if offered[at].current != want => {
+                        let id = offered[at].id.clone();
+                        let set = if id == LEGACY_MODE {
+                            connection.send_request(SetSessionModeRequest::new(session_id.clone(), want.clone())).block_task().await.map(|_| offered[at].current = want.clone())
+                        } else {
+                            connection.send_request(SetSessionConfigOptionRequest::new(session_id.clone(), id, want.as_str())).block_task().await.map(|r| {
+                                let legacy: Vec<Setting> = offered.iter().filter(|s| s.id == LEGACY_MODE).cloned().collect();
+                                offered = settings(r.config_options, None);
+                                offered.extend(legacy);
+                            })
+                        };
+                        let took = offered.iter().any(|s| s.role == Role::Mode && s.current == want);
+                        if required && (set.is_err() || !took) {
+                            return Err(refused());
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
             let _ = events.unbounded_send(Event::Ready {
                 agent: ready.agent_info.map(|i| i.title.unwrap_or(i.name)).unwrap_or_else(|| spec.name.clone()),
                 session: session_id.to_string(),
                 history,
-                settings: settings(options.unwrap_or_default(), modes),
+                settings: offered,
                 supports_steering: ready.meta.as_ref()
                     .and_then(|meta| meta.get("steering"))
                     .and_then(|steering| steering["supported"].as_bool())
                     .unwrap_or(false),
             });
+            let mut commands = commands.lock().await;
             // Long requests run as tasks so commands (cancel above all) keep flowing.
             while let Some(command) = commands.next().await {
                 match command {
@@ -966,6 +1025,9 @@ async fn run(
 }
 
 const LEGACY_MODE: &str = "\0mode";
+/// A pick for whichever setting is the agent's permission mode, for a thread
+/// that hasn't met its agent yet and so can't know the setting's id.
+pub const MODE_PICK: &str = LEGACY_MODE;
 
 fn codex_resume_config(inherited: Option<&OsStr>, picks: &[(String, String)]) -> Option<String> {
     let (_, model) = picks.iter().find(|(id, value)| id == "model" && !value.is_empty())?;
@@ -1071,6 +1133,27 @@ fn images_dir() -> PathBuf {
     crate::settings::dir().unwrap_or_else(std::env::temp_dir).join("images")
 }
 
+/// Where a file sent from a phone is kept, by `hash` of its contents. A
+/// picture the agent takes goes in the images folder under the hash, so a
+/// message mentioning it sends the picture itself; anything else keeps its
+/// name, in a folder of its own beside the images.
+pub fn upload_path(hash: &str, name: &str) -> PathBuf {
+    upload_path_in(&images_dir(), hash, name)
+}
+
+fn upload_path_in(images: &Path, hash: &str, name: &str) -> PathBuf {
+    let name: String = Path::new(name)
+        .file_name()
+        .map(|n| n.to_string_lossy().chars().filter(|c| !c.is_control()).take(120).collect())
+        .filter(|n: &String| !n.trim().is_empty() && !n.starts_with('.'))
+        .unwrap_or_else(|| "file".into());
+    let ext = Path::new(&name).extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
+        return images.join(format!("{hash}.{ext}"));
+    }
+    images.with_file_name("uploads").join(hash).join(name)
+}
+
 /// Keep an image in the images folder, named by its contents.
 pub fn store_image(bytes: &[u8], ext: &str) -> Option<PathBuf> {
     store_image_in(&images_dir(), bytes, ext)
@@ -1085,6 +1168,63 @@ fn store_image_in(dir: &Path, bytes: &[u8], ext: &str) -> Option<PathBuf> {
     if !path.exists() {
         std::fs::write(&path, bytes).ok()?;
     }
+    Some(path)
+}
+
+/// Whether an image link is on the web, to be downloaded before it's drawn.
+pub fn is_remote_image(url: &str) -> bool {
+    let url = url.strip_prefix('<').and_then(|u| u.strip_suffix('>')).unwrap_or(url);
+    url.starts_with("https://") || url.starts_with("http://")
+}
+
+/// A web image downloaded into the images folder, named by its address so it's
+/// fetched once. Blocks while curl runs. `None` when it can't be had or isn't a
+/// picture GPUI draws (web addresses often have no extension, so the bytes decide).
+pub fn fetch_remote_image(url: &str) -> Option<PathBuf> {
+    fetch_remote_image_in(&images_dir().join("web"), url)
+}
+
+fn fetch_remote_image_in(dir: &Path, url: &str) -> Option<PathBuf> {
+    use sha2::Digest;
+    let url = url.strip_prefix('<').and_then(|u| u.strip_suffix('>')).unwrap_or(url);
+    if !is_remote_image(url) {
+        return None;
+    }
+    let name = format!("{:x}", sha2::Sha256::digest(url.as_bytes()));
+    let name = &name[..32];
+    std::fs::create_dir_all(dir).ok()?;
+    if let Some(kept) = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| p.file_stem().is_some_and(|s| s == name)) {
+        return Some(kept);
+    }
+    let part = dir.join(format!("{name}.part"));
+    let ok = std::process::Command::new("curl")
+        .args(["-fsSL", "--max-time", "30", "--max-filesize"])
+        .arg(MAX_KEPT_IMAGE.to_string())
+        .args(["-A", "Mozilla/5.0", "-o"])
+        .arg(&part)
+        .arg("--")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    let bytes = ok.then(|| std::fs::read(&part).ok()).flatten();
+    let ext = bytes.as_deref().and_then(|b| match image::guess_format(b).ok()? {
+        image::ImageFormat::Png => Some("png"),
+        image::ImageFormat::Jpeg => Some("jpg"),
+        image::ImageFormat::Gif => Some("gif"),
+        image::ImageFormat::WebP => Some("webp"),
+        image::ImageFormat::Bmp => Some("bmp"),
+        image::ImageFormat::Tiff => Some("tiff"),
+        _ => None,
+    });
+    let Some(ext) = ext else {
+        let _ = std::fs::remove_file(&part);
+        return None;
+    };
+    let path = dir.join(format!("{name}.{ext}"));
+    std::fs::rename(&part, &path).ok()?;
     Some(path)
 }
 
@@ -1104,6 +1244,27 @@ pub fn local_image(url: &str) -> Option<PathBuf> {
 
 /// Images past this size are left where they are rather than copied.
 const MAX_KEPT_IMAGE: u64 = 32 * 1024 * 1024;
+
+/// A copy in the images folder of an image dropped from the temporary folder,
+/// which macOS clears: a screenshot dragged from its floating preview is one.
+/// The copy is still there when the agent reads it, and goes to the agent as
+/// the image itself. Images anywhere else keep their own path.
+pub fn keep_dropped_image(path: &Path) -> Option<PathBuf> {
+    keep_temp_image_in(path, &std::env::temp_dir(), &images_dir())
+}
+
+fn keep_temp_image_in(path: &Path, temp: &Path, dir: &Path) -> Option<PathBuf> {
+    // `/var` is a link to `/private/var`, so compare where both really are.
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    if !is_image(&path.to_string_lossy()) || !real(path).starts_with(real(temp)) {
+        return None;
+    }
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_KEPT_IMAGE) {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    store_image_in(dir, &bytes, &path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase())
+}
 
 /// `text` with the local images it shows copied into the images folder and
 /// pointed at there, so a screenshot an agent left in `/tmp` still shows
@@ -1413,6 +1574,83 @@ async fn find_command(command: &str) -> Result<(PathBuf, Option<String>), String
     rx.await.unwrap_or_else(|_| Err("Couldn't look for the agent's command".to_string()))
 }
 
+/// The npx cache folder an `ENOTEMPTY` failure names, as `…/_npx/<hash>`.
+/// npm moves a package aside to a folder named from its path before
+/// replacing it; an install stopped halfway leaves that folder behind, and
+/// every later install of the package fails on it until it's gone.
+fn broken_npx_cache(message: &str) -> Option<PathBuf> {
+    if !message.contains("ENOTEMPTY") {
+        return None;
+    }
+    let at = message.find("/_npx/")?;
+    let start = message[..at].rfind(|c: char| c.is_whitespace() || c == '\'' || c == '"').map_or(0, |i| i + 1);
+    let rest = &message[at + "/_npx/".len()..];
+    let hash = &rest[..rest.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(rest.len())];
+    let dir = PathBuf::from(&message[start..at]).join("_npx").join(hash);
+    (!hash.is_empty() && dir.is_absolute()).then_some(dir)
+}
+
+/// How much of an agent's stderr is kept, from the end.
+const STDERR_TAIL: usize = 16 * 1024;
+
+fn keep_tail(kept: &mut String, line: &str) {
+    kept.push_str(line);
+    kept.push('\n');
+    if kept.len() > STDERR_TAIL {
+        let mut cut = kept.len() - STDERR_TAIL;
+        while !kept.is_char_boundary(cut) {
+            cut += 1;
+        }
+        kept.drain(..cut);
+    }
+}
+
+/// The broken npx cache behind a failed start, from the error or the agent's
+/// stderr. A process that died can be reported before its stderr is all
+/// read, so that is given a moment to arrive.
+async fn npx_cache_failure(error: &agent_client_protocol::Error, stderr: &Mutex<String>) -> Option<PathBuf> {
+    let error = error.to_string();
+    let found = || broken_npx_cache(&error).or_else(|| broken_npx_cache(&stderr.lock().unwrap_or_else(|e| e.into_inner())));
+    if !error.contains("transport closed") {
+        return found();
+    }
+    for _ in 0..10 {
+        if let Some(dir) = found() {
+            return Some(dir);
+        }
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let _ = tx.send(());
+        });
+        let _ = rx.await;
+    }
+    None
+}
+
+/// When each npx cache folder was last cleared, so threads that hit the same
+/// broken folder together clear it once; the rest retry, and npm has them
+/// wait on the reinstall.
+static REPAIRED: Mutex<Vec<(PathBuf, std::time::Instant)>> = Mutex::new(Vec::new());
+
+/// Clear a broken npx cache folder for npx to install afresh. Whether it's
+/// worth starting the agent again.
+async fn repair_npx_cache(dir: PathBuf) -> bool {
+    {
+        let mut repaired = REPAIRED.lock().unwrap_or_else(|e| e.into_inner());
+        repaired.retain(|(_, at)| at.elapsed() < std::time::Duration::from_secs(120));
+        if repaired.iter().any(|(d, _)| *d == dir) {
+            return true;
+        }
+        repaired.push((dir.clone(), std::time::Instant::now()));
+    }
+    let (tx, rx) = futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(std::fs::remove_dir_all(&dir).is_ok() || !dir.exists());
+    });
+    rx.await.unwrap_or(false)
+}
+
 /// Work out [`shell_path`] on a background thread.
 pub fn warm_shell_path() {
     std::thread::spawn(|| {
@@ -1423,6 +1661,29 @@ pub fn warm_shell_path() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uploads_land_where_the_agent_finds_them() {
+        let images = Path::new("/config/images");
+        // Pictures the agent takes are attached as images: named by contents in the images folder.
+        assert_eq!(upload_path_in(images, "ab12", "IMG_0001.JPG"), Path::new("/config/images/ab12.jpg"));
+        assert_eq!(mentioned_images(&format!("@{} hi", upload_path_in(images, "ab12", "x.png").display()), images), [images.join("ab12.png")]);
+        // Anything else keeps its name, in a folder of its own; no climbing out.
+        assert_eq!(upload_path_in(images, "ab12", "notes.pdf"), Path::new("/config/uploads/ab12/notes.pdf"));
+        assert_eq!(upload_path_in(images, "ab12", "../../etc/passwd"), Path::new("/config/uploads/ab12/passwd"));
+        assert_eq!(upload_path_in(images, "ab12", ".."), Path::new("/config/uploads/ab12/file"));
+        assert_eq!(upload_path_in(images, "ab12", ""), Path::new("/config/uploads/ab12/file"));
+    }
+
+    #[test]
+    fn the_session_prompt_carries_the_thread_rules() {
+        let [claude, codex] = AgentSpec::defaults().try_into().unwrap();
+        let meta = session_meta(&claude).expect("Claude gets a session prompt");
+        let prompt = meta["systemPrompt"]["append"].as_str().unwrap();
+        assert!(prompt.contains("only when the user asks for a new thread"), "{prompt}");
+        assert!(prompt.contains("do the work yourself"));
+        assert!(session_meta(&codex).is_none(), "Codex reads the rules from the tool server's instructions");
+    }
     use futures::executor::block_on;
 
     #[test]
@@ -1432,6 +1693,46 @@ mod tests {
                     @/Users/a/Library/Application Support/Chat/images/ab12.png, then \
                     @/Users/a/Library/Application Support/Chat/images/cd34.jpg. Not @/elsewhere/x.png";
         assert_eq!(super::mentioned_images(text, dir), vec![dir.join("ab12.png"), dir.join("cd34.jpg")]);
+    }
+
+    #[test]
+    fn dropped_screenshots_are_kept_in_the_images_folder() {
+        let root = std::env::temp_dir().join(format!("chat-drop-keep-{}", std::process::id()));
+        let (temp, kept, project) = (root.join("T"), root.join("images"), root.join("project"));
+        let shot = temp.join("TemporaryItems/NSIRD_screencaptureui_x/Screenshot 2026-12-04 at 11.03.47 AM.png");
+        std::fs::create_dir_all(shot.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(&shot, b"\x89PNGshot").unwrap();
+        std::fs::write(temp.join("notes.txt"), b"text").unwrap();
+        std::fs::write(project.join("hero.png"), b"\x89PNGhero").unwrap();
+
+        let copy = keep_temp_image_in(&shot, &temp, &kept).expect("a screenshot in the temp folder is kept");
+        assert_eq!(copy.parent(), Some(kept.as_path()));
+        std::fs::remove_file(&shot).unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), b"\x89PNGshot", "the copy outlives the temp file");
+        // Sent as a mention of the copy, it goes to the agent as the image itself.
+        let text = format!("look @{} please", copy.display());
+        assert_eq!(mentioned_images(&text, &kept), vec![copy.clone()]);
+        assert!(matches!(image_block(&copy), Some(ContentBlock::Image(_))));
+
+        assert_eq!(keep_temp_image_in(&project.join("hero.png"), &temp, &kept), None, "a project image keeps its path");
+        assert_eq!(keep_temp_image_in(&temp.join("notes.txt"), &temp, &kept), None, "only images are copied");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn web_images_are_fetched_once() {
+        use sha2::Digest;
+        let dir = std::env::temp_dir().join(format!("chat-web-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = "https://x.invalid/a?fmt=jpeg";
+        let name = format!("{:x}", sha2::Sha256::digest(url.as_bytes()));
+        std::fs::write(dir.join(format!("{}.jpg", &name[..32])), b"jpg").unwrap();
+        assert_eq!(fetch_remote_image_in(&dir, &format!("<{url}>")), Some(dir.join(format!("{}.jpg", &name[..32]))), "kept from before");
+        assert_eq!(fetch_remote_image_in(&dir, "/tmp/a.png"), None, "not on the web");
+        assert_eq!(fetch_remote_image_in(&dir, "https://x.invalid/b.png"), None, "can't be had");
+        assert!(!std::fs::read_dir(&dir).unwrap().flatten().any(|e| e.path().extension().is_some_and(|x| x == "part")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1623,6 +1924,49 @@ mod tests {
         }
     }
 
+    /// A session started with a mode to run in, sent its prompt at once.
+    fn mock_with_mode(mode: &str) -> Option<impl FnMut() -> Event> {
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/mock-agent.py");
+        std::process::Command::new("python3").arg("--version").output().ok()?;
+        let spec = AgentSpec::new("Mock", "python3", &[script]);
+        let picks = vec![(MODE_PICK.to_owned(), mode.to_owned())];
+        let (commands, mut events, run) = connect(spec, std::env::temp_dir(), Vec::new(), None, picks, None, None);
+        commands.unbounded_send(Command::Prompt("edit the file".into())).unwrap();
+        std::thread::spawn(move || block_on(run));
+        // Keep the sender alive with the receiver.
+        Some(move || {
+            let _ = &commands;
+            block_on(events.next()).expect("connection closed early")
+        })
+    }
+
+    #[test]
+    fn the_mode_a_thread_must_run_in_is_set_before_its_first_prompt() {
+        let Some(mut next) = mock_with_mode("auto") else { return };
+        loop {
+            match next() {
+                Event::Ready { settings, .. } => assert_eq!(settings.iter().find(|s| s.role == Role::Mode).unwrap().current, "auto"),
+                // Mock asks first only in its default mode, "ask".
+                Event::Permission { .. } => panic!("the first turn ran in the agent's own default mode"),
+                Event::TurnEnded(result) => break assert_eq!(result, Ok(Stop::Finished)),
+                Event::Closed(why) => panic!("closed: {why:?}"),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn a_mode_the_agent_lacks_stops_the_session_before_it_runs() {
+        let Some(mut next) = mock_with_mode("yolo") else { return };
+        loop {
+            match next() {
+                Event::Ready { .. } | Event::Text(_) | Event::Permission { .. } => panic!("the session ran without its mode"),
+                Event::Closed(why) => break assert!(matches!(&why, Some(Failure::Other(m)) if m.contains("doesn't offer mode yolo")), "{why:?}"),
+                _ => {}
+            }
+        }
+    }
+
     #[test]
     fn talks_to_the_mock_agent() {
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/mock-agent.py");
@@ -1689,6 +2033,41 @@ mod tests {
 
         commands.unbounded_send(Command::Prompt("sign in".into())).unwrap();
         assert_eq!(next(), Event::TurnEnded(Err(Failure::SignedOut { agent: "Mock".into(), command: None })));
+    }
+
+    #[test]
+    fn finds_the_broken_npx_cache_in_an_enotempty_failure() {
+        let message = r#"Internal error: "Process exited with exit status: 190: npm error code ENOTEMPTY\nnpm error syscall rename\nnpm error path /Users/me/.npm/_npx/d820eb7d96bc2600/node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64\nnpm error dest /Users/me/.npm/_npx/d820eb7d96bc2600/node_modules/@anthropic-ai/.claude-agent-sdk-darwin-arm64-uUso6wUG\nnpm error errno -66""#;
+        assert_eq!(broken_npx_cache(message), Some(PathBuf::from("/Users/me/.npm/_npx/d820eb7d96bc2600")));
+        let quoted = "ENOTEMPTY: directory not empty, rename '/tmp/c/_npx/ab12/node_modules/x' -> '/tmp/c/_npx/ab12/node_modules/.x-1'";
+        assert_eq!(broken_npx_cache(quoted), Some(PathBuf::from("/tmp/c/_npx/ab12")));
+        assert_eq!(broken_npx_cache("npm error code E404 /Users/me/.npm/_npx/d820/node_modules"), None);
+        assert_eq!(broken_npx_cache("ENOTEMPTY rename npm/_npx/d820/node_modules"), None);
+        assert_eq!(broken_npx_cache("ENOTEMPTY /Users/me/.npm/_npx//node_modules"), None);
+    }
+
+    /// An agent whose npx cache is broken is started again once it's cleared.
+    #[test]
+    fn starts_again_after_clearing_a_broken_npx_cache() {
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/mock-agent.py");
+        if std::process::Command::new("python3").arg("--version").output().is_err() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("chat-npx-{}", std::process::id()));
+        let cache = root.join("_npx").join("ab12cd");
+        std::fs::create_dir_all(cache.join("node_modules/.pkg-x1")).unwrap();
+        // Fails the way npx does while the broken folder is there.
+        let launch = format!(
+            "if [ -d '{c}' ]; then echo \"npm error code ENOTEMPTY\" >&2; echo \"npm error path {c}/node_modules/pkg\" >&2; exit 190; fi; exec python3 '{script}'",
+            c = cache.display()
+        );
+        let spec = AgentSpec::new("Mock", "/bin/sh", &["-c", &launch]);
+        let (_commands, mut events, run) = connect(spec, std::env::temp_dir(), Vec::new(), None, Vec::new(), None, None);
+        std::thread::spawn(move || block_on(run));
+        let ready = (0..10).map(|_| block_on(events.next()).expect("connection closed early")).find(|e| !matches!(e, Event::Commands(_)));
+        assert!(matches!(ready, Some(Event::Ready { .. })), "{ready:?}");
+        assert!(!cache.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Reopening a session keeps it, and its replay never reaches the thread.

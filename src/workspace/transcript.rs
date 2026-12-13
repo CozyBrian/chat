@@ -320,7 +320,8 @@ fn image_line(line: &str) -> Option<std::path::PathBuf> {
 
 impl Workspace {
     /// What you sent, rendered as Markdown with mentions as chips, as it looked when typed.
-    fn user_block(&self, colors: Palette, thread: usize, block: usize, message: &crate::model::Message, now: chrono::DateTime<chrono::Local>, on_link: &md::OnLink) -> Div {
+    #[allow(clippy::too_many_arguments)]
+    fn user_block(&self, colors: Palette, thread: usize, block: usize, message: &crate::model::Message, now: chrono::DateTime<chrono::Local>, on_link: &md::OnLink, cx: &mut Context<Self>) -> Div {
         let bubble = div()
             .px_3()
             .py(px(9.))
@@ -341,8 +342,45 @@ impl Workspace {
         col()
             .mt_2()
             .gap_1()
+            .when_some(self.sender_row(colors, thread, block, &message.from, cx), |s, from| s.child(from))
             .child(bubble)
             .when_some(message.at, |s, at| s.child(meta(colors, clock(at, now)).px_1()))
+    }
+
+    /// Who sent a message the person didn't: another thread, with a way back
+    /// to it, or Chat itself (a hand-off's results).
+    fn sender_row(&self, colors: Palette, thread: usize, block: usize, from: &crate::model::Sender, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        use crate::model::Sender;
+        let line = row()
+            .id(SharedString::from(format!("from-{thread}-{block}")))
+            .debug_selector(|| "from-thread".into())
+            .px_1()
+            .gap(px(6.))
+            .text_size(px(crate::theme::scaled_ui(12.)))
+            .text_color(rgb(colors.quiet));
+        match from {
+            Sender::Person => None,
+            Sender::Chat => Some(line.child("From Chat: your hand-offs' results")),
+            Sender::Thread { id, title } => {
+                let row_id = *id;
+                Some(
+                    line.child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(format!("From thread \u{201c}{title}\u{201d}")))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("open-sender-{thread}-{block}")))
+                                .debug_selector(|| "open-sender".into())
+                                .flex_shrink_0()
+                                .px(px(5.))
+                                .rounded(px(4.))
+                                .text_color(rgb(colors.muted))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                                .on_click(cx.listener(move |s, _, _, cx| s.open_thread_row(row_id, cx)))
+                                .child("Open thread"),
+                        ),
+                )
+            }
+        }
     }
 
     pub(super) fn queued_block(&self, colors: Palette, n: usize, text: &SharedString) -> Div {
@@ -394,14 +432,71 @@ impl Workspace {
                     })),
             );
         }
-        row()
+        let open = self.open_thoughts.contains(&key);
+        let group = SharedString::from(format!("thought-row-{thread}-{block}"));
+        let line = row()
+            .id(SharedString::from(format!("thought-line-{thread}-{block}")))
+            .group(group.clone())
             .h(px(25.))
             .gap(px(8.))
             .items_center()
+            .cursor_pointer()
             .text_size(px(crate::theme::scaled_ui(12.5)))
             .text_color(rgb(colors.muted))
             .child(markers)
-            .child(one_line(lines[selected].clone(), 19.).flex_1().min_w_0())
+            .child(if open {
+                one_line("Thought", 19.).flex_1().min_w_0()
+            } else {
+                one_line(lines[selected].clone(), 19.).flex_1().min_w_0()
+            })
+            // The chevron shows on hover, and stays while the thought is open.
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .when(!open, |s| s.opacity(0.).group_hover(group, |s| s.opacity(1.)))
+                    .child(icon(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.)).text_color(rgb(colors.quiet))),
+            )
+            .on_click(cx.listener(move |s, _, _, cx| {
+                if !s.open_thoughts.remove(&key) {
+                    s.open_thoughts.insert(key);
+                }
+                cx.notify();
+            }));
+        if !open {
+            return div().child(line);
+        }
+        // Opened: every line of the thought, wrapped, hung off a thread that
+        // drops from the markers and curls into the last line.
+        let size = crate::theme::scaled_ui(12.5);
+        let thread = rgb(colors.border);
+        let count = lines.len();
+        let mut body = col()
+            .mt(px(-4.))
+            .mb_2()
+            .ml(px(2.))
+            .text_size(px(size))
+            .line_height(relative(1.5))
+            .text_color(rgb(colors.muted));
+        for (i, text) in lines.into_iter().enumerate() {
+            let top = if i == 0 { 4. } else { 0. };
+            let last = i + 1 == count;
+            let rule = div().absolute().left_0().top_0().w(px(12.)).border_l_1().border_color(thread);
+            body = body.child(
+                div()
+                    .relative()
+                    .pl(px(18.))
+                    .pt(px(top))
+                    .when(!last, |s| s.pb(px(4.)))
+                    .child(if last {
+                        // The curl lands level with the middle of the line's first row.
+                        rule.h(px(top + size * 0.75)).border_b_1().rounded_bl(px(10.))
+                    } else {
+                        rule.bottom_0()
+                    })
+                    .child(text),
+            );
+        }
+        col().child(line).child(body)
     }
 
     /// A file path as a mono name and a quiet folder, relative to the project:
@@ -818,7 +913,7 @@ impl Workspace {
     }
 
     /// The agent asking before it acts: the question and one button per answer.
-    fn permission_block(&self, colors: Palette, permission: &Permission, cx: &mut Context<Self>) -> Div {
+    fn permission_block(&self, colors: Palette, scope: usize, permission: &Permission, cx: &mut Context<Self>) -> Div {
         let id = permission.id;
         let mut actions = row().gap_2();
         for (i, Answer { id: answer, name, allow }) in permission.answers.iter().enumerate() {
@@ -826,6 +921,7 @@ impl Workspace {
             actions = actions.child(
                 row()
                     .id(SharedString::from(format!("answer-{id}-{i}")))
+                    .when(allow && i == 0, |s| s.debug_selector(move || format!("permission-allow-{scope}")))
                     .h(px(26.))
                     .px(px(10.))
                     .rounded(px(5.))
@@ -843,7 +939,7 @@ impl Workspace {
                         }
                     })
                     .child(name.clone())
-                    .on_click(cx.listener(move |s, _, _, cx| s.answer(id, Some((answer.clone(), name.clone())), cx))),
+                    .on_click(cx.listener(move |s, _, _, cx| s.answer(scope, id, Some((answer.clone(), name.clone())), cx))),
             );
         }
         let waiting = permission.chosen.is_none();
@@ -966,7 +1062,7 @@ impl Workspace {
                                 .on_click(cx.listener(move |s, _, window, cx| {
                                     s.ask_cursor = Some((thread, id, qi, n));
                                     s.ask_focus.focus(window);
-                                    s.pick(id, field.clone(), value.clone(), cx)
+                                    s.pick(thread, id, field.clone(), value.clone(), cx)
                                 })),
                         );
                     }
@@ -995,7 +1091,7 @@ impl Workspace {
                                 .on_click(cx.listener(move |s, _, window, cx| {
                                     s.ask_cursor = Some((thread, id, qi, n));
                                     s.ask_focus.focus(window);
-                                    s.pick(id, field.clone(), value.into(), cx)
+                                    s.pick(thread, id, field.clone(), value.into(), cx)
                                 })),
                         );
                     }
@@ -1041,8 +1137,8 @@ impl Workspace {
             row()
                 .pl(px(22.))
                 .gap_2()
-                .child(button("Submit", true).on_click(cx.listener(move |s, _, _, cx| s.reply(id, false, cx))))
-                .child(button("Skip", false).on_click(cx.listener(move |s, _, _, cx| s.reply(id, true, cx))))
+                .child(button("Submit", true).on_click(cx.listener(move |s, _, _, cx| s.reply(thread, id, false, cx))))
+                .child(button("Skip", false).on_click(cx.listener(move |s, _, _, cx| s.reply(thread, id, true, cx))))
                 .when(keyed, |s| {
                     s.child(div().flex_1()).child(label(colors, chat_core::text!("↑↓ choose · Space pick · Tab next · {} send · Esc skip", keys("secondary-enter"))).text_color(rgb(colors.quiet)))
                 }),
@@ -1058,7 +1154,7 @@ impl Workspace {
     /// the project's files (agents link them as `src/x.rs`, `src/x.rs:12` or
     /// `file:///…`, or just write them), opened in a tab beside the chat.
     /// ⌘-click shows the path in Finder instead.
-    fn link_opener(&self, cx: &mut Context<Self>) -> md::OnLink {
+    pub(super) fn link_opener(&self, cx: &mut Context<Self>) -> md::OnLink {
         let root = self.current_project().path.clone();
         let this = cx.entity().downgrade();
         std::rc::Rc::new(move |url: &str, window: &mut Window, cx: &mut App| {
@@ -1084,74 +1180,123 @@ impl Workspace {
     /// `selectable` ties the text into the transcript's selection.
     pub(super) fn block_rows(&self, window: &Window, colors: Palette, scope: usize, blocks: &[Block], live: bool, selectable: bool, cx: &mut Context<Self>) -> Vec<Div> {
         let on_link = self.link_opener(cx);
-        let mut rows: Vec<Div> = Vec::new();
         let now = chrono::Local::now();
-        let mode = self.settings.activity;
-        // Runs of thinking and tool calls fold away once something follows
-        // them; the run the agent is still in stays live.
-        let mut folds: HashMap<usize, usize> = HashMap::new();
-        if mode != ActivityMode::Visible {
-            for run in activity_runs(blocks) {
-                if run.end < blocks.len() || !live || mode == ActivityMode::Hidden {
-                    folds.insert(run.start, run.end);
-                }
+        self.row_plan(scope, blocks, live)
+            .into_iter()
+            .map(|row| self.render_row(window, colors, scope, blocks, row, selectable, now, &on_link, cx))
+            .collect()
+    }
+
+    /// The rows `blocks` show as, without drawing any: cheap enough to work
+    /// out on every frame, so a long thread draws only the rows in view.
+    pub(super) fn row_plan(&self, scope: usize, blocks: &[Block], live: bool) -> Vec<Row> {
+        row_plan(blocks, live, self.settings.activity, |start| self.open_summaries.contains(&(scope, start)))
+    }
+
+    /// One row of a transcript, as `row_plan` laid it out.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_row(
+        &self,
+        window: &Window,
+        colors: Palette,
+        scope: usize,
+        blocks: &[Block],
+        at: Row,
+        selectable: bool,
+        now: chrono::DateTime<chrono::Local>,
+        on_link: &md::OnLink,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let i = match at {
+            Row::Summary(start, end) => return self.summary_line(colors, scope, start, activity_summary(&blocks[start..end]), cx),
+            Row::Block(i) => i,
+        };
+        match &blocks[i] {
+            Block::User(message) => self.user_block(colors, scope, i, message, now, on_link, cx),
+            Block::TurnEnded { at, worked_ms } => {
+                row().h(px(22.)).child(meta(colors, format!("Worked for {} · {}", duration(*worked_ms), clock(*at, now))))
+            }
+            Block::Text(text) => div().py(px(5.)).child(md::render(
+                SharedString::from(format!("md-{}-{i}", scope)),
+                text.trim(),
+                md::Breaks::Hard,
+                colors,
+                mono(),
+                px(crate::theme::mono_size()),
+                selectable.then(|| (self.selection.clone(), i)),
+                Some(on_link.clone()),
+            )),
+            Block::Thought(text) => self.thought_block(colors, scope, i, text, cx),
+            Block::Tool(tool) => self.tool_block(window, colors, scope, i, tool, cx),
+            Block::Permission(permission) => self.permission_block(colors, scope, permission, cx),
+            Block::Ask(ask) => self.ask_block(window, colors, scope, ask, cx),
+            Block::Notice(text) => row()
+                .items_start()
+                .py(px(4.))
+                .gap_2()
+                .text_size(px(crate::theme::scaled_ui(12.5)))
+                .text_color(rgb(colors.muted))
+                .child(row().h(px(19.)).child(icon(IconName::Info).size(px(13.)).text_color(rgb(colors.quiet))))
+                .child(div().flex_1().min_w_0().line_height(relative(1.5)).child(text.clone())),
+            Block::SignIn { agent, command } => self.sign_in_block(colors, scope, i, agent, command.as_deref()),
+            Block::Handoff { from, to, at, .. } => row()
+                .py(px(6.))
+                .gap_2()
+                .child(div().flex_1().h(px(1.)).bg(rgb(colors.border)))
+                .child(meta(colors, format!("Handed off from {from} to {to} · {}", clock(*at, now))))
+                .child(div().flex_1().h(px(1.)).bg(rgb(colors.border))),
+        }
+    }
+}
+
+/// One row of a transcript: a block, or the line a folded run of activity
+/// (`start..end`) shows as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Row {
+    Block(usize),
+    Summary(usize, usize),
+}
+
+impl Row {
+    /// The first block the row shows.
+    pub(super) fn block(self) -> usize {
+        match self {
+            Row::Block(i) | Row::Summary(i, _) => i,
+        }
+    }
+}
+
+/// The rows `blocks` show as: runs of thinking and tool calls fold away once
+/// something follows them (the run the agent is still in stays live, when
+/// `live`), into a summary line, followed by the run when `open` says the line
+/// at its start was opened. Hidden, they're left out.
+fn row_plan(blocks: &[Block], live: bool, mode: ActivityMode, open: impl Fn(usize) -> bool) -> Vec<Row> {
+    let mut folds: HashMap<usize, usize> = HashMap::new();
+    if mode != ActivityMode::Visible {
+        for run in activity_runs(blocks) {
+            if run.end < blocks.len() || !live || mode == ActivityMode::Hidden {
+                folds.insert(run.start, run.end);
             }
         }
-        let mut skip_until = 0;
-        for (i, block) in blocks.iter().enumerate() {
-            if i < skip_until {
+    }
+    let mut rows = Vec::with_capacity(blocks.len());
+    let mut i = 0;
+    while i < blocks.len() {
+        if let Some(&end) = folds.get(&i) {
+            if mode == ActivityMode::Hidden {
+                i = end;
                 continue;
             }
-            if let Some(&end) = folds.get(&i) {
-                if mode == ActivityMode::Hidden {
-                    skip_until = end;
-                    continue;
-                }
-                let line = activity_summary(&blocks[i..end]);
-                rows.push(self.summary_line(colors, scope, i, line, cx));
-                if !self.open_summaries.contains(&(scope, i)) {
-                    skip_until = end;
-                    continue;
-                }
+            rows.push(Row::Summary(i, end));
+            if !open(i) {
+                i = end;
+                continue;
             }
-            rows.push(match block {
-                Block::User(message) => self.user_block(colors, scope, i, message, now, &on_link),
-                Block::TurnEnded { at, worked_ms } => {
-                    row().h(px(22.)).child(meta(colors, format!("Worked for {} · {}", duration(*worked_ms), clock(*at, now))))
-                }
-                Block::Text(text) => div().py(px(5.)).child(md::render(
-                    SharedString::from(format!("md-{}-{i}", scope)),
-                    text.trim(),
-                    md::Breaks::Hard,
-                    colors,
-                    mono(),
-                    px(crate::theme::mono_size()),
-                    selectable.then(|| (self.selection.clone(), i)),
-                    Some(on_link.clone()),
-                )),
-                Block::Thought(text) => self.thought_block(colors, scope, i, text, cx),
-                Block::Tool(tool) => self.tool_block(window, colors, scope, i, tool, cx),
-                Block::Permission(permission) => self.permission_block(colors, permission, cx),
-                Block::Ask(ask) => self.ask_block(window, colors, scope, ask, cx),
-                Block::Notice(text) => row()
-                    .items_start()
-                    .py(px(4.))
-                    .gap_2()
-                    .text_size(px(crate::theme::scaled_ui(12.5)))
-                    .text_color(rgb(colors.muted))
-                    .child(row().h(px(19.)).child(icon(IconName::Info).size(px(13.)).text_color(rgb(colors.quiet))))
-                    .child(div().flex_1().min_w_0().line_height(relative(1.5)).child(text.clone())),
-                Block::SignIn { agent, command } => self.sign_in_block(colors, scope, i, agent, command.as_deref()),
-                Block::Handoff { from, to, at, .. } => row()
-                    .py(px(6.))
-                    .gap_2()
-                    .child(div().flex_1().h(px(1.)).bg(rgb(colors.border)))
-                    .child(meta(colors, format!("Handed off from {from} to {to} · {}", clock(*at, now))))
-                    .child(div().flex_1().h(px(1.)).bg(rgb(colors.border))),
-            });
         }
-        rows
+        rows.push(Row::Block(i));
+        i += 1;
     }
+    rows
 }
 
 #[cfg(test)]
@@ -1189,6 +1334,29 @@ mod tests {
             locations: file.map(|f| vec![f.into()]).unwrap_or_default(),
             subagent: None,
         })
+    }
+
+    #[test]
+    fn rows_fold_runs_of_activity() {
+        use super::{Row, row_plan};
+        use crate::settings::ActivityMode;
+        let blocks = vec![
+            Block::Text("Looking".into()),
+            Block::Thought("Planning".into()),
+            tool(Kind::Read, Status::Done, None),
+            Block::Text("Found it".into()),
+            tool(Kind::Execute, Status::Done, None),
+        ];
+        let shut = |_| false;
+        assert_eq!(row_plan(&blocks, true, ActivityMode::Summary, shut), [Row::Block(0), Row::Summary(1, 3), Row::Block(3), Row::Block(4)], "the live run stays open");
+        assert_eq!(row_plan(&blocks, false, ActivityMode::Summary, shut), [Row::Block(0), Row::Summary(1, 3), Row::Block(3), Row::Summary(4, 5)]);
+        assert_eq!(
+            row_plan(&blocks, false, ActivityMode::Summary, |start| start == 1),
+            [Row::Block(0), Row::Summary(1, 3), Row::Block(1), Row::Block(2), Row::Block(3), Row::Summary(4, 5)],
+            "an opened summary shows its run below it"
+        );
+        assert_eq!(row_plan(&blocks, true, ActivityMode::Hidden, shut), [Row::Block(0), Row::Block(3)]);
+        assert_eq!(row_plan(&blocks, false, ActivityMode::Visible, shut).len(), 5);
     }
 
     #[test]

@@ -27,7 +27,7 @@ use super::ui::*;
 use super::*;
 use crate::icons::Glyph;
 use gpui_component::{
-    IconName, Sizable,
+    IconName, Selectable as _, Sizable,
     button::{Button, ButtonVariants},
     input::{BlockRow, Decorations, GutterRow, Input, InputEvent, Position, RopeExt as _, TabSize, TextMouse, TextMouseKind},
 };
@@ -38,6 +38,86 @@ use std::collections::BTreeMap;
 const SYNC_DELAY: Duration = Duration::from_millis(150);
 /// The change bar's room, between the line numbers and the code.
 const BAR: f32 = 13.;
+
+/// How a file that can be drawn (Markdown, SVG) shows in its tab.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Preview {
+    #[default]
+    Source,
+    /// Source on the left, drawn on the right.
+    Split,
+    Rendered,
+}
+
+/// What a file draws as, when it draws as more than text.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Drawable {
+    Markdown,
+    Svg,
+}
+
+/// An SVG drawn as a PNG at twice its size, for sharpness, with the size it
+/// shows at. GPUI decodes SVG images itself, but leaves their red and blue
+/// swapped, so the file is drawn here instead.
+#[derive(Clone)]
+struct SvgPicture {
+    image: std::sync::Arc<Image>,
+    width: f32,
+    height: f32,
+}
+
+thread_local! {
+    /// The last drawing of each SVG, by a hash of the text it was drawn from:
+    /// drawing again on every frame would be slow.
+    static SVG_PICTURES: RefCell<HashMap<PathBuf, (u64, Option<SvgPicture>)>> = RefCell::default();
+}
+
+fn svg_picture(path: &Path, text: &str) -> Option<SvgPicture> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    let hash = hasher.finish();
+    if let Some(hit) = SVG_PICTURES.with_borrow(|c| c.get(path).filter(|(h, _)| *h == hash).map(|(_, p)| p.clone())) {
+        return hit;
+    }
+    let picture = draw_svg(path, text);
+    SVG_PICTURES.with_borrow_mut(|c| c.insert(path.to_path_buf(), (hash, picture.clone())));
+    picture
+}
+
+fn draw_svg(path: &Path, text: &str) -> Option<SvgPicture> {
+    use resvg::{tiny_skia, usvg};
+    static FONTS: std::sync::LazyLock<std::sync::Arc<usvg::fontdb::Database>> = std::sync::LazyLock::new(|| {
+        let mut db = usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        std::sync::Arc::new(db)
+    });
+    const SCALE: f32 = 2.;
+    let options = usvg::Options { resources_dir: path.parent().map(Path::to_path_buf), fontdb: FONTS.clone(), ..Default::default() };
+    let tree = usvg::Tree::from_str(text, &options).ok()?;
+    let size = tree.size();
+    let (w, h) = ((size.width() * SCALE).ceil() as u32, (size.height() * SCALE).ceil() as u32);
+    let mut pixmap = tiny_skia::Pixmap::new(w.clamp(1, 8192), h.clamp(1, 8192))?;
+    resvg::render(&tree, tiny_skia::Transform::from_scale(SCALE, SCALE), &mut pixmap.as_mut());
+    let rgba: Vec<u8> = pixmap.pixels().iter().flat_map(|p| {
+        let c = p.demultiply();
+        [c.red(), c.green(), c.blue(), c.alpha()]
+    }).collect();
+    let mut png = Vec::new();
+    image::RgbaImage::from_raw(pixmap.width(), pixmap.height(), rgba)?
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .ok()?;
+    Some(SvgPicture { image: std::sync::Arc::new(Image::from_bytes(ImageFormat::Png, png)), width: size.width(), height: size.height() })
+}
+
+pub(super) fn drawable(path: &Path) -> Option<Drawable> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "md" | "markdown" | "mdx" | "mdown" | "mkd" => Some(Drawable::Markdown),
+        "svg" => Some(Drawable::Svg),
+        _ => None,
+    }
+}
 
 /// A file open in an editor.
 pub(super) struct Edit {
@@ -373,12 +453,8 @@ impl Workspace {
         let decorations = self.decorations(&path, edit, cx);
         edit.input.update(cx, |s, _| s.decorations = decorations);
         let leave = path.clone();
-        col()
-            .size_full()
-            .child(pane_header(colors, Glyph::FileCode, &relative, self.file_header(&path, edit, cx)))
-            .children(self.conflict_banner(&path, edit, cx))
-            .child(
-                div()
+        let preview = drawable(&path).map(|kind| (kind, self.previews.get(&path).copied().unwrap_or_default()));
+        let editor = div()
                     .id("file-editor")
                     .debug_selector(|| "file-editor".into())
                     .flex_1()
@@ -392,9 +468,85 @@ impl Workspace {
                         }
                     }))
                     // The input sets its own size from the interface's; the editor's wins.
-                    .child(Input::new(&edit.input).appearance(false).h_full().text_size(px(crate::theme::editor_size())).line_height(px(crate::theme::editor_line_height()))),
-            )
+                    .child(Input::new(&edit.input).appearance(false).h_full().text_size(px(crate::theme::editor_size())).line_height(px(crate::theme::editor_line_height())));
+        let body = match preview {
+            None | Some((_, Preview::Source)) => editor.into_any_element(),
+            Some((kind, Preview::Rendered)) => div().flex_1().min_h_0().child(self.rendered(&path, kind, cx)).into_any_element(),
+            Some((kind, Preview::Split)) => row()
+                .flex_1()
+                .min_h_0()
+                .map(|mut d| {
+                    d.style().align_items = Some(AlignItems::Stretch);
+                    d
+                })
+                .child(editor.flex_basis(gpui::relative(0.5)).min_w_0())
+                .child(div().w(px(1.)).flex_shrink_0().bg(rgb(colors.border)))
+                .child(div().flex_1().flex_basis(gpui::relative(0.5)).min_w_0().child(self.rendered(&path, kind, cx)))
+                .into_any_element(),
+        };
+        col()
+            .size_full()
+            .child(pane_header(colors, Glyph::FileCode, &relative, self.file_header(&path, edit, cx)))
+            .children(self.conflict_banner(&path, edit, cx))
+            .child(body)
             .into_any_element()
+    }
+
+    /// The file as it draws, from the editor's text so it follows typing.
+    fn rendered(&self, path: &Path, kind: Drawable, cx: &mut Context<Self>) -> AnyElement {
+        let colors = palette(cx);
+        let Some(Ok(file)) = self.files.get(path) else { return div().into_any_element() };
+        match kind {
+            Drawable::Markdown => div()
+                .id("file-rendered")
+                .debug_selector(|| "file-rendered".into())
+                .size_full()
+                .overflow_y_scroll()
+                .map(own_axis)
+                .bg(rgb(colors.panel))
+                .child(
+                    div().max_w(px(820.)).mx_auto().px_6().py_5().child(chat_widgets::md::render(
+                        format!("file-md-{}", path.display()).into(),
+                        &file.text,
+                        chat_widgets::md::Breaks::Soft,
+                        colors,
+                        mono(),
+                        px(crate::theme::mono_size()),
+                        None,
+                        None,
+                    )),
+                )
+                .into_any_element(),
+            Drawable::Svg => {
+                let shown = match svg_picture(path, &file.text) {
+                    Some(picture) => div()
+                        .relative()
+                        .size_full()
+                        // Never larger than the SVG's own size, which the picture is twice of.
+                        .max_w(px(picture.width))
+                        .max_h(px(picture.height))
+                        .overflow_hidden()
+                        .child(img(picture.image).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Contain))
+                        .into_any_element(),
+                    None => div()
+                        .text_color(rgb(colors.quiet))
+                        .text_size(px(crate::theme::scaled_ui(12.)))
+                        .child("This SVG couldn't be drawn.")
+                        .into_any_element(),
+                };
+                div()
+                    .id("file-rendered")
+                    .debug_selector(|| "file-rendered".into())
+                    .size_full()
+                    .p_4()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgb(colors.panel))
+                    .child(shown)
+                    .into_any_element()
+            }
+        }
     }
 
     /// What the file's header shows right of its path.
@@ -440,6 +592,25 @@ impl Workspace {
                 )
             })
             .child(label(colors, format!("{count} lines")))
+            .when(drawable(path).is_some(), |s| {
+                let current = self.previews.get(path).copied().unwrap_or_default();
+                let mode = |id: &'static str, glyph: gpui_component::Icon, tip: &'static str, value: Preview, cx: &mut Context<Self>| {
+                    let path = path.to_path_buf();
+                    div().debug_selector(move || id.into()).child(
+                        Button::new(id).icon(glyph).ghost().xsmall().selected(current == value).tooltip(tip).on_click(cx.listener(move |s, _, _, cx| {
+                            s.previews.insert(path.clone(), value);
+                            cx.notify();
+                        })),
+                    )
+                };
+                s.child(
+                    row()
+                        .gap(px(2.))
+                        .child(mode("preview-source", Glyph::FileCode.into(), "Source", Preview::Source, cx))
+                        .child(mode("preview-split", Glyph::Columns.into(), "Side by side", Preview::Split, cx))
+                        .child(mode("preview-rendered", IconName::Eye.into(), "Rendered", Preview::Rendered, cx)),
+                )
+            })
             .child(self.open_with_button(path, cx))
             .when(has_blame, |s| {
                 s.child(toggle(colors, "file-blame", Glyph::Branch, "Blame", self.show_blame).on_click(cx.listener(|s, _, _, cx| {

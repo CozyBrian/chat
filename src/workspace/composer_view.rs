@@ -6,11 +6,19 @@ use super::chat::CHAT_DROP;
 use crate::{icons::Glyph, menu::{Entry, Item}};
 use gpui_component::{Icon, IconName, tooltip::Tooltip};
 
-/// Chips for dropped or pasted paths, a space after each.
-fn dropped_paths(paths: &[PathBuf], root: Option<&Path>) -> super::composer::Draft {
+/// Chips for dropped or pasted paths, a space after each. A path `keep` copies
+/// (see `agent::keep_dropped_image`) is a chip for the copy under its own name,
+/// sent whole as pasted images are, since only that attaches it as an image.
+fn dropped_paths(paths: &[PathBuf], root: Option<&Path>, keep: impl Fn(&Path) -> Option<PathBuf>) -> super::composer::Draft {
     let mut draft = super::composer::Draft::default();
     for path in paths {
-        draft.push_chip(super::mentions::path_mention(path, root));
+        draft.push_chip(match keep(path) {
+            Some(copy) => FileMention {
+                label: path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned(),
+                ..super::mentions::path_mention(&copy, None)
+            },
+            None => super::mentions::path_mention(path, root),
+        });
         draft.push_text(" ");
     }
     draft
@@ -43,7 +51,12 @@ pub(super) fn replace_file_mentions(draft: &super::composer::Draft, mode: Mentio
     draft.render(|mention| match mode {
         Mentions::Names => mention.label.clone(),
         Mentions::Paths => mention.sent.clone(),
-        Mentions::Chips => format!("[{}](<chip:{}|{}>)", escape_markdown(&mention.label), mention.icon, mention.reference.replace(['<', '>', '\n'], "")),
+        Mentions::Chips => format!(
+            "[{}](<chip:{}|{}>)",
+            escape_markdown(&mention.label),
+            chat_widgets::mention::chip_icon(&mention.icon, mention.image.as_deref()),
+            mention.reference.replace(['<', '>', '\n'], "")
+        ),
     })
 }
 
@@ -99,7 +112,7 @@ impl Workspace {
     /// Dropped or pasted files and folders, as chips at the caret.
     pub(super) fn insert_dropped_paths(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
         let root = self.current_project().path.as_deref();
-        let draft = dropped_paths(paths, root);
+        let draft = dropped_paths(paths, root, crate::agent::keep_dropped_image);
         self.composer.update(cx, |input, cx| {
             if !draft.is_empty() {
                 input.insert_content(draft, cx);
@@ -341,6 +354,23 @@ mod tests {
         assert_eq!(replace_file_mentions(&draft, Mentions::Paths), "see @src/main.rs");
         let chip = replace_file_mentions(&draft, Mentions::Chips);
         assert!(chip.starts_with("see [main.rs](<chip:") && chip.ends_with("|@src/main.rs>)"));
+    }
+
+    #[test]
+    fn dropped_screenshot_chip_points_at_its_kept_copy() {
+        let shot = Path::new("/var/folders/x/T/TemporaryItems/NSIRD_screencaptureui_x/Screenshot 1.png");
+        let copy = Path::new("/config/images/00ab.png");
+        let hero = Path::new("/project/public/hero.png");
+        let keep = |p: &Path| (p == shot).then(|| copy.to_path_buf());
+        let draft = super::dropped_paths(&[shot.to_path_buf(), hero.to_path_buf()], Some(Path::new("/project")), keep);
+        let chips = draft.render(|c| format!("[{} {}]", c.label, c.image.as_deref().unwrap_or(Path::new("")).display()));
+        // The screenshot's chip keeps its name and shows the copy; other images keep their own path.
+        assert_eq!(chips, "[Screenshot 1.png /config/images/00ab.png] [hero.png /project/public/hero.png] ");
+        assert_eq!(replace_file_mentions(&draft, Mentions::Paths), "@/config/images/00ab.png @public/hero.png ");
+        // A project holding the images folder (the home folder, say) still sends
+        // the copy's whole path, which is what attaches it as an image.
+        let draft = super::dropped_paths(&[shot.to_path_buf()], Some(Path::new("/config")), keep);
+        assert_eq!(replace_file_mentions(&draft, Mentions::Paths), "@/config/images/00ab.png ");
     }
 
     #[test]

@@ -42,9 +42,18 @@ pub struct SyntaxHighlighter {
 }
 
 struct TextProvider<'a>(&'a Rope);
+/// A node's text, chunk by chunk, for query predicates (`#eq?`, `#match?`,
+/// `#any-of?`).
+///
+/// (chat) Upstream advanced the cursor before yielding, so it skipped the
+/// chunk the node starts in (a small text, being one chunk, gave nothing), and
+/// it yielded whole chunks rather than the node's bytes. Every text predicate
+/// failed or compared the wrong text.
 struct ByteChunks<'a> {
     cursor: ChunkCursor<'a>,
+    start: usize,
     end: usize,
+    started: bool,
 }
 impl<'a> tree_sitter::TextProvider<&'a [u8]> for TextProvider<'a> {
     type I = ByteChunks<'a>;
@@ -55,7 +64,9 @@ impl<'a> tree_sitter::TextProvider<&'a [u8]> for TextProvider<'a> {
 
         ByteChunks {
             cursor,
+            start: range.start,
             end: range.end,
+            started: false,
         }
     }
 }
@@ -64,14 +75,17 @@ impl<'a> Iterator for ByteChunks<'a> {
     type Item = &'a [u8];
 
     fn next(&mut self) -> Option<Self::Item> {
-        let cursor = &mut self.cursor;
-        let end = self.end;
-
-        if cursor.next() && cursor.byte_offset() < end {
-            Some(cursor.chunk().as_bytes())
-        } else {
-            None
+        if std::mem::replace(&mut self.started, true) && !self.cursor.next() {
+            return None;
         }
+        let offset = self.cursor.byte_offset();
+        if offset >= self.end {
+            return None;
+        }
+        let chunk = self.cursor.chunk().as_bytes();
+        let from = self.start.saturating_sub(offset).min(chunk.len());
+        let to = (self.end - offset).min(chunk.len());
+        Some(&chunk[from..to])
     }
 }
 

@@ -56,6 +56,9 @@ struct PairView: View {
                     .font(.footnote)
                     .padding(.top, 18)
             }
+            // On iPad, a phone-width column in the middle rather than text across the screen.
+            .frame(maxWidth: 480)
+            .frame(maxWidth: .infinity)
         }
         .background(Theme.background)
         .overlay(alignment: .topTrailing) {
@@ -169,6 +172,9 @@ final class ScannerController: UIViewController, AVCaptureMetadataOutputObjectsD
     var found: ((String) -> Void)?
     private let session = AVCaptureSession()
     private var preview: AVCaptureVideoPreviewLayer?
+    /// Keeps the picture upright as an iPad turns.
+    private var rotation: AVCaptureDevice.RotationCoordinator?
+    private var rotationObservation: NSKeyValueObservation?
     private var last: String?
 
     override func viewDidLoad() {
@@ -194,6 +200,12 @@ final class ScannerController: UIViewController, AVCaptureMetadataOutputObjectsD
         layer.frame = view.bounds
         view.layer.addSublayer(layer)
         preview = layer
+        let coordinator = AVCaptureDevice.RotationCoordinator(device: camera, previewLayer: layer)
+        layer.connection?.videoRotationAngle = coordinator.videoRotationAngleForHorizonLevelPreview
+        rotationObservation = coordinator.observe(\.videoRotationAngleForHorizonLevelPreview, options: .new) { [weak layer] c, _ in
+            DispatchQueue.main.async { layer?.connection?.videoRotationAngle = c.videoRotationAngleForHorizonLevelPreview }
+        }
+        rotation = coordinator
         DispatchQueue.global(qos: .userInitiated).async { self.session.startRunning() }
     }
 

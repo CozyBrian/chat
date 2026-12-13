@@ -1099,7 +1099,7 @@ impl Workspace {
     fn showing(&self, source: &LineSource) -> bool {
         let active = self.tabs.get(self.active).map(|t| &t.kind);
         match source {
-            LineSource::File(path) => self.detached.contains_key(path) || active == Some(&TabKind::File(path.clone())),
+            LineSource::File(path) => self.in_popout(path) || active == Some(&TabKind::File(path.clone())),
             LineSource::Diff(path) => active == Some(&TabKind::Diff(path.clone())),
             LineSource::GitDiff(path, staged) => active == Some(&TabKind::GitDiff(path.clone(), *staged)),
             LineSource::Commit(root, sha, path) => {

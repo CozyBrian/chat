@@ -81,8 +81,10 @@ struct Inline {
     chips: Vec<(Range<usize>, SharedString)>,
     /// Chips standing for comments, which show what was said when hovered.
     comments: Vec<(Range<usize>, crate::mention::Comment)>,
-    /// Local images, drawn below the text: as written, and where they are.
-    images: Vec<(String, std::path::PathBuf)>,
+    /// Chips standing for pictures, which show them when hovered.
+    chip_images: Vec<(Range<usize>, std::path::PathBuf)>,
+    /// Images drawn below the text: as written, and where they are.
+    images: Vec<(String, Picture)>,
     /// Whether file paths written as plain text become links.
     autolink: bool,
 }
@@ -156,7 +158,11 @@ impl Inline {
                 ),
                 // A mention from the composer: `[name](<chip:icon|sent>)`.
                 Node::Link(l) if l.url.starts_with("chip:") => {
-                    let icon = l.url["chip:".len()..].split('|').next().unwrap_or_default().to_string();
+                    let target = &l.url["chip:".len()..];
+                    let (icon, image) = crate::mention::read_chip_icon(target.split('|').next().unwrap_or_default());
+                    // Sent before chips kept their picture: an image's own path.
+                    let image = image.or_else(|| target.split_once('|').and_then(|(_, r)| crate::agent::local_image(r.strip_prefix('@')?)));
+                    let icon = icon.to_string();
                     let mut name = Inline::default();
                     name.walk(&l.children, &Style::default(), Breaks::Soft);
                     let start = self.text.len();
@@ -166,6 +172,8 @@ impl Inline {
                     self.chips.push((start..self.text.len(), icon.into()));
                     if let Some(comment) = l.url.split_once('|').and_then(|(_, r)| crate::mention::Comment::from_reference(r)) {
                         self.comments.push((start..self.text.len(), comment));
+                    } else if let Some(image) = image {
+                        self.chip_images.push((start..self.text.len(), image));
                     }
                 }
                 Node::Link(l) => self.walk(
@@ -177,7 +185,8 @@ impl Inline {
                     breaks,
                 ),
                 Node::LinkReference(l) => self.walk(&l.children, style, breaks),
-                Node::Image(i) if let Some(path) = crate::agent::local_image(&i.url) => self.images.push((i.url.clone(), path)),
+                Node::Image(i) if let Some(path) = crate::agent::local_image(&i.url) => self.images.push((i.url.clone(), Picture::Local(path))),
+                Node::Image(i) if crate::agent::is_remote_image(&i.url) => self.images.push((i.url.clone(), Picture::Web(i.alt.clone()))),
                 Node::Image(i) => self.push(
                     &format!("[{}]", if i.alt.is_empty() { "image" } else { &i.alt }),
                     &Style {
@@ -234,7 +243,9 @@ impl Inline {
             }
         }
         self.runs = runs;
-        for r in self.links.iter_mut().map(|(r, _)| r).chain(self.chips.iter_mut().map(|(r, _)| r)).chain(self.comments.iter_mut().map(|(r, _)| r)) {
+        for r in self.links.iter_mut().map(|(r, _)| r).chain(self.chips.iter_mut().map(|(r, _)| r)).chain(self.comments.iter_mut().map(|(r, _)| r))
+            .chain(self.chip_images.iter_mut().map(|(r, _)| r))
+        {
             *r = moved(r.start)..moved(r.end);
         }
     }
@@ -244,7 +255,15 @@ impl Inline {
             return self.text_element(cx);
         }
         let text = (!self.text.trim().is_empty()).then(|| self.text_element(cx));
-        col().w_full().gap_2().children(text).children(images.into_iter().map(|(url, path)| image(url, path, cx))).into_any_element()
+        col()
+            .w_full()
+            .gap_2()
+            .children(text)
+            .children(images.into_iter().map(|(url, picture)| match picture {
+                Picture::Local(path) => image(url, path, cx.id("image"), cx.colors, cx.on_link.clone(), None),
+                Picture::Web(alt) => WebImage { id: cx.id("image"), url, alt, colors: cx.colors, on_link: cx.on_link.clone() }.into_any_element(),
+            }))
+            .into_any_element()
     }
     fn text_element(mut self, cx: &Ctx) -> AnyElement {
         let colors = cx.colors;
@@ -297,19 +316,38 @@ impl Inline {
         let styled = StyledText::new(text.clone()).with_runs(runs);
         let layout = styled.layout().clone();
         let chips = std::mem::take(&mut self.chips);
+        // What each chip shows while it's hovered: what was said, or its picture.
+        let peeks: Vec<Option<Peek>> = chips
+            .iter()
+            .map(|(r, _)| {
+                let comment = self.comments.iter().find(|(c, _)| c == r).map(|(_, c)| Peek::Comment(c.clone()));
+                comment.or_else(|| self.chip_images.iter().find(|(c, _)| c == r).map(|(_, p)| Peek::Image(p.clone())))
+            })
+            .collect();
         let wrap = |child: AnyElement| -> AnyElement {
             if chips.is_empty() {
                 return child;
             }
-            Chips { child, key, layout: layout.clone(), chips: chips.clone(), fill: rgb(colors.hover).into(), border: rgb(colors.border).into(), ink: rgb(colors.muted).into() }
-                .into_any_element()
+            Chips {
+                child,
+                key,
+                layout: layout.clone(),
+                chips: chips.clone(),
+                peeks: peeks.clone(),
+                fill: rgb(colors.hover).into(),
+                border: rgb(colors.border).into(),
+                ink: rgb(colors.muted).into(),
+                hitbox: None,
+                preview: None,
+            }
+            .into_any_element()
         };
-        if self.links.is_empty() && self.comments.is_empty() {
+        if self.links.is_empty() {
             return cx.selectable(layout.clone(), text, wrap(styled.into_any_element()));
         }
         let (ranges, urls): (Vec<_>, Vec<_>) = self.links.into_iter().unzip();
         let on_link = cx.on_link.clone();
-        let mut linked = InteractiveText::new(cx.id("text"), styled).on_click(ranges, move |ix, window, cx| {
+        let linked = InteractiveText::new(cx.id("text"), styled).on_click(ranges, move |ix, window, cx| {
             let Some(url) = urls.get(ix) else { return };
             match &on_link {
                 Some(f) => f(url, window, cx),
@@ -317,26 +355,30 @@ impl Inline {
                 None => {}
             }
         });
-        // A comment's chip shows what was said.
-        if !self.comments.is_empty() {
-            let comments = std::rc::Rc::new(std::mem::take(&mut self.comments));
-            linked = linked.tooltip(move |ix, _, cx| {
-                let (_, comment) = comments.iter().find(|(r, _)| r.contains(&ix))?;
-                let comment = comment.clone();
-                Some(cx.new(|_| CommentTip(comment)).into())
-            });
-        }
         cx.selectable(layout.clone(), text, wrap(linked.into_any_element()))
     }
 }
 
-/// A comment chip's hover card, as a view for the text's tooltip.
-struct CommentTip(crate::mention::Comment);
+/// What a chip shows above itself while it's hovered.
+#[derive(Clone)]
+enum Peek {
+    Comment(crate::mention::Comment),
+    Image(std::path::PathBuf),
+}
 
-impl Render for CommentTip {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        super::composer::comment_card(&self.0, crate::theme::palette(cx))
-    }
+thread_local! {
+    /// The transcript chip under the pointer, by its text's key and its index there.
+    static HOVERED_CHIP: Cell<Option<(u64, usize)>> = const { Cell::new(None) };
+    /// Every transcript chip with something to show, as last painted.
+    #[cfg(any(test, feature = "test-support"))]
+    static PEEKABLE: std::cell::RefCell<Vec<Bounds<Pixels>>> = Default::default();
+}
+
+/// Where transcript chips with a preview were painted, forgetting them; and
+/// whether one is hovered.
+#[cfg(any(test, feature = "test-support"))]
+pub fn peekable_chips() -> (Vec<Bounds<Pixels>>, bool) {
+    (PEEKABLE.with_borrow_mut(std::mem::take), HOVERED_CHIP.get().is_some())
 }
 
 /// Room the transcript leaves around a chip's name for its icon and edge:
@@ -352,9 +394,14 @@ struct Chips {
     key: u64,
     layout: TextLayout,
     chips: Vec<(Range<usize>, SharedString)>,
+    /// What each chip shows while it's hovered, if anything.
+    peeks: Vec<Option<Peek>>,
     fill: Hsla,
     border: Hsla,
     ink: Hsla,
+    hitbox: Option<Hitbox>,
+    /// The hovered chip's card, laid out in prepaint.
+    preview: Option<AnyElement>,
 }
 
 impl IntoElement for Chips {
@@ -376,8 +423,25 @@ impl Element for Chips {
     fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, ()) {
         (self.child.request_layout(window, cx), ())
     }
-    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut App) {
+    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut App) {
         self.child.prepaint(window, cx);
+        self.hitbox = Some(window.insert_hitbox(bounds, HitboxBehavior::Normal));
+        // The hovered chip's card, as the composer shows it.
+        let Some((key, index)) = HOVERED_CHIP.get() else { return };
+        if key != self.key {
+            return;
+        }
+        let Some(chip) = self.pills(window).into_iter().find(|p| p.3 == index).map(|p| p.0) else { return };
+        let card = match self.peeks.get(index).cloned().flatten() {
+            Some(Peek::Comment(comment)) => Some(super::composer::comment_card(&comment, crate::theme::palette(cx))),
+            Some(Peek::Image(path)) => super::composer::image_card(&path, window, cx),
+            None => None,
+        };
+        if let Some(card) = card {
+            let mut preview = super::composer::chip_preview(chip, card);
+            preview.prepaint_as_root(chip.origin, AvailableSpace::min_size(), window, cx);
+            self.preview = Some(preview);
+        }
     }
     fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), _: &mut (), window: &mut Window, cx: &mut App) {
         // The width the text wrapped at, not the one it painted at: a line of
@@ -385,11 +449,51 @@ impl Element for Chips {
         // new width would drop the break and bring it back, every frame.
         let wrap = self.layout.line_layout_for_index(0).and_then(|l| l.wrap_width).unwrap_or(bounds.size.width);
         self.keep_chips_whole(wrap, window);
+        let pills = self.pills(window);
+        // Under the text: the edge as a pill of its own, the fill a pill 1px
+        // inside it. Filled shapes keep an even edge round the ends, where a
+        // 1px border thins out.
+        for (chip, _, _, _) in &pills {
+            paint_pill(window, *chip, self.fill, self.border);
+        }
+        self.child.paint(window, cx);
+        for (chip, room, icon, _) in &pills {
+            let size = px(12.).min(*room - px(4.)).max(px(8.));
+            let at = point(chip.left() + (*room - size) / 2. + px(2.), chip.center().y - size / 2.);
+            let _ = window.paint_svg(Bounds { origin: at, size: Size { width: size, height: size } }, icon.clone(), TransformationMatrix::unit(), self.ink, cx);
+        }
+        if let Some(preview) = &mut self.preview {
+            preview.paint(window, cx);
+        }
+        // Which chip with something to show is under the pointer.
+        let (key, hitbox) = (self.key, self.hitbox.clone());
+        let peeking: Vec<(Bounds<Pixels>, usize)> = pills.into_iter().filter(|p| matches!(self.peeks.get(p.3), Some(Some(_)))).map(|p| (p.0, p.3)).collect();
+        #[cfg(any(test, feature = "test-support"))]
+        PEEKABLE.with_borrow_mut(|all| all.extend(peeking.iter().map(|(b, _)| *b)));
+        window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, _| {
+            if phase != DispatchPhase::Bubble {
+                return;
+            }
+            let over = hitbox.as_ref().is_some_and(|h| h.is_hovered(window)) && e.pressed_button.is_none();
+            let now = over.then(|| peeking.iter().find(|(b, _)| b.contains(&e.position)).map(|(_, i)| (key, *i))).flatten();
+            let was = HOVERED_CHIP.get();
+            // Each text only answers for its own chips.
+            if now != was && (now.is_some() || was.is_some_and(|(k, _)| k == key)) {
+                HOVERED_CHIP.set(now);
+                window.refresh();
+            }
+        });
+    }
+}
+
+impl Chips {
+    /// Each whole chip's pill, the room before its name for the icon, its
+    /// icon, and its index.
+    fn pills(&self, window: &Window) -> Vec<(Bounds<Pixels>, Pixels, SharedString, usize)> {
         let line = self.layout.line_height();
         let scale = window.scale_factor();
-        // Each chip's pill and where its icon goes, laid out before the text is painted.
         let mut pills = Vec::new();
-        for (range, icon) in &self.chips {
+        for (index, (range, icon)) in self.chips.iter().enumerate() {
             let lead = range.start + CHIP_LEAD.len();
             let (Some(start), Some(end), Some(name)) = (
                 self.layout.position_for_index(range.start),
@@ -409,24 +513,10 @@ impl Element for Chips {
                 point(snap(start.x), snap(start.y + px(1.))),
                 point(snap(end.x - px(4.)), snap(start.y + line - px(1.))),
             );
-            pills.push((chip, name.x - start.x, icon.clone()));
+            pills.push((chip, name.x - start.x, icon.clone(), index));
         }
-        // Under the text: the edge as a pill of its own, the fill a pill 1px
-        // inside it. Filled shapes keep an even edge round the ends, where a
-        // 1px border thins out.
-        for (chip, _, _) in &pills {
-            paint_pill(window, *chip, self.fill, self.border);
-        }
-        self.child.paint(window, cx);
-        for (chip, room, icon) in pills {
-            let size = px(12.).min(room - px(4.)).max(px(8.));
-            let at = point(chip.left() + (room - size) / 2. + px(2.), chip.center().y - size / 2.);
-            let _ = window.paint_svg(Bounds { origin: at, size: Size { width: size, height: size } }, icon, TransformationMatrix::unit(), self.ink, cx);
-        }
+        pills
     }
-}
-
-impl Chips {
     /// GPUI may break a line at any space or mark, a chip's no-break spaces
     /// included, and a chip split across lines can't be a pill. So one that
     /// splits starts the next line instead: noted here, it's broken before on
@@ -478,34 +568,111 @@ pub fn paint_pill(window: &mut Window, bounds: Bounds<Pixels>, fill_color: Hsla,
     window.paint_quad(fill(inner, fill_color).corner_radii(inner.size.height / 2.));
 }
 
+/// An image in a message: a file on this machine, or one on the web.
+#[derive(Debug, PartialEq)]
+enum Picture {
+    Local(std::path::PathBuf),
+    /// Downloaded when first drawn; its alt text stands in until then.
+    Web(String),
+}
+
+/// A web image, fetched into the images folder once per address.
+struct FetchWebImage;
+
+impl Asset for FetchWebImage {
+    type Source = SharedString;
+    type Output = Option<std::path::PathBuf>;
+    fn load(url: SharedString, cx: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
+        let task = cx.background_executor().spawn(async move { crate::agent::fetch_remote_image(&url) });
+        async move { task.await }
+    }
+}
+
+/// A web image: its alt text as a link while it downloads, or if it can't be.
+#[derive(IntoElement)]
+struct WebImage {
+    id: ElementId,
+    url: String,
+    alt: String,
+    colors: Palette,
+    on_link: Option<OnLink>,
+}
+
+impl RenderOnce for WebImage {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let fetched = window.use_asset::<FetchWebImage>(&SharedString::from(self.url.clone()), cx);
+        if let Some(Some(path)) = fetched {
+            return image(self.url, path, self.id, self.colors, self.on_link, Some(px(WEB_IMAGE_HEIGHT)));
+        }
+        // A grey box as tall as the image will be, so the thread doesn't move
+        // when it arrives; its alt text becomes a link if it can't be had.
+        let failed = fetched.is_some();
+        let alt = if self.alt.is_empty() { "image".to_string() } else { self.alt };
+        let (url, on_link) = (self.url, self.on_link);
+        let label = div().min_w_0().truncate().child(alt);
+        let label = if failed {
+            let blue = Hsla::from(rgb(self.colors.blue));
+            label.text_color(blue).border_b_1().border_color(blue.opacity(0.4))
+        } else {
+            label.text_color(rgb(self.colors.quiet))
+        };
+        let placeholder = div()
+            .id(self.id)
+            .flex_shrink_0()
+            .max_w_full()
+            .w(px(WEB_IMAGE_HEIGHT * 4. / 3.))
+            .h(px(WEB_IMAGE_HEIGHT))
+            .px_4()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(self.colors.border))
+            .bg(rgb(self.colors.hover))
+            .cursor_pointer()
+            .on_click(move |_, window, cx| match &on_link {
+                Some(f) => f(&url, window, cx),
+                None => cx.open_url(&url),
+            })
+            .child(label);
+        row().w_full().child(placeholder).into_any_element()
+    }
+}
+
+/// How tall a web image's frame is, before and after it downloads.
+const WEB_IMAGE_HEIGHT: f32 = 280.;
+
 /// An image in the transcript, at most a comfortable size; clicking it opens
-/// it in a tab, as its link would.
-fn image(url: String, path: std::path::PathBuf, cx: &Ctx) -> AnyElement {
-    let on_link = cx.on_link.clone();
+/// it in a tab, as its link would. With a `height`, the frame is always that
+/// tall and a shorter image sits in the middle of it.
+fn image(url: String, path: std::path::PathBuf, id: ElementId, colors: Palette, on_link: Option<OnLink>, height: Option<Pixels>) -> AnyElement {
+    let max_h = height.map_or(420., f32::from);
     let picture = img(path.clone()).object_fit(ObjectFit::Contain);
     // Sized to the image's own shape: GPUI clamps each side separately, which
     // would letterbox a big screenshot in a 560×420 box.
     let picture = match image_size(&path) {
         Some((w, h)) => {
-            let scale = (560. / w).min(420. / h).min(1.);
+            let scale = (560. / w).min(max_h / h).min(1.);
             picture.w(px(w * scale)).h(px(h * scale))
         }
-        None => picture.max_w(px(560.)).max_h(px(420.)),
+        None => picture.max_w(px(560.)).max_h(px(max_h)),
     };
     let framed = div()
-        .id(cx.id("image"))
+        .id(id)
         .flex_shrink_0()
         .max_w_full()
         .rounded(px(6.))
         .overflow_hidden()
         .border_1()
-        .border_color(rgb(cx.colors.border))
+        .border_color(rgb(colors.border))
         .cursor_pointer()
         .on_click(move |_, window, cx| {
             if let Some(f) = &on_link {
                 f(&url, window, cx);
             }
         })
+        .when_some(height, |d, h| d.h(h).flex().items_center().justify_center().bg(rgb(colors.hover)))
         .child(picture);
     // In a row so the frame hugs the image rather than stretching across.
     row().w_full().child(framed).into_any_element()
@@ -1112,8 +1279,14 @@ mod tests {
     #[test]
     fn local_images_leave_the_text() {
         let i = flatten("See ![chart](/tmp/chart.png) and ![remote](https://x.dev/a.png) and ![v](/tmp/a.mp4)", Breaks::Soft);
-        assert_eq!(i.images, [("/tmp/chart.png".to_string(), std::path::PathBuf::from("/tmp/chart.png"))]);
-        assert_eq!(i.text, "See  and [remote] and [v]");
+        assert_eq!(
+            i.images,
+            [
+                ("/tmp/chart.png".to_string(), super::Picture::Local(std::path::PathBuf::from("/tmp/chart.png"))),
+                ("https://x.dev/a.png".to_string(), super::Picture::Web("remote".to_string())),
+            ]
+        );
+        assert_eq!(i.text, "See  and  and [v]");
     }
 
     #[test]

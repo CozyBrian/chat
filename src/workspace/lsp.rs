@@ -1002,7 +1002,7 @@ self.diff_rows(source)?.lines.get(row).map(|l| l.text.clone().into())
 
     /// Open `path` at `range`, remembering where we came from, and pick the
     /// symbol landed on.
-    fn jump(&mut self, id: u64, origin: Option<Spot>, path: PathBuf, range: LspRange, cx: &mut Context<Self>) {
+    pub(super) fn jump(&mut self, id: u64, origin: Option<Spot>, path: PathBuf, range: LspRange, cx: &mut Context<Self>) {
         if let Some(origin) = origin {
             if self.servers.back.last() != Some(&origin) {
                 self.servers.back.push(origin);
@@ -1038,7 +1038,7 @@ self.diff_rows(source)?.lines.get(row).map(|l| l.text.clone().into())
     // ── Back and forward ────────────────────────────────────────────────────
 
     /// Where the view is now, to come back to.
-    fn here(&self, cx: &App) -> Option<Spot> {
+    pub(super) fn here(&self, cx: &App) -> Option<Spot> {
         let tab = self.tabs.get(self.active)?.kind.clone();
         if let Some(at) = self.servers.at.as_ref().filter(|a| a.tab == tab) {
             return Some(at.clone());

@@ -6,7 +6,9 @@ struct ThreadView: View {
     @Environment(Store.self) private var store
     let threadId: Int
     let projectKey: String
-    @State private var draft = ""
+    /// On iPad: whether the thread has the whole window, the lists put away.
+    var expanded: Binding<Bool>?
+    @State private var draft = ComposerDraft()
     @State private var openTools: Set<Int> = []
     /// The waiting permission or questions put away, by block, until "Review" or "Answer" brings them back.
     @State private var dismissedPrompt: Int?
@@ -24,8 +26,84 @@ struct ThreadView: View {
     private let peek: CGFloat = 64
     /// The keyboard is up: the composer sits on it, not above the home indicator.
     @State private var keyboard = false
+    /// iPad: the panel is a column beside the thread instead of a page underneath it.
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    /// How wide the transcript and composer grow before they center, so lines
+    /// stay readable; wider as the text is set larger.
+    @ScaledMetric(relativeTo: .body) private var readable: CGFloat = 760
 
     var body: some View {
+        Group {
+            if sizeClass == .regular {
+                wide
+            } else {
+                sliding.toolbar(.hidden, for: .navigationBar)
+            }
+        }
+        .sheet(item: Binding(
+            get: { (thread?.openPermission ?? thread?.openAsk).flatMap { $0.index == dismissedPrompt ? nil : $0 } },
+            set: { if $0 == nil { dismissedPrompt = (thread?.openPermission ?? thread?.openAsk)?.index } }
+        )) { prompt in
+            if prompt.kind == "permission" {
+                PermissionSheet(block: prompt, cwd: thread?.cwd) { answer in
+                    store.answer(thread: threadId, permission: prompt.permissionId ?? 0, answer: answer)
+                    dismissedPrompt = prompt.index
+                }
+            } else {
+                AskSheet(block: prompt, threadId: threadId)
+            }
+        }
+        .onAppear {
+            store.watch(thread: threadId, in: projectKey)
+            #if DEBUG
+            if ProcessInfo.processInfo.environment["CHAT_OPEN_PANEL"] != nil { panelOpen = true }
+            #endif
+        }
+        .onDisappear { store.unwatch(thread: threadId) }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboard = true }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in keyboard = false }
+    }
+
+    /// iPad: the navigation bar carries the title and the panel's button, and the
+    /// panel opens as an inspector column on the right.
+    private var wide: some View {
+        Group {
+            if let thread {
+                transcript(thread)
+                    .safeAreaInset(edge: .bottom) { composer(thread) }
+                    .attachmentDrop(Store.composerKey(thread: threadId))
+            } else {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .background(Theme.background)
+        .navigationTitle(thread?.title ?? "Thread")
+        .modifier(Subtitle(text: [thread?.projectName, thread?.agent].compactMap { $0 }.joined(separator: " · ")))
+        .toolbarTitleDisplayMode(.inline)
+        .toolbar {
+            if let expanded {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { withAnimation { expanded.wrappedValue.toggle() } } label: {
+                        Image(systemName: expanded.wrappedValue ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                    }
+                    .accessibilityLabel(expanded.wrappedValue ? "Show lists" : "Full screen")
+                }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { withAnimation { panelOpen.toggle() } } label: { Image(systemName: "sidebar.right") }
+                    .keyboardShortcut("i", modifiers: [.command, .option])
+                    .accessibilityLabel("Context")
+            }
+        }
+        .barTint()
+        .inspector(isPresented: $panelOpen) {
+            ContextPanel(thread: thread, changes: store.changes)
+                .inspectorColumnWidth(min: 280, ideal: 340, max: 460)
+        }
+    }
+
+    /// iPhone: the page is a card that slides aside to show the panel under it.
+    private var sliding: some View {
         GeometryReader { geo in
             let travel = geo.size.width - peek
             let offset = min(0, max(-travel, (panelOpen ? -travel : 0) + drag))
@@ -55,29 +133,6 @@ struct ThreadView: View {
             .ignoresSafeArea(.container, edges: .vertical)
             .background(Color(.systemGroupedBackground))
         }
-        .toolbar(.hidden, for: .navigationBar)
-        .sheet(item: Binding(
-            get: { (thread?.openPermission ?? thread?.openAsk).flatMap { $0.index == dismissedPrompt ? nil : $0 } },
-            set: { if $0 == nil { dismissedPrompt = (thread?.openPermission ?? thread?.openAsk)?.index } }
-        )) { prompt in
-            if prompt.kind == "permission" {
-                PermissionSheet(block: prompt, cwd: thread?.cwd) { answer in
-                    store.answer(thread: threadId, permission: prompt.permissionId ?? 0, answer: answer)
-                    dismissedPrompt = prompt.index
-                }
-            } else {
-                AskSheet(block: prompt, threadId: threadId)
-            }
-        }
-        .onAppear {
-            store.watch(thread: threadId, in: projectKey)
-            #if DEBUG
-            if ProcessInfo.processInfo.environment["CHAT_OPEN_PANEL"] != nil { panelOpen = true }
-            #endif
-        }
-        .onDisappear { store.unwatch(thread: threadId) }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboard = true }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in keyboard = false }
     }
 
     /// The thread itself: header, transcript, and the composer floating over it.
@@ -87,6 +142,7 @@ struct ThreadView: View {
             if let thread {
                 transcript(thread)
                     .safeAreaInset(edge: .bottom) { composer(thread).padding(.bottom, bottom) }
+                    .attachmentDrop(Store.composerKey(thread: threadId))
             } else {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -103,12 +159,7 @@ struct ThreadView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Back")
-            VStack(spacing: 1) {
-                Text(thread?.title ?? "Thread").font(.subheadline.weight(.semibold)).lineLimit(1)
-                Text([thread?.projectName, thread?.agent].compactMap { $0 }.joined(separator: " · "))
-                    .font(.caption2).foregroundStyle(Theme.muted).lineLimit(1)
-            }
-            .frame(maxWidth: .infinity)
+            title.frame(maxWidth: .infinity)
             Button { setPanel(!panelOpen) } label: {
                 Image(systemName: "sidebar.right").font(.system(size: 16, weight: .medium))
                     .frame(width: 44, height: 44)
@@ -121,6 +172,14 @@ struct ThreadView: View {
         .padding(.horizontal, 14)
         .padding(.top, top + 2)
         .padding(.bottom, 6)
+    }
+
+    private var title: some View {
+        VStack(spacing: 1) {
+            Text(thread?.title ?? "Thread").font(.subheadline.weight(.semibold)).lineLimit(1)
+            Text([thread?.projectName, thread?.agent].compactMap { $0 }.joined(separator: " · "))
+                .font(.caption2).foregroundStyle(Theme.muted).lineLimit(1)
+        }
     }
 
     /// Sideways drags slide the page: left reveals the panel, right puts it back,
@@ -185,10 +244,13 @@ struct ThreadView: View {
                     }
                     Color.clear.frame(height: 1).id("end")
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
+                .padding(.horizontal, sizeClass == .regular ? 24 : 14)
+                .padding(.vertical, sizeClass == .regular ? 20 : 12)
+                .frame(maxWidth: readable)
+                .frame(maxWidth: .infinity)
             }
             .defaultScrollAnchor(.bottom)
+            .modifier(ShortFromTop(on: sizeClass == .regular))
             .onChange(of: thread.blocks.count) { proxy.scrollTo("end", anchor: .bottom) }
         }
     }
@@ -196,12 +258,20 @@ struct ThreadView: View {
     /// A glass card floating over the transcript: what's typed on top, and below
     /// it the thread's mode, model and effort, and send (or stop while it works).
     private func composer(_ thread: ThreadDetail) -> some View {
-        let empty = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let key = Store.composerKey(thread: threadId)
+        let sending = store.attachmentsSending(key)
+        let empty = draft.isBlank && !store.hasAttachments(key)
+        let submit = {
+            guard !empty && !sending else { return }
+            store.send(draft.text, placed: draft.placed, to: threadId)
+            draft = ComposerDraft()
+        }
         return VStack(alignment: .leading, spacing: 12) {
-            TextField(thread.busy ? "Queue a message" : "Reply", text: $draft, axis: .vertical)
-                .lineLimit(1...6)
-                .font(.body)
+            ComposerField(key: key, placeholder: thread.busy ? "Queue a message" : "Reply", draft: $draft, send: submit)
+                .id(threadId)
             HStack(spacing: 10) {
+                AttachButton(key: key)
+                    .padding(.leading, -6)
                 if let mode = thread.mode {
                     Text(mode).font(.footnote).foregroundStyle(Theme.muted).lineLimit(1)
                 }
@@ -219,19 +289,22 @@ struct ThreadView: View {
                             .frame(width: 36, height: 36)
                             .foregroundStyle(Theme.background)
                             .background(Theme.text, in: Circle())
+                            .contentShape(.hoverEffect, Circle())
+                            .hoverEffect(.lift)
                     }
+                    .keyboardShortcut(".", modifiers: .command)
                     .accessibilityLabel("Stop")
                 } else {
-                    Button {
-                        store.send(draft, to: threadId)
-                        draft = ""
-                    } label: {
+                    Button(action: submit) {
                         Image(systemName: "arrow.up").font(.system(size: 15, weight: .bold))
                             .frame(width: 36, height: 36)
                             .foregroundStyle(.white)
-                            .background(empty ? Theme.quiet.opacity(0.6) : Theme.blue, in: Circle())
+                            .background(empty || sending ? Theme.quiet.opacity(0.6) : Theme.blue, in: Circle())
+                            .contentShape(.hoverEffect, Circle())
+                            .hoverEffect(.lift)
                     }
-                    .disabled(empty)
+                    .disabled(empty || sending)
+                    .keyboardShortcut(.return, modifiers: .command)
                     .accessibilityLabel("Send")
                 }
             }
@@ -243,6 +316,8 @@ struct ThreadView: View {
         .glass(RoundedRectangle(cornerRadius: 28, style: .continuous))
         .padding(.horizontal, 12)
         .padding(.bottom, 4)
+        .frame(maxWidth: readable)
+        .frame(maxWidth: .infinity)
     }
 }
 
@@ -257,7 +332,10 @@ struct BlockView: View {
         switch block.kind {
         case "user":
             VStack(alignment: .trailing, spacing: 3) {
-                Text(block.text ?? "")
+                if let from = block.from {
+                    Text(from).font(.caption).foregroundStyle(Theme.quiet)
+                }
+                ChipText(text: block.text ?? "")
                     .lineSpacing(3)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 9)
@@ -318,7 +396,7 @@ struct BlockView: View {
                 ForEach(block.files ?? [], id: \.self) { Text($0).font(.caption).foregroundStyle(Theme.muted) }
                 if let output = block.output, !output.isEmpty {
                     ScrollView(.horizontal) {
-                        Text(output).font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.muted)
+                        Text(output).font(Theme.monoSmall).foregroundStyle(Theme.muted)
                             .textSelection(.enabled)
                     }
                     .padding(8)
@@ -396,7 +474,7 @@ struct Markdown: View {
             ForEach(Array(parts.enumerated()), id: \.offset) { _, part in
                 if part.code {
                     ScrollView(.horizontal) {
-                        Text(part.text).font(.system(size: 12, design: .monospaced)).lineSpacing(2).textSelection(.enabled)
+                        Text(part.text).font(Theme.mono).lineSpacing(2).textSelection(.enabled)
                     }
                     .padding(10)
                     .background(Theme.chrome, in: RoundedRectangle(cornerRadius: 8))
@@ -511,7 +589,8 @@ struct Markdown: View {
 
     private func inline(_ s: String) -> AttributedString {
         // Bullets and headings read plainly; the rest is inline Markdown.
-        let lines = s.components(separatedBy: "\n").map { line -> String in
+        // Chips the agent echoes back read as their name in code style.
+        let lines = Chips.plain(s, wrap: { "`\($0)`" }).components(separatedBy: "\n").map { line -> String in
             var l = line
             if let r = l.range(of: #"^\s*[-*] "#, options: .regularExpression) { l.replaceSubrange(r, with: "•  ") }
             if let r = l.range(of: #"^#{1,6} "#, options: .regularExpression) { l.replaceSubrange(r, with: "") }
@@ -590,5 +669,152 @@ private struct AnswerStyle: ViewModifier {
         } else {
             content.buttonStyle(.bordered).controlSize(.large).tint(Theme.red)
         }
+    }
+}
+
+/// Mentions the composer sends as `[label](<chip:icon|reference>)`, shown as
+/// an icon and a name instead of the raw link.
+enum Chips {
+    enum Piece {
+        case text(String)
+        case chip(label: String, symbol: String)
+    }
+
+    private static let pattern = try! NSRegularExpression(pattern: #"\[((?:\\.|[^\]\\])*)\]\(<chip:([^|>]*)\|[^>]*>\)"#)
+
+    static func pieces(_ s: String) -> [Piece] {
+        let ns = s as NSString
+        var out: [Piece] = []
+        var at = 0
+        for m in pattern.matches(in: s, range: NSRange(location: 0, length: ns.length)) {
+            if m.range.location > at { out.append(.text(ns.substring(with: NSRange(location: at, length: m.range.location - at)))) }
+            let label = ns.substring(with: m.range(at: 1)).replacingOccurrences(of: #"\\(.)"#, with: "$1", options: .regularExpression)
+            out.append(.chip(label: label, symbol: symbol(ns.substring(with: m.range(at: 2)))))
+            at = m.range.location + m.range.length
+        }
+        if at < ns.length { out.append(.text(ns.substring(from: at))) }
+        return out
+    }
+
+    /// The text with each chip as just its name, for Markdown that styles it later.
+    static func plain(_ s: String, wrap: (String) -> String = { $0 }) -> String {
+        pieces(s).map {
+            switch $0 {
+            case .text(let t): t
+            case .chip(let label, _): wrap(label)
+            }
+        }.joined()
+    }
+
+    /// The text with each chip drawn as a pill inside it, so it wraps with the sentence.
+    @MainActor
+    static func text(_ s: String, scheme: ColorScheme, scale: CGFloat, size: DynamicTypeSize) -> Text {
+        pieces(s).reduce(Text(verbatim: "")) { acc, piece in
+            switch piece {
+            case .text(let t):
+                return Text("\(acc)\(Text(verbatim: t))")
+            case .chip(let label, let symbol):
+                guard let image = pill(label: label, symbol: symbol, scheme: scheme, scale: scale, size: size) else {
+                    return Text("\(acc)\(Text(verbatim: label).foregroundStyle(Theme.blue))")
+                }
+                // Centre the pill on the line rather than sitting it on the baseline.
+                let pill = Text(Image(uiImage: image)).baselineOffset(-(image.size.height - UIFont.preferredFont(forTextStyle: .body).capHeight) / 2)
+                return Text("\(acc)\(pill)")
+            }
+        }
+    }
+
+    private struct Key: Hashable {
+        let label: String, symbol: String, dark: Bool, scale: CGFloat, size: DynamicTypeSize
+    }
+
+    @MainActor private static var cache: [Key: UIImage] = [:]
+
+    @MainActor
+    private static func pill(label: String, symbol: String, scheme: ColorScheme, scale: CGFloat, size: DynamicTypeSize) -> UIImage? {
+        let key = Key(label: label, symbol: symbol, dark: scheme == .dark, scale: scale, size: size)
+        if let hit = cache[key] { return hit }
+        let renderer = ImageRenderer(content: Pill(label: label, symbol: symbol)
+            .environment(\.colorScheme, scheme)
+            .environment(\.dynamicTypeSize, size))
+        renderer.scale = scale
+        renderer.isOpaque = false
+        let image = renderer.uiImage
+        if let image { cache[key] = image }
+        return image
+    }
+
+    /// A mention as the Mac draws it: glyph and name on a tinted, rounded capsule.
+    private struct Pill: View {
+        let label: String
+        let symbol: String
+
+        /// Long names keep their start and end, as the Mac's chips do.
+        private var short: String {
+            guard label.count > 32 else { return label }
+            return "\(label.prefix(16))…\(label.suffix(15))"
+        }
+
+        var body: some View {
+            HStack(spacing: 4) {
+                Image(systemName: symbol)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(Theme.blue)
+                Text(short)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Theme.text)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 2)
+            .background(Theme.blueTint, in: Capsule())
+            .overlay(Capsule().stroke(Theme.blue.opacity(0.25), lineWidth: 0.5))
+            // A hair of room on each side so the pill doesn't touch the words around it.
+            .padding(.horizontal, 1.5)
+        }
+    }
+
+    /// An SF Symbol for the desktop's icon name, e.g. `app-icons/file-image.svg#/path`.
+    private static func symbol(_ icon: String) -> String {
+        let name = (icon.split(separator: "#").first.map(String.init) ?? icon).lowercased()
+        let checks: [(String, String)] = [
+            ("comment", "text.bubble"),
+            ("image", "photo"),
+            ("folder", "folder"),
+            ("code", "chevron.left.forwardslash.chevron.right"),
+            ("terminal", "terminal"),
+            ("browser", "globe"),
+            ("thread", "bubble.left.and.bubble.right"),
+        ]
+        return checks.first { name.contains($0.0) }?.1 ?? "doc"
+    }
+}
+
+/// On iPad a thread shorter than the screen starts at the top, as a document
+/// would, rather than hanging at the bottom of a tall empty page. It still
+/// opens at, and keeps to, its latest message once it's longer.
+private struct ShortFromTop: ViewModifier {
+    let on: Bool
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *), on {
+            content.defaultScrollAnchor(.top, for: .alignment)
+        } else {
+            content
+        }
+    }
+}
+
+/// A sent message with its chips as pills, redrawn for light/dark and text size.
+struct ChipText: View {
+    let text: String
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.displayScale) private var scale
+    @Environment(\.dynamicTypeSize) private var size
+
+    var body: some View {
+        Chips.text(text, scheme: scheme, scale: scale, size: size)
+            .accessibilityLabel(Chips.plain(text))
     }
 }

@@ -37,6 +37,8 @@ pub enum Message {
     Title { thread: usize, title: String },
     /// Something to do in the thread's browser tab, answered with a [`BrowserReply`].
     Browser { thread: usize, call: BrowserCall },
+    /// A thread tool call (see `thread_tool`), answered the same way.
+    Threads { thread: usize, call: crate::thread_tool::ThreadCall },
 }
 
 /// What an agent asks of its browser tab.
@@ -111,7 +113,7 @@ fn answer(stream: &Stream, send: &dyn Fn(Message, Option<Answer>)) {
         return;
     }
     let reply = match serde_json::from_str::<Message>(&line) {
-        Ok(message @ Message::Browser { .. }) => {
+        Ok(message @ (Message::Browser { .. } | Message::Threads { .. })) => {
             let (tx, rx) = std::sync::mpsc::channel();
             send(message, Some(tx));
             let reply = rx.recv_timeout(BROWSER_WAIT).unwrap_or_else(|_| BrowserReply::error("The app didn't finish that in time."));
@@ -197,6 +199,12 @@ fn send(socket: &Path, message: &Message) -> Result<(), String> {
 
 fn send_browser(socket: &Path, thread: usize, call: BrowserCall) -> BrowserReply {
     exchange(socket, &Message::Browser { thread, call })
+        .and_then(|reply| serde_json::from_str(&reply).map_err(|_| format!("The app answered oddly: {}", reply.trim())))
+        .unwrap_or_else(BrowserReply::error)
+}
+
+fn send_threads(socket: &Path, thread: usize, call: crate::thread_tool::ThreadCall) -> BrowserReply {
+    exchange(socket, &Message::Threads { thread, call })
         .and_then(|reply| serde_json::from_str(&reply).map_err(|_| format!("The app answered oddly: {}", reply.trim())))
         .unwrap_or_else(BrowserReply::error)
 }
@@ -367,6 +375,7 @@ fn handle(message: &Value, socket: &Path, thread: usize, folders: &[PathBuf]) ->
             "protocolVersion": message["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "chat", "version": env!("CARGO_PKG_VERSION")},
+            "instructions": crate::thread_tool::INSTRUCTIONS,
         }),
         "ping" => json!({}),
         "tools/list" => {
@@ -375,7 +384,16 @@ fn handle(message: &Value, socket: &Path, thread: usize, folders: &[PathBuf]) ->
                 tools.push(describe());
             }
             tools.extend(describe_browser());
+            tools.extend(crate::thread_tool::describe());
             json!({"tools": tools})
+        }
+        "tools/call" if crate::thread_tool::parse(message["params"]["name"].as_str().unwrap_or_default(), &Value::Null).is_some() => {
+            let name = message["params"]["name"].as_str().unwrap_or_default();
+            match crate::thread_tool::parse(name, &message["params"]["arguments"]) {
+                Some(Ok(call)) => browser_result(send_threads(socket, thread, call)),
+                Some(Err(why)) => tool_result(Err(why)),
+                None => tool_result(Err(format!("Unknown tool {name}."))),
+            }
         }
         "tools/call" if message["params"]["name"].as_str().is_some_and(|n| n.starts_with("browser_") || n.starts_with("canvas_")) => {
             let name = message["params"]["name"].as_str().unwrap_or_default();
@@ -485,15 +503,26 @@ mod tests {
         let folders = vec![PathBuf::from("/nope")];
         let init = handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}), Path::new("/nope"), 1, &folders).unwrap();
         assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+        assert_eq!(init["result"]["instructions"], crate::thread_tool::INSTRUCTIONS);
         assert!(handle(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}), Path::new("/nope"), 1, &folders).is_none());
         let list = handle(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}), Path::new("/nope"), 1, &folders).unwrap();
         let names: Vec<_> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].clone()).collect();
         assert_eq!(
             names,
-            [TITLE_TOOL, TOOL, "browser_open", "browser_reload", "browser_screenshot", "browser_console", "canvas_create", "canvas_open", "canvas_screenshot", "browser_eval"]
+            [
+                TITLE_TOOL, TOOL, "browser_open", "browser_reload", "browser_screenshot", "browser_console", "canvas_create", "canvas_open",
+                "canvas_screenshot", "browser_eval", "thread_list", "thread_search", "thread_read", "thread_send", "thread_wait",
+                "thread_interrupt", "thread_launch", "create_threads", "delegate_task", "task_status", "task_cancel"
+            ]
         );
         let bare = handle(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}), Path::new("/nope"), 1, &[]).unwrap();
-        assert_eq!(bare["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(bare["result"]["tools"].as_array().unwrap().len(), 20);
+        // A thread tool's bad arguments are answered here; a good call goes to the app.
+        let bad = handle(&json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "thread_send", "arguments": {"threadId": 2}}}), Path::new("/nope"), 1, &folders).unwrap();
+        assert_eq!(bad["result"]["isError"], true);
+        assert_eq!(bad["result"]["content"][0]["text"], "`message` is required.");
+        let away = handle(&json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "thread_list", "arguments": {}}}), Path::new("/nope"), 1, &folders).unwrap();
+        assert_eq!(away["result"]["isError"], true, "no app to answer: {away}");
         let call = handle(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": TOOL, "arguments": {}}}), Path::new("/nope"), 1, &folders).unwrap();
         assert_eq!(call["result"]["isError"], true);
         let call = handle(&json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": TITLE_TOOL, "arguments": {"title": "  "}}}), Path::new("/nope"), 1, &folders).unwrap();

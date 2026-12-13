@@ -51,7 +51,13 @@ void chat_bridge_disconnect(const void *bridge);
 /// FETCH_DONE the Mac's header (JSON), FETCH_FAILED why. 0 if arguments are bad.
 uint64_t chat_bridge_fetch(const void *bridge, const char *token, bool thumb, const char *dest, void *ctx, chat_bridge_callback callback);
 
-/// Call a download off; no more events come for it. What it got is kept.
+/// Send the file at `src` to the Mac, named `name`. Events come to `callback`
+/// as a download's do: FETCH_PROGRESS "sent total", FETCH_DONE the Mac's reply
+/// (`{"ref": token}`), FETCH_FAILED why. 0 if arguments are bad. Call it off
+/// with chat_bridge_cancel_fetch.
+uint64_t chat_bridge_upload(const void *bridge, const char *src, const char *name, void *ctx, chat_bridge_callback callback);
+
+/// Call a download or upload off; no more events come for it. What a download got is kept.
 void chat_bridge_cancel_fetch(const void *bridge, uint64_t id);
 
 /// The six-digit pairing code. Free with chat_bridge_free_string.

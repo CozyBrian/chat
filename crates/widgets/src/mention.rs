@@ -70,3 +70,51 @@ impl Comment {
     }
 }
 
+
+/// A transcript chip's icon, with the picture it previews after a `#` when it
+/// has one: `icon#/path/to/shot.png`. What would end the link or the icon is
+/// escaped, so any path comes back whole.
+pub fn chip_icon(icon: &str, image: Option<&std::path::Path>) -> String {
+    let Some(image) = image else { return icon.to_string() };
+    let mut out = format!("{icon}#");
+    for c in image.to_string_lossy().chars() {
+        match c {
+            '%' | '|' | '#' | '<' | '>' | '\\' | '&' | '\n' => out.push_str(&format!("%{:02X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// A transcript chip's icon and picture, from what [`chip_icon`] wrote.
+pub fn read_chip_icon(segment: &str) -> (&str, Option<PathBuf>) {
+    let Some((icon, image)) = segment.split_once('#') else { return (segment, None) };
+    let (raw, mut bytes, mut i) = (image.as_bytes(), Vec::with_capacity(image.len()), 0);
+    while i < raw.len() {
+        let hex = (raw[i] == b'%').then(|| raw.get(i + 1..i + 3)).flatten().and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
+        match hex {
+            Some(b) => {
+                bytes.push(b);
+                i += 3;
+            }
+            None => {
+                bytes.push(raw[i]);
+                i += 1;
+            }
+        }
+    }
+    let path = PathBuf::from(String::from_utf8_lossy(&bytes).into_owned());
+    (icon, (!path.as_os_str().is_empty()).then_some(path))
+}
+
+#[cfg(test)]
+mod chip_icon_tests {
+    #[test]
+    fn a_chip_keeps_its_picture() {
+        let path = std::path::Path::new("/tmp/a b|c#d%e&f.png");
+        let written = super::chip_icon("app-icons/image.svg", Some(path));
+        assert!(!written[written.find('#').unwrap() + 1..].contains(['|', '#', '<', '>']));
+        assert_eq!(super::read_chip_icon(&written), ("app-icons/image.svg", Some(path.to_path_buf())));
+        assert_eq!(super::read_chip_icon("app-icons/file.svg"), ("app-icons/file.svg", None));
+    }
+}

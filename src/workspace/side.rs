@@ -561,7 +561,12 @@ impl Workspace {
                     // A row drags to another folder; a project's folder stays put.
                     .when(!roots.contains(&path), |s| {
                         let dragged = super::file_ops::DraggedFile { path: path.clone(), name: entry.name.clone(), dir };
-                        s.on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
+                        // Dragged as macOS drags files: into a folder here, a window, Finder, or any app.
+                        let weak = cx.weak_entity();
+                        s.on_drag(dragged, move |d, _, window, cx| {
+                            let _ = weak.update(cx, |s, cx| s.start_native_drag(vec![d.path.clone()], None, true, window, cx));
+                            cx.new(|_| super::detached::Dragged)
+                        })
                     })
                     // Dragged over a folder, files go in; over a file, beside it.
                     .on_drag_move::<ExternalPaths>(over_row(&self.file_drop_probe, &path, dir))

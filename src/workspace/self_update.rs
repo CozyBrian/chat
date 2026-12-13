@@ -1,6 +1,7 @@
 //! Working on Chat in Chat: when one of the projects is Chat's own repository,
 //! a button on the rail builds and installs it, then restarts into the new build.
 use super::*;
+use crate::git;
 use gpui_component::IconName;
 use std::process::{Command, Stdio};
 
@@ -28,6 +29,41 @@ fn installed_app() -> PathBuf {
     std::env::var_os("CHAT_INSTALL_DIR").map_or_else(|| PathBuf::from("/Applications"), PathBuf::from).join("Chat.app")
 }
 
+/// The commit this build was made from, if it was made in a Git checkout.
+const BUILT_FROM: &str = env!("CHAT_COMMIT");
+
+/// How far Chat's repository has moved past this build: commits checked out
+/// since it was made, and commits a fetch found on the remote not yet pulled.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) struct Update {
+    pub(super) new: usize,
+    pub(super) upstream: usize,
+}
+
+/// Count the commits `range` covers, if Git can.
+fn count(repo: &Path, range: &str) -> Option<usize> {
+    let out = Command::new("git").arg("-C").arg(repo).args(["rev-list", "--count", range]).stderr(Stdio::null()).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().parse().ok()).flatten()
+}
+
+/// Where `repo` stands against this build.
+fn update_in(repo: &Path) -> Update {
+    let upstream = count(repo, "HEAD..@{u}").unwrap_or(0);
+    if BUILT_FROM.is_empty() {
+        return Update { new: 0, upstream };
+    }
+    let head = Command::new("git").arg("-C").arg(repo).args(["rev-parse", "HEAD"]).output().ok();
+    let head = head.filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    let new = match head {
+        Some(head) if head == BUILT_FROM => 0,
+        // A commit this checkout doesn't have (built elsewhere, or rebased
+        // away) still differs: one new build to install.
+        Some(_) => count(repo, &format!("{BUILT_FROM}..HEAD")).filter(|n| *n > 0).unwrap_or(1),
+        None => 0,
+    };
+    Update { new, upstream }
+}
+
 /// The script's output, cut to its last lines: errors come at the end.
 fn tail(text: &str, lines: usize) -> String {
     let all: Vec<&str> = text.trim_end().lines().collect();
@@ -42,7 +78,43 @@ impl Workspace {
             let found = cx.background_executor().spawn(async move { folders.into_iter().find(|f| is_own_repo(f)) }).await;
             let _ = this.update(cx, |s, cx| {
                 s.own_repo = found;
+                s.check_for_update(cx);
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Work out how far Chat's repository has moved past this build, fetching
+    /// its remote first when that's due (as the Changes page does for the
+    /// repository it shows). Called as Git changes and now and then besides.
+    pub(super) fn check_for_update(&mut self, cx: &mut Context<Self>) {
+        const FETCH_EVERY: Duration = Duration::from_secs(180);
+        let Some(repo) = self.own_repo.clone() else { return };
+        if self.update_checking {
+            return;
+        }
+        let fetch = self.window_active && self.git_fetched.get(&repo).is_none_or(|at| at.elapsed() >= FETCH_EVERY);
+        if fetch {
+            self.git_fetched.insert(repo.clone(), std::time::Instant::now());
+        }
+        self.update_checking = true;
+        cx.spawn(async move |this, cx| {
+            let update = cx
+                .background_executor()
+                .spawn(async move {
+                    if fetch {
+                        let _ = git::fetch_quietly(&repo);
+                    }
+                    update_in(&repo)
+                })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                s.update_checking = false;
+                if s.update != update {
+                    s.update = update;
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -158,12 +230,22 @@ impl Workspace {
             });
             return Some(button.into_any_element());
         }
-        let (lit, tip) = if self.restart_pending {
-            (true, "Installed: restarts once the last turn ends. Click to restart now")
+        let Update { new, upstream } = self.update;
+        let commits = |n: usize| format!("{n} commit{}", if n == 1 { "" } else { "s" });
+        let (lit, count, tip) = if self.restart_pending {
+            (true, 0, "Installed: restarts once the last turn ends. Click to restart now".to_string())
         } else {
-            (false, "Build, install and restart Chat")
+            let mut tip = match new {
+                0 => "Build, install and restart Chat".to_string(),
+                n => format!("{} since this build: build, install and restart Chat", commits(n)),
+            };
+            if upstream > 0 {
+                tip += &format!("\n{} on the remote to pull first", commits(upstream));
+            }
+            (new > 0, new + upstream, tip)
         };
-        let button = super::chrome::rail_button(colors, "install-restart", IconName::ArrowDown, lit, 0, Some(tip), cap)
+        let button = super::chrome::rail_button(colors, "install-restart", IconName::ArrowDown, lit, count, None, cap)
+            .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
             .on_click(cx.listener(|s, _, _, cx| s.install_and_restart(cx)));
         Some(button.into_any_element())
     }

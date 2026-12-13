@@ -877,6 +877,57 @@ fn offers_other_editors(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
+/// A right-click on a project offers the pictures in its files as its icon,
+/// at the menu's foot; one picked is drawn on the rail and saved.
+#[gpui::test]
+fn offers_icons_found_in_the_project(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    std::fs::create_dir_all(project.join("public")).unwrap();
+    std::fs::write(project.join("index.html"), r#"<link rel="icon" href="/favicon.svg">"#).unwrap();
+    std::fs::write(project.join("public/favicon.svg"), r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"/>"#).unwrap();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let at = d.read(|s| s.projects.iter().position(|p| p.path.as_deref() == Some(project.as_path())).unwrap());
+    let key: &'static str = Box::leak(format!("project:{at}").into_boxed_str());
+    let right_click = |d: &mut Driver| {
+        let tile = d.cx.debug_bounds(key).expect("the project on the rail");
+        d.cx.simulate_mouse_down(tile.center(), gpui::MouseButton::Right, Modifiers::none());
+        d.cx.simulate_mouse_up(tile.center(), gpui::MouseButton::Right, Modifiers::none());
+        d.wait("the project's menu", 10, |d| d.read(|s| s.popup.is_some()));
+    };
+    let labels = |d: &mut Driver| {
+        let ws = d.ws.clone();
+        d.cx.update(|_, cx| ws.read(cx).popup.clone().map(|m| m.read(cx).labels(cx).0)).unwrap()
+    };
+
+    right_click(&mut d);
+    let items = labels(&mut d);
+    assert_eq!(items[items.len() - 2..], ["Favicon [img]", "Choose image…"], "{items:?}");
+    let ws = d.ws.clone();
+    let picked = d.cx.update(|window, cx| {
+        let menu = ws.read(cx).popup.clone().unwrap();
+        menu.update(cx, |m, cx| m.pick("Favicon", window, cx))
+    });
+    assert!(picked);
+    d.settle();
+    let favicon = project.join("public/favicon.svg");
+    assert_eq!(d.read(|s| s.projects[at].icon.clone()), Some(favicon.clone()));
+    assert_eq!(d.read(|s| s.settings.projects.iter().find(|p| p.path == project).and_then(|p| p.icon.clone())), Some(favicon));
+
+    // Picked, it can be put back to the initials.
+    right_click(&mut d);
+    assert_eq!(labels(&mut d).last().map(String::as_str), Some("Use initials"));
+    let picked = d.cx.update(|window, cx| {
+        let menu = ws.read(cx).popup.clone().unwrap();
+        menu.update(cx, |m, cx| m.pick("Use initials", window, cx))
+    });
+    assert!(picked);
+    d.settle();
+    assert_eq!(d.read(|s| s.projects[at].icon.clone()), None);
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
 /// A file tab moves into a window of its own and back; the file stays open
 /// (lines, server) while either shows it, and is let go once neither does.
 #[gpui::test]
@@ -891,31 +942,207 @@ fn detaches_a_file_into_its_own_window(cx: &mut TestAppContext) {
     let tab = d.read(|s| s.tabs.iter().position(|t| t.kind == TabKind::File(file.clone()))).expect("a tab for the file");
 
     d.act(move |s, cx| s.detach(tab, cx));
+    d.settle();
     assert!(d.read(|s| !s.tabs.iter().any(|t| t.kind == TabKind::File(file.clone()))), "the tab left the strip");
-    assert!(d.read(|s| s.detached.contains_key(&file) && matches!(s.files.get(&file), Some(Ok(_)))), "the file is still open, in its window");
-    let window = d.read(|s| s.detached[&file]).expect("its window is open");
+    assert!(d.read(|s| s.in_popout(&file) && matches!(s.files.get(&file), Some(Ok(_)))), "the file is still open, in its window");
+    let window = d.read(|s| s.popouts[0].window).expect("its window is open");
     assert_eq!(d.cx.update(|_, cx| cx.windows().len()), 2);
 
     // Opening it again brings its window forward rather than adding a tab.
     let again = file.clone();
     d.act(move |s, cx| s.open(TabKind::File(again), cx));
     assert!(d.read(|s| !s.tabs.iter().any(|t| t.kind == TabKind::File(file.clone()))));
-    d.act(|s, cx| s.open_detached(s.detached.keys().next().unwrap().clone(), cx));
+    let again = file.clone();
+    d.act(move |s, cx| s.open_detached(again, cx));
+    d.settle();
     assert_eq!(d.cx.update(|_, cx| cx.windows().len()), 2, "one window per file");
 
     // Back to a tab: the window closes, the file stays open in the tab.
     let back = file.clone();
     d.act(move |s, cx| s.attach(back, cx));
+    d.settle();
     assert_eq!(d.cx.update(|_, cx| cx.windows().len()), 1);
     assert!(d.read(|s| s.tabs.iter().any(|t| t.kind == TabKind::File(file.clone())) && s.files.contains_key(&file)));
 
     // Closing a detached window lets the file go.
     let tab = d.read(|s| s.tabs.iter().position(|t| t.kind == TabKind::File(file.clone()))).unwrap();
     d.act(move |s, cx| s.detach(tab, cx));
-    let window = d.read(|s| s.detached.get(&file).copied().flatten()).filter(|w| *w != window).expect("a new window");
+    d.settle();
+    let window = d.read(|s| s.popouts.first().and_then(|p| p.window)).filter(|w| *w != window).expect("a new window");
     d.cx.update(|_, cx| window.update(cx, |_, window, _| window.remove_window()).unwrap());
     d.settle();
-    assert!(d.read(|s| s.detached.is_empty() && !s.files.contains_key(&file)), "nothing holds the file anymore");
+    assert!(d.read(|s| s.popouts.is_empty() && !s.files.contains_key(&file)), "nothing holds the file anymore");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// A window of its own holds several tabs: files from the main window and
+/// from Finder, and threads. Tabs move between windows, and a window closes
+/// with its last tab.
+#[gpui::test]
+fn popout_windows_hold_tabs(cx: &mut TestAppContext) {
+    use super::detached::PopTab;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let (util, main) = (project.join("src/util.rs"), project.join("src/main.rs"));
+    let windows = |d: &mut Driver| d.cx.update(|_, cx| cx.windows().len());
+
+    let first = util.clone();
+    d.act(move |s, cx| s.open_detached(first, cx));
+    d.settle();
+    let id = d.read(|s| s.popouts[0].id);
+
+    // Dropped from Finder: a tab in the same window. Folders are passed over.
+    let dropped = vec![main.clone(), project.join("src")];
+    d.act(move |s, cx| s.drop_paths(id, &dropped, cx));
+    d.settle();
+    assert_eq!(windows(&mut d), 2, "no new window");
+    assert_eq!(d.read(|s| s.popouts[0].tabs.clone()), vec![PopTab::File(util.clone()), PopTab::File(main.clone())]);
+    assert_eq!(d.read(|s| s.popouts[0].active), 1, "the dropped file shows");
+
+    // A main-window tab dropped on the window lands in it, and leaves the strip.
+    let opened = project.join("Cargo.toml");
+    std::fs::write(&opened, "[package]\n").unwrap();
+    let tab = opened.clone();
+    d.act(move |s, cx| s.open(TabKind::File(tab), cx));
+    let dropped = vec![opened.clone()];
+    d.act(move |s, cx| s.drop_paths(id, &dropped, cx));
+    d.settle();
+    assert_eq!(d.read(|s| s.popouts[0].tabs.len()), 3);
+    assert!(d.read(|s| !s.tabs.iter().any(|t| t.kind == TabKind::File(opened.clone()))), "moved, not copied");
+
+    // A thread joins as a tab, and shows its transcript and composer.
+    let mut thread = None;
+    d.act(|s, _| thread = s.fresh_thread(s.project));
+    let thread = thread.expect("a saved id");
+    d.act(move |s, cx| s.show_tab(PopTab::Thread(thread), Some(id), None, cx));
+    d.settle();
+    assert_eq!(d.read(|s| s.popouts[0].tabs.last().cloned()), Some(PopTab::Thread(thread)));
+    assert!(d.read(|s| s.popouts[0].inputs.contains_key(&thread)), "its composer, made in its window");
+
+    // A file's tab dragged out and let go where nothing takes it: a window of its own.
+    let drag = |path: &PathBuf, from: usize| super::detached::NativeDrag {
+        paths: vec![path.clone()],
+        tab: Some((PopTab::File(path.clone()), Some(from))),
+        from_files: false,
+    };
+    let torn = drag(&main, id);
+    d.act(move |s, cx| {
+        s.native_drag = Some(torn);
+        s.native_drag_ended(false, (200., 200.), cx);
+    });
+    d.settle();
+    assert_eq!(windows(&mut d), 3);
+    assert_eq!(d.read(|s| s.popout_with(&PopTab::File(main.clone()))), d.read(|s| Some(s.popouts[1].id)));
+    let other = d.read(|s| s.popouts[1].id);
+
+    // Taken by Finder or an app: a copy went there, and the tab stays.
+    let taken = drag(&util, id);
+    d.act(move |s, cx| {
+        s.native_drag = Some(taken);
+        s.native_drag_ended(true, (0., 0.), cx);
+    });
+    d.settle();
+    assert_eq!(d.read(|s| s.popout_with(&PopTab::File(util.clone()))), Some(id));
+
+    // Its window's only tab, let go over nothing again: it stays put.
+    let alone = drag(&main, other);
+    d.act(move |s, cx| {
+        s.native_drag = Some(alone);
+        s.native_drag_ended(false, (0., 0.), cx);
+    });
+    d.settle();
+    assert_eq!(windows(&mut d), 3);
+
+    // Let go on the main window's tab strip: back in a tab, and its window closes.
+    let back = vec![main.clone()];
+    d.act(move |s, cx| s.drop_on_strip(&back, cx));
+    d.settle();
+    assert_eq!(windows(&mut d), 2);
+    assert!(d.read(|s| s.tabs.iter().any(|t| t.kind == TabKind::File(main.clone()))));
+    let tab = d.read(|s| s.tabs.iter().position(|t| t.kind == TabKind::File(main.clone()))).unwrap();
+    d.act(move |s, cx| s.close(tab, cx));
+
+    // Closing tabs one by one: the window goes with the last, and the files with it.
+    for _ in 0..3 {
+        let here = d.read(|s| s.popouts[0].window.unwrap());
+        d.act(move |s, cx| s.close_popout_tab(id, 0, here, cx));
+        d.settle();
+    }
+    assert_eq!(windows(&mut d), 1);
+    assert!(d.read(|s| s.popouts.is_empty() && !s.files.contains_key(&util) && !s.files.contains_key(&main)));
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// A row of the Files page dragged the way macOS drags files comes back to
+/// the page as a drop from Finder would; let go on a folder there, it moves
+/// rather than copies. A drop from Finder itself still copies.
+#[gpui::test]
+fn files_dragged_within_the_page_move(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let (file, into) = (project.join("src/util.rs"), project.join("docs"));
+    std::fs::create_dir_all(&into).unwrap();
+    let ws = d.ws.clone();
+    let dragged = vec![file.clone()];
+    let (paths, dir) = (dragged.clone(), into.clone());
+    d.cx.update(|window, cx| {
+        ws.update(cx, |s, cx| {
+            s.native_drag = Some(super::detached::NativeDrag { paths: dragged, tab: None, from_files: true });
+            s.drop_files(paths, dir, window, cx);
+        })
+    });
+    d.settle();
+    assert!(!file.exists() && into.join("util.rs").exists(), "moved, not copied");
+
+    // From elsewhere: copied in, the original left where it was.
+    let outside = project.parent().unwrap().join("notes.txt");
+    std::fs::write(&outside, "hi").unwrap();
+    let (paths, dir) = (vec![outside.clone()], into.clone());
+    d.cx.update(|window, cx| {
+        ws.update(cx, |s, cx| {
+            s.native_drag = None;
+            s.drop_files(paths, dir, window, cx);
+        })
+    });
+    d.settle();
+    assert!(outside.exists() && into.join("notes.txt").exists(), "copied");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// ⌘ ⇧ N opens a window on a new thread, which ⌘ N in the main window
+/// doesn't take over; what's typed there goes to that thread.
+#[gpui::test]
+fn new_window_holds_a_new_thread(cx: &mut TestAppContext) {
+    use super::detached::PopTab;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let ws = d.ws.clone();
+    d.cx.update(|window, cx| ws.update(cx, |s, cx| s.new_window(&crate::NewWindow, window, cx)));
+    d.settle();
+    assert_eq!(d.cx.update(|_, cx| cx.windows().len()), 2);
+    let Some(PopTab::Thread(row)) = d.read(|s| s.popouts[0].tabs.first().cloned()) else { panic!("a thread tab") };
+    assert!(d.read(|s| s.current_thread().and_then(|t| t.stored) != Some(row)), "the main window's chat stays where it was");
+    d.cx.update(|window, cx| ws.update(cx, |s, cx| s.new_thread(&crate::NewThread, window, cx)));
+    assert!(d.read(|s| s.current_thread().and_then(|t| t.stored) != Some(row)), "a blank thread in a window isn't taken for ⌘ N");
+
+    // Typed in its window, sent to its thread.
+    let input = d.read(|s| s.popouts[0].inputs.get(&row).cloned()).expect("its composer");
+    d.cx.update(|window, cx| {
+        input.update(cx, |i, cx| i.set_value("hello there", window, cx));
+        ws.update(cx, |s, cx| s.submit_thread_input(row, input.clone(), window, cx));
+    });
+    d.settle();
+    let sent = d.read(|s| {
+        let (p, i) = s.thread_by_row_anywhere(row).unwrap();
+        s.projects[p].threads[i].blocks.iter().any(|b| matches!(b, crate::model::Block::User(m) if m.text.as_ref() == "hello there"))
+    });
+    assert!(sent, "the message went to the window's thread");
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
@@ -1419,6 +1646,28 @@ fn image_chips_preview_on_hover(cx: &mut TestAppContext) {
     d.cx.simulate_mouse_move(over_image + gpui::point(px(0.), px(-200.)), None, Modifiers::none());
     d.settle();
     assert_eq!(previewing(&mut d), None, "leaving the composer hides it");
+
+    // Sent, the image's chip in the thread previews it too; the file's doesn't.
+    use crate::model::{Block, Message};
+    let shown = d.cx.update(|_, cx| super::composer_view::replace_file_mentions(&composer.read(cx).content(), super::composer_view::Mentions::Chips));
+    d.act(move |s, cx| {
+        s.start_thread(cx);
+        s.current_thread_mut().unwrap().blocks.push(Block::User(Message { text: shown.clone().into(), at: None, from: Default::default() }));
+        s.composer.update(cx, |c, cx| c.set_content(Default::default(), cx));
+    });
+    d.settle();
+    let _ = chat_widgets::md::peekable_chips();
+    d.cx.update(|window, _| window.refresh());
+    d.settle();
+    let (mut chips, _) = chat_widgets::md::peekable_chips();
+    chips.dedup();
+    assert_eq!(chips.len(), 1, "only the image's chip previews: {chips:?}");
+    d.cx.simulate_mouse_move(chips[0].center(), None, Modifiers::none());
+    d.settle();
+    assert!(chat_widgets::md::peekable_chips().1, "hovering it shows the picture");
+    d.cx.simulate_mouse_move(chips[0].center() + gpui::point(px(0.), px(60.)), None, Modifiers::none());
+    d.settle();
+    assert!(!chat_widgets::md::peekable_chips().1, "moving off puts it away");
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
@@ -1669,9 +1918,9 @@ fn answers_the_agents_questions(cx: &mut TestAppContext) {
     // The card drew, and with it the input for the "Other" box.
     let other = d.read(|s| s.ask_inputs.iter().find(|((_, a, f), _)| *a == id && f == "question_0_custom").map(|(_, i)| i.clone()));
     let other = other.expect("the free-text answer gets an input");
-    d.act(|s, cx| s.pick(id, "question_0".into(), "Redis".into(), cx));
+    d.act(|s, cx| s.pick(s.current_thread().unwrap().id, id, "question_0".into(), "Redis".into(), cx));
     d.cx.update(|window, cx| other.update(cx, |i, cx| i.set_value("for caching", window, cx)));
-    d.act(|s, cx| s.reply(id, false, cx));
+    d.act(|s, cx| s.reply(s.current_thread().unwrap().id, id, false, cx));
     let shown = d.read(|s| {
         s.current_thread().unwrap().blocks.iter().find_map(|b| match b {
             Block::Ask(a) => match &a.outcome {
@@ -1771,7 +2020,7 @@ fn comments_on_the_transcript(cx: &mut TestAppContext) {
     d.act(|s, cx| {
         s.start_thread(cx);
         let thread = s.current_thread_mut().unwrap();
-        thread.blocks.push(Block::User(Message { text: "Make him look".into(), at: None }));
+        thread.blocks.push(Block::User(Message { text: "Make him look".into(), at: None, from: Default::default() }));
         thread.blocks.push(Block::Text("Stuart turns to the message on its usual spring.".into()));
     });
     d.settle();
@@ -1836,7 +2085,7 @@ fn comments_on_the_transcript(cx: &mut TestAppContext) {
     // Sent: the draft goes, and the message's chip keeps it marked.
     let shown = d.cx.update(|_, cx| super::composer_view::replace_file_mentions(&composer.read(cx).content(), super::composer_view::Mentions::Chips));
     d.act(move |s, cx| {
-        s.current_thread_mut().unwrap().blocks.push(Block::User(Message { text: shown.clone().into(), at: None }));
+        s.current_thread_mut().unwrap().blocks.push(Block::User(Message { text: shown.clone().into(), at: None, from: Default::default() }));
         s.quote_marks.clear();
         s.composer.update(cx, |c, cx| c.set_content(Default::default(), cx));
     });
@@ -1855,7 +2104,7 @@ fn finds_text_in_the_thread(cx: &mut TestAppContext) {
     d.act(|s, cx| {
         s.start_thread(cx);
         let thread = s.current_thread_mut().unwrap();
-        thread.blocks.push(Block::User(Message { text: "Where is the Needle?".into(), at: None }));
+        thread.blocks.push(Block::User(Message { text: "Where is the Needle?".into(), at: None, from: Default::default() }));
         for n in 0..40 {
             thread.blocks.push(Block::Text(format!("Paragraph {n} says nothing much.")));
         }
@@ -1893,6 +2142,191 @@ fn finds_text_in_the_thread(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
+/// A long thread lays out only the rows in view: it opens at its end and
+/// stays there as output streams in; scrolled back, it holds its place as more
+/// comes; and find reaches a match far out of view, scrolling it in.
+#[gpui::test]
+fn a_long_thread_lays_out_only_what_is_in_view(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let blocks = 1200;
+    d.act(|s, cx| {
+        s.start_thread(cx);
+        let thread = s.current_thread_mut().unwrap();
+        thread.blocks.push(Block::User(Message { text: "Tell me everything".into(), at: None, from: Default::default() }));
+        for n in 1..blocks {
+            let line = if n == 7 { "The lighthouse keeper woke.".to_string() } else { format!("Paragraph {n} says nothing much.") };
+            thread.blocks.push(Block::Text(line));
+        }
+    });
+    d.settle();
+    let laid_out = |d: &mut Driver, block: usize| d.read(|s| s.selection.borrow().laid_out(block));
+    let drawn = |d: &mut Driver| d.read(|s| (0..s.current_thread().unwrap().blocks.len()).filter(|b| s.selection.borrow().laid_out(*b)).count());
+    assert!(laid_out(&mut d, blocks - 1), "it opens at its end");
+    assert!(!laid_out(&mut d, 0), "the start isn't laid out");
+    assert!(drawn(&mut d) < 100, "only what's in view is laid out, not {}", drawn(&mut d));
+
+    // Pinned to the end, new output stays in view.
+    d.act(|s, cx| {
+        s.current_thread_mut().unwrap().blocks.push(Block::Text("And one more thing.".into()));
+        cx.notify();
+    });
+    d.settle();
+    assert!(laid_out(&mut d, blocks), "the end is followed");
+
+    // Scrolled back to the start, more output doesn't move the view.
+    d.act(|s, cx| {
+        s.follow = false;
+        s.transcript.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    });
+    d.settle();
+    assert!(laid_out(&mut d, 0) && !laid_out(&mut d, blocks), "the start is in view");
+    let at = d.read(|s| s.transcript.offset().y);
+    d.act(|s, cx| {
+        s.current_thread_mut().unwrap().blocks.push(Block::Text("Still going.".into()));
+        cx.notify();
+    });
+    d.settle();
+    assert_eq!(d.read(|s| s.transcript.offset().y), at, "the view holds its place");
+    assert!(laid_out(&mut d, 0));
+
+    // Find counts matches never laid out, and steps to them.
+    d.act(|s, cx| {
+        s.current_thread_mut().unwrap().blocks.push(Block::Text("A lighthouse at the very end.".into()));
+        cx.notify();
+    });
+    d.settle();
+    let composer = d.read(|s| s.composer.clone());
+    d.cx.update(|window, cx| composer.update(cx, |c, cx| c.focus(window, cx)));
+    d.keys("cmd-f");
+    d.keys("l i g h t h o u s e");
+    d.settle();
+    let count = |d: &mut Driver| d.read(|s| s.thread_find_count());
+    assert_eq!(count(&mut d), Some((Some(0), 2)), "both matches, the one in view current");
+    d.keys("enter");
+    d.settle();
+    assert_eq!(count(&mut d), Some((Some(1), 2)));
+    let last = d.read(|s| s.current_thread().unwrap().blocks.len() - 1);
+    assert!(laid_out(&mut d, last), "the far match is scrolled in");
+    let shown = d.read(|s| {
+        let selection = s.selection.borrow();
+        let current = selection.find.as_ref().and_then(|f| f.current).unwrap();
+        let (at, _) = selection.position(current).unwrap();
+        let view = s.transcript.bounds();
+        current.0.0 == last && at.y >= view.top() && at.y <= view.bottom()
+    });
+    assert!(shown, "and lit in view");
+    d.keys("enter");
+    d.settle();
+    assert_eq!(count(&mut d), Some((Some(0), 2)), "wrapping back to the start");
+    assert!(laid_out(&mut d, 7));
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// Switching threads and back finds each where it was left: one scrolled
+/// back holds its place, one at its end still follows it.
+#[gpui::test]
+fn threads_keep_their_scroll_place(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let fill = |s: &mut Workspace, title: &str| {
+        let thread = s.current_thread_mut().unwrap();
+        thread.title = title.to_string().into();
+        thread.blocks.push(Block::User(Message { text: "Tell me everything".into(), at: None, from: Default::default() }));
+        for n in 1..300 {
+            thread.blocks.push(Block::Text(format!("Paragraph {n} says nothing much.")));
+        }
+    };
+    d.act(|s, cx| {
+        s.start_thread(cx);
+        fill(s, "first");
+    });
+    d.settle();
+    d.act(|s, cx| {
+        s.start_thread(cx);
+        fill(s, "second");
+    });
+    d.settle();
+    let index = |d: &mut Driver, title: &str| {
+        let title = title.to_string();
+        d.read(move |s| s.current_project().threads.iter().position(|t| t.title.as_ref() == title).unwrap())
+    };
+    let laid_out = |d: &mut Driver, block: usize| d.read(|s| s.selection.borrow().laid_out(block));
+    let (first, second) = (index(&mut d, "first"), index(&mut d, "second"));
+
+    // The first, scrolled back a way.
+    d.act(|s, cx| s.select_thread(first, cx));
+    d.settle();
+    d.act(|s, cx| {
+        s.follow = false;
+        s.transcript.0.scroll_to(gpui::ListOffset { item_ix: 100, offset_in_item: px(0.) });
+        cx.notify();
+    });
+    d.settle();
+    let top = d.read(|s| s.transcript.0.logical_scroll_top().item_ix);
+    assert!(top == 100 && laid_out(&mut d, 100) && !laid_out(&mut d, 299), "scrolled back from the end");
+
+    // Away and back: the same place, not the end.
+    d.act(|s, cx| s.select_thread(second, cx));
+    d.settle();
+    assert!(laid_out(&mut d, 299) && d.read(|s| s.follow), "the other opens at its end");
+    d.act(|s, cx| s.select_thread(first, cx));
+    d.settle();
+    assert_eq!(d.read(|s| s.transcript.0.logical_scroll_top().item_ix), top, "back where it was left");
+    assert!(!d.read(|s| s.follow) && !laid_out(&mut d, 299));
+
+    // The second was left at its end, so it still follows it.
+    d.act(|s, cx| s.select_thread(second, cx));
+    d.settle();
+    assert!(d.read(|s| s.follow) && laid_out(&mut d, 299));
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// A restart opens a project's tabs again, in their order, pinned as they
+/// were, on the chat whichever was showing; those that can't come back are left out.
+#[gpui::test]
+fn tabs_come_back_after_a_restart(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let (main, util, gone) = (project.join("src/main.rs"), project.join("src/util.rs"), project.join("gone.txt"));
+    std::fs::write(&gone, "soon gone\n").unwrap();
+    let kinds = |d: &mut Driver| d.read(|s| s.tabs.iter().map(|t| (t.kind.clone(), t.pinned)).collect::<Vec<_>>());
+    let before = {
+        let mut d = boot(cx, &config);
+        d.settle();
+        let (main, util, gone) = (main.clone(), util.clone(), gone.clone());
+        d.act(move |s, cx| {
+            s.open(TabKind::File(main), cx);
+            s.open(TabKind::File(gone), cx);
+            s.open(TabKind::File(util.clone()), cx);
+            let at = s.tabs.iter().position(|t| t.kind == TabKind::File(util.clone())).unwrap();
+            s.tabs[at].pinned = true;
+            let main_at = s.tabs.iter().position(|t| matches!(&t.kind, TabKind::File(p) if p.ends_with("main.rs"))).unwrap();
+            s.active = main_at;
+            cx.notify();
+        });
+        d.settle();
+        d.act(|s, _| {
+            let _ = s.settings.save();
+        });
+        kinds(&mut d)
+    };
+    std::fs::remove_file(&gone).unwrap();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let expected: Vec<_> = before.into_iter().filter(|(k, _)| *k != TabKind::File(gone.clone())).collect();
+    assert_eq!(kinds(&mut d), expected, "the same tabs, in order, without the one whose file is gone");
+    assert_eq!(d.active(), TabKind::Chat, "on the chat, not the tab that was showing");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
 /// After a restart, only the thread on show has its blocks read in; another
 /// is read when opened, and let go of again once put away and saved.
 #[gpui::test]
@@ -1908,7 +2342,7 @@ fn threads_load_when_opened(cx: &mut TestAppContext) {
                 s.next_thread += 1;
                 let mut t = crate::model::Thread::new(s.next_thread, 0);
                 t.title = n.into();
-                t.blocks.push(Block::User(Message { text: format!("the {n} one").into(), at: Some(at) }));
+                t.blocks.push(Block::User(Message { text: format!("the {n} one").into(), at: Some(at), from: Default::default() }));
                 t.mark_active(at);
                 s.projects[s.project].threads.push(t);
                 let _ = cx;
@@ -1953,7 +2387,7 @@ fn restart_resumes_the_last_project_and_thread(cx: &mut TestAppContext) {
                 s.next_thread += 1;
                 let mut t = crate::model::Thread::new(s.next_thread, 0);
                 t.title = n.into();
-                t.blocks.push(Block::User(Message { text: format!("the {n} one").into(), at: Some(at) }));
+                t.blocks.push(Block::User(Message { text: format!("the {n} one").into(), at: Some(at), from: Default::default() }));
                 t.mark_active(at);
                 s.projects[s.project].threads.push(t);
             });
@@ -1993,7 +2427,7 @@ fn search_results_open_at_their_paragraph(cx: &mut TestAppContext) {
     d.act(|s, cx| {
         s.start_thread(cx);
         let thread = s.current_thread_mut().unwrap();
-        thread.blocks.push(Block::User(Message { text: "Tell me a story".into(), at: None }));
+        thread.blocks.push(Block::User(Message { text: "Tell me a story".into(), at: None, from: Default::default() }));
         for n in 0..30 {
             thread.blocks.push(Block::Text(format!("Paragraph {n} says nothing much.")));
         }
@@ -2053,6 +2487,76 @@ fn finds_files_by_name(cx: &mut TestAppContext) {
     d.cx.update(|window, cx| input.update(cx, |i, cx| i.focus(window, cx)));
     d.keys("escape");
     assert!(d.read(|s| !s.file_find_open));
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// ⌘ ⇧ F opens the project's Search tab: matches show grouped by file as
+/// typed, whole words narrow them, ↓ ↵ opens the picked match, and Replace
+/// all rewrites every file that matched.
+#[gpui::test]
+fn searches_the_project_in_a_tab(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    d.keys("cmd-shift-f");
+    assert_eq!(d.active(), TabKind::Search);
+    let id = d.read(|s| s.current_project().id);
+    let query = d.read(move |s| s.searches[&id].query.clone());
+    let found = move |d: &mut Driver| {
+        d.read(move |s| s.searches[&id].results.iter().map(|f| (f.path.strip_prefix(&s.current_project().roots()[0]).unwrap().to_string_lossy().into_owned(), f.count)).collect::<Vec<_>>())
+    };
+    d.cx.update(|window, cx| query.update(cx, |i, cx| i.set_value("twice", window, cx)));
+    d.wait("the search", 10, move |d| {
+        d.cx.executor().advance_clock(Duration::from_millis(200));
+        d.settle();
+        d.read(move |s| s.searches[&id].summary.is_some() && s.searches[&id].searched.as_ref().is_some_and(|q| q.text == "twice"))
+    });
+    assert_eq!(found(&mut d), vec![("src/main.rs".to_string(), 2), ("src/util.rs".to_string(), 1)]);
+    // Whole words: "twic" is part of a word only.
+    d.cx.update(|window, cx| query.update(cx, |i, cx| i.set_value("twic", window, cx)));
+    d.wait("the search", 10, move |d| {
+        d.cx.executor().advance_clock(Duration::from_millis(200));
+        d.settle();
+        d.read(move |s| s.searches[&id].summary.is_some() && s.searches[&id].searched.as_ref().is_some_and(|q| q.text == "twic"))
+    });
+    assert_eq!(found(&mut d).len(), 2);
+    d.cx.update(|window, cx| query.update(cx, |i, cx| i.focus(window, cx)));
+    d.keys("alt-cmd-w");
+    d.wait("the search", 10, move |d| {
+        d.cx.executor().advance_clock(Duration::from_millis(200));
+        d.settle();
+        d.read(move |s| s.searches[&id].summary.is_some() && s.searches[&id].searched.as_ref().is_some_and(|q| q.whole_word))
+    });
+    assert!(found(&mut d).is_empty());
+    d.keys("alt-cmd-w");
+    d.cx.update(|window, cx| query.update(cx, |i, cx| i.set_value("twice", window, cx)));
+    d.wait("the search", 10, move |d| {
+        d.cx.executor().advance_clock(Duration::from_millis(200));
+        d.settle();
+        d.read(move |s| s.searches[&id].summary.is_some() && s.searches[&id].searched.as_ref().is_some_and(|q| q.text == "twice" && !q.whole_word))
+    });
+    // The first match is picked; ↓ moves to the second, ↵ opens it.
+    d.cx.update(|window, cx| query.update(cx, |i, cx| i.focus(window, cx)));
+    d.keys("down enter");
+    assert_eq!(d.active(), TabKind::File(project.join("src/main.rs")));
+    // Replace all, from the Search tab.
+    d.keys("cmd-shift-f");
+    assert_eq!(d.active(), TabKind::Search);
+    d.keys("alt-cmd-r");
+    let replace = d.read(move |s| s.searches[&id].replace.clone());
+    d.cx.update(|window, cx| replace.update(cx, |i, cx| i.set_value("thrice", window, cx)));
+    d.keys("enter");
+    d.wait("the search again", 10, move |d| {
+        d.cx.executor().advance_clock(Duration::from_millis(200));
+        d.settle();
+        d.read(move |s| s.searches[&id].summary.is_some())
+    });
+    assert!(found(&mut d).is_empty());
+    let util = std::fs::read_to_string(project.join("src/util.rs")).unwrap();
+    assert!(util.contains("pub fn thrice(x: i32)"), "{util}");
+    let main = std::fs::read_to_string(project.join("src/main.rs")).unwrap();
+    assert_eq!(main.matches("util::thrice").count(), 2, "{main}");
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
@@ -2152,7 +2656,7 @@ fn counts_turns_on_the_dashboard(cx: &mut TestAppContext) {
             _ => None,
         })
     });
-    d.act(|s, cx| s.answer(id.unwrap(), Some(("yes".into(), "Allow".into())), cx));
+    d.act(|s, cx| s.answer(s.current_thread().unwrap().id, id.unwrap(), Some(("yes".into(), "Allow".into())), cx));
     d.wait("the turn to finish", 60, |d| d.read(|s| s.current_thread().is_some_and(|t| t.turn_began.is_none() && !t.blocks.is_empty())));
     let chat = d.cx.debug_bounds("open-dashboard").expect("Chat is in the title bar");
     d.cx.simulate_click(chat.center(), Modifiers::none());
@@ -2552,7 +3056,7 @@ fn pins_files(cx: &mut TestAppContext) {
     d.act(move |s, cx| s.detach(at, cx));
     d.settle();
     assert_eq!(place(&mut d, &notes), None, "its tab goes");
-    assert!(d.read(|s| s.detached.contains_key(&notes)), "into a window");
+    assert!(d.read(|s| s.in_popout(&notes)), "into a window");
 }
 
 /// The rail's plus opens a popover beside it. The first folder picked names
@@ -2638,7 +3142,7 @@ fn adding_an_existing_projects_folder_leaves_it_be(cx: &mut TestAppContext) {
     let (old, new) = d.read(|s| (s.projects[before.len() - 1].key(), s.projects.last().unwrap().key()));
     assert_ne!(old, new, "the two don't share threads");
     // Both folders already projects' main ones, as with a backend and a mobile app.
-    d.act(|s, _| s.projects.push(crate::model::Project::open(crate::settings::ProjectEntry { path: other.clone(), name: None, folders: vec![], key: None })));
+    d.act(|s, _| s.projects.push(crate::model::Project::open(crate::settings::ProjectEntry { path: other.clone(), name: None, folders: vec![], key: None, icon: None })));
     let count = d.read(|s| s.projects.len());
     let (a, b) = (project.clone(), other.clone());
     d.cx.update(|window, cx| ws.update(cx, |s, cx| s.add_project(&super::AddProject, window, cx)));
@@ -2663,6 +3167,43 @@ fn adding_an_existing_projects_folder_leaves_it_be(cx: &mut TestAppContext) {
     assert_eq!(d.read(|s| (s.projects.len(), s.project)), (count + 1, both), "it opens rather than adding again");
     open(&mut d, vec![third.clone(), other.clone(), project.clone()]);
     assert_eq!(d.read(|s| s.projects.len()), count + 2, "another main folder is another project");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// `chat <folder>` from a terminal: a folder becomes a project and is selected,
+/// the same folder (spelled another way) selects it again instead of adding a
+/// second one, and something that isn't a folder is ignored.
+#[gpui::test]
+fn opening_a_folder_from_the_terminal_adds_or_selects_its_project(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let before = d.read(|s| s.projects.len());
+    let fresh = project.parent().unwrap().join("fresh");
+    std::fs::create_dir_all(&fresh).unwrap();
+    let ws = d.ws.clone();
+    let open = |d: &mut Driver, path: PathBuf| {
+        d.cx.update(|_, cx| ws.update(cx, |s, cx| s.open_folder(path, cx)));
+        d.settle();
+    };
+    open(&mut d, fresh.clone());
+    assert_eq!(d.read(|s| s.projects.len()), before + 1, "a new folder becomes a project");
+    let added = d.read(|s| s.project);
+    assert_eq!(added, before, "and it is the one shown");
+    assert_eq!(d.read(|s| s.projects[added].name.clone()), "fresh", "named after its folder");
+    // Another way of writing the same folder, as `chat .` and `chat ../fresh` would.
+    open(&mut d, fresh.join("."));
+    assert_eq!(d.read(|s| s.projects.len()), before + 1, "the same folder is not added twice");
+    d.act(|s, _| s.project = 0);
+    open(&mut d, fresh.clone());
+    assert_eq!(d.read(|s| s.project), added, "it is selected again");
+    // Not a folder: a file, and a path that is not there.
+    let file = fresh.join("note.txt");
+    std::fs::write(&file, "hi").unwrap();
+    open(&mut d, file);
+    open(&mut d, fresh.join("missing"));
+    assert_eq!(d.read(|s| s.projects.len()), before + 1, "files and missing paths add nothing");
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
@@ -2717,6 +3258,28 @@ fn serves_a_paired_phone(cx: &mut TestAppContext) {
     let projects = sent(&mut d, 1, "projects");
     let key = project.display().to_string();
     assert!(projects.last().unwrap()["projects"].as_array().unwrap().iter().any(|p| p["key"] == key.as_str()), "the project is listed");
+
+    // Projects dragged on the phone move on the rail, as dragged there.
+    let base = project.parent().unwrap().to_path_buf();
+    for name in ["second", "third"] {
+        std::fs::create_dir_all(base.join(name)).unwrap();
+        d.act(|s, cx| s.open_folder(base.join(name), cx));
+    }
+    let rail = |d: &mut Driver| -> Vec<String> { d.read(|s| s.projects.iter().map(super::remote::project_key).collect()) };
+    let order = rail(&mut d);
+    assert_eq!(order.len(), 4, "chats and three projects");
+    let (a, b, c) = (order[1].clone(), order[2].clone(), order[3].clone());
+    line(&mut d, 1, serde_json::json!({"type": "move_project", "project": c, "before": a}));
+    assert_eq!(rail(&mut d)[1..], [c.clone(), a.clone(), b.clone()], "moved above");
+    line(&mut d, 1, serde_json::json!({"type": "move_project", "project": c, "before": null}));
+    assert_eq!(rail(&mut d)[1..], [a.clone(), b.clone(), c.clone()], "moved last");
+    line(&mut d, 1, serde_json::json!({"type": "move_project", "project": a, "before": c}));
+    assert_eq!(rail(&mut d)[1..], [b.clone(), a.clone(), c.clone()], "moved down, above another");
+    line(&mut d, 1, serde_json::json!({"type": "move_project", "project": a, "before": "chats"}));
+    assert_eq!(rail(&mut d)[1..], [b.clone(), a.clone(), c.clone()], "nothing goes above chats");
+    let listed = sent(&mut d, 1, "projects");
+    let keys: Vec<&str> = listed.last().unwrap()["projects"].as_array().unwrap().iter().filter_map(|p| p["key"].as_str()).collect();
+    assert_eq!(keys[1..], [b.as_str(), a.as_str(), c.as_str()], "the phone hears the new order");
 
     // Start a thread from the phone; the mock agent asks before editing.
     line(&mut d, 1, serde_json::json!({"type": "new_thread", "project": key, "text": "greet the user"}));
@@ -2804,6 +3367,34 @@ fn serves_a_paired_phone(cx: &mut TestAppContext) {
     line(&mut d, 1, serde_json::json!({"type": "reply", "thread": id, "ask": ask["id"], "skip": true}));
     assert!(sent(&mut d, 1, "ask_error").last().unwrap()["message"].as_str().unwrap().contains("already answered"));
 
+    // Files sent ahead of a message go in as chips for the Mac's copies; a
+    // token the Mac never gave out is left out.
+    let shot = project.parent().unwrap().join("upload.png");
+    std::fs::write(&shot, b"png").unwrap();
+    let admitted = d.read(|s| s.remote.uploaded_for_test(1, "tok", shot.clone()));
+    assert!(admitted, "an accepted phone may send files");
+    line(&mut d, 1, serde_json::json!({
+        "type": "new_thread", "project": key, "text": "what's this?",
+        "files": [{"ref": "tok", "name": "IMG_0001.png"}, {"ref": "forged", "name": "secret.txt"}],
+    }));
+    let id = sent(&mut d, 1, "created").last().unwrap()["thread"].as_u64().unwrap() as usize;
+    line(&mut d, 1, serde_json::json!({"type": "view", "project": key, "thread": id}));
+    d.act(|s, cx| s.remote_tick(cx));
+    let thread = sent(&mut d, 1, "thread").last().unwrap()["thread"].clone();
+    assert_eq!(thread["title"], "IMG_0001.png what's this?");
+    let asked = thread["blocks"][0]["text"].as_str().unwrap().to_string();
+    assert!(asked.starts_with("[IMG\\_0001.png](<chip:") && asked.contains(&format!("|@{}>)", shot.display())), "{asked}");
+    assert!(asked.ends_with(" what's this?") && !asked.contains("secret"), "{asked}");
+
+    // A phone that places its files: each goes where its mark is in the text.
+    let placed = d.read(|s| {
+        use super::composer_view::{Mentions, replace_file_mentions};
+        let files = [("tok", "a.png"), ("forged", "b.txt")]
+            .map(|(token, name)| super::remote::SentFile { token: token.into(), name: name.into() });
+        replace_file_mentions(&s.remote_message(1, "compare \u{FFFC} with \u{FFFC} please", &files), Mentions::Names)
+    });
+    assert_eq!(placed, "compare a.png with  please");
+
     // A known phone comes back in without the secret; removed, it's turned away.
     d.act(|s, cx| s.remote_incoming(Incoming::Hello { conn: 2, device: "phone".into(), name: "Test phone".into(), secret: None }, cx));
     assert_eq!(sent(&mut d, 2, "welcome").len(), 1);
@@ -2874,6 +3465,78 @@ fn launches_from_command_k(cx: &mut TestAppContext) {
     // From a terminal: off the Mac, Ctrl K is the shell's and Ctrl Shift K opens it.
     d.keys(if cfg!(target_os = "macos") { "cmd-k" } else { "ctrl-shift-k" });
     assert!(d.read(|s| s.launcher.open));
+    d.keys("escape");
+    assert!(d.read(|s| !s.launcher.open));
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// ⌘T searches the project's symbols through its server; ⌘R the open file's.
+#[gpui::test]
+fn finds_symbols_from_command_k(cx: &mut TestAppContext) {
+    let env = crate::agent::shell_path();
+    if crate::lsp::which("rust-analyzer", env.as_deref()).filter(|p| !crate::lsp::proxy_missing(p)).is_none() {
+        eprintln!("rust-analyzer isn't installed; skipping");
+        return;
+    }
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    let main_rs = project.join("src/main.rs");
+    let util_rs = project.join("src/util.rs");
+    d.act(|s, cx| s.open(TabKind::File(main_rs.clone()), cx));
+    d.wait("rust-analyzer to be ready", 240, |d| d.read(|s| s.lsp_badge(&main_rs).is_some_and(|b| b.text == "rust-analyzer")));
+
+    // `#` and a name: the server's finds, ↵ goes to the one picked.
+    // Keys go where focus is: the workspace's own, as after a click on the file.
+    let ws = d.ws.clone();
+    d.cx.update(|window, cx| ws.read(cx).focus.focus(window));
+    d.keys("cmd-t");
+    assert!(d.read(|s| s.launcher.open));
+    assert_eq!(d.cx.update(|_, cx| ws.read(cx).launcher.input.read(cx).value().to_string()), "#");
+    d.keys("t w i c e");
+    let names = |d: &mut Driver| d.read(|s| s.launcher.symbols.found.iter().map(|f| f.name.clone()).collect::<Vec<_>>());
+    d.wait("`twice` among the project's symbols", 120, |d| {
+        d.cx.executor().advance_clock(super::launcher::SYMBOL_DELAY + Duration::from_millis(50));
+        if names(d).iter().any(|n| n == "twice") {
+            return true;
+        }
+        // Still indexing: ask again.
+        d.act(|s, cx| {
+            s.launcher.symbols = Default::default();
+            s.refresh_symbols(cx);
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        false
+    });
+    d.keys("enter");
+    assert!(d.read(|s| !s.launcher.open));
+    assert_eq!(d.active(), TabKind::File(util_rs.clone()));
+    assert_eq!(d.picked(), Some(("twice".into(), 1)));
+
+    // `@` lists the file's own symbols, in order.
+    d.keys("cmd-r");
+    d.wait("util.rs's symbols", 60, |d| !names(d).is_empty());
+    assert_eq!(names(&mut d), vec!["twice".to_string()]);
+    // The row spans the panel, inset alike on both sides.
+    let (panel, row) = (d.cx.debug_bounds("launcher").unwrap(), d.cx.debug_bounds("launcher-symbol:0").unwrap());
+    let (left, right) = (row.left() - panel.left(), panel.right() - row.right());
+    assert!(left > px(2.) && (left - right).abs() < px(1.), "row inset {left:?} left, {right:?} right");
+
+    // A file with thousands of symbols draws only the rows in view, and the
+    // selection brings its row into view.
+    d.act(|s, cx| {
+        let one = s.launcher.symbols.found[0].clone();
+        let many = (0..5000).map(|i| super::launcher::Found { name: format!("sym{i}"), ..one.clone() }).collect();
+        s.launcher.symbols.found = std::rc::Rc::new(many);
+        s.rank_symbols(cx);
+    });
+    assert_eq!(d.read(|s| s.launcher.symbols.shown.len()), 5000);
+    assert!(d.cx.debug_bounds("launcher-symbol:0").is_some());
+    assert!(d.cx.debug_bounds("launcher-symbol:40").is_none(), "rows out of view aren't drawn");
+    d.keys("up");
+    assert_eq!(d.read(|s| s.launcher.selected), 4999);
+    assert!(d.cx.debug_bounds("launcher-symbol:4999").is_some(), "the last row scrolled into view");
+    assert!(d.cx.debug_bounds("launcher-symbol:2500").is_none());
     d.keys("escape");
     assert!(d.read(|s| !s.launcher.open));
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
@@ -2965,3 +3628,1359 @@ fn working_threads_list_on_hover(cx: &mut TestAppContext) {
     assert!(!d.read(|s| s.working.open), "and then closes");
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
+
+/// Dragging over a paragraph in the thread selects it, and ⌘ C copies it.
+#[gpui::test]
+fn copies_text_selected_in_the_thread(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    d.act(|s, cx| {
+        s.start_thread(cx);
+        let thread = s.current_thread_mut().unwrap();
+        thread.blocks.push(Block::User(Message { text: "Say something".into(), at: None, from: Default::default() }));
+        thread.blocks.push(Block::Text("The lighthouse keeper woke.".into()));
+    });
+    d.settle();
+    // A line selected in a diff first: the thread's selection comes after it.
+    let main_rs = project.join("src/main.rs");
+    d.act(|s, cx| s.open(TabKind::GitDiff(main_rs.clone(), false), cx));
+    let diff = LineSource::GitDiff(main_rs.clone(), false);
+    d.wait("the Git diff", 30, |d| d.read(|s| s.diff_sides(&diff).is_some()));
+    let added = d.diff_row(&diff, LineKind::Add, "again");
+    let at = d.point(added, 30);
+    d.cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+    d.cx.simulate_event(MouseDownEvent { button: MouseButton::Left, position: at, modifiers: Modifiers::none(), click_count: 3, first_mouse: false });
+    d.cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    d.settle();
+    assert!(d.read(|s| s.code_text_selected()).is_some());
+    d.act(|s, cx| s.open(TabKind::Chat, cx));
+    d.settle();
+    let segment = d.read(|s| {
+        let selection = s.selection.borrow();
+        (0..4).find_map(|n| selection.bounds((1, n)).map(|b| ((1, n), b)))
+    });
+    let (_, bounds) = segment.expect("the paragraph is drawn");
+    let y = bounds.center().y;
+    let (from, to) = (point(bounds.left() + px(1.), y), point(bounds.right() - px(1.), y));
+    d.cx.simulate_mouse_move(from, None, Modifiers::none());
+    d.cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    d.cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+    d.cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    d.settle();
+    let selected = d.read(|s| s.selection.borrow().text());
+    assert!(selected.as_deref().is_some_and(|t| t.contains("lighthouse")), "selected: {selected:?}");
+    d.keys("cmd-c");
+    let copied = d.cx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(copied, selected);
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+// ── Thread tools ────────────────────────────────────────────────────────────
+
+/// Put a thread with these blocks first in the open project, as a person's
+/// thread would be, and say its in-memory id.
+fn add_thread(d: &mut Driver, title: &str, blocks: Vec<crate::model::Block>) -> usize {
+    let mut id = 0;
+    d.act(|s, _| {
+        s.next_thread += 1;
+        id = s.next_thread;
+        let mut t = crate::model::Thread::new(id, 0);
+        t.title = title.to_string().into();
+        t.blocks = blocks;
+        t.state = crate::model::ThreadState::Done;
+        s.projects[s.project].threads.insert(0, t);
+    });
+    id
+}
+
+/// What the app answers when the agent of the thread with in-memory id `from`
+/// calls a thread tool, waiting up to `secs` for it.
+fn call_threads(d: &mut Driver, from: usize, call: crate::thread_tool::ThreadCall, secs: u64) -> (bool, serde_json::Value) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    d.act(|s, cx| s.on_thread_call(from, call, tx, cx));
+    let start = Instant::now();
+    loop {
+        if let Ok(reply) = rx.try_recv() {
+            let value = serde_json::from_str(&reply.text).unwrap_or(serde_json::Value::String(reply.text.clone()));
+            return (!reply.error, value);
+        }
+        assert!(start.elapsed().as_secs() < secs, "no answer to the thread call");
+        d.settle();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The saved id agents see for the thread with in-memory id `id`.
+fn row_of(d: &mut Driver, id: usize) -> i64 {
+    let mut row = 0;
+    d.act(|s, _| row = s.row_id_of(id).expect("a thread"));
+    row
+}
+
+#[gpui::test]
+fn lists_searches_and_reads_threads(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message};
+    use crate::thread_tool::{ReadView, ThreadCall};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let alpha = add_thread(&mut d, "Alpha", vec![Block::User(Message::now("find the bug")), Block::Text("found it in the parser".into())]);
+    let beta = add_thread(&mut d, "Beta", vec![Block::User(Message::now("write docs"))]);
+    let child = add_thread(&mut d, "Alpha's child", vec![Block::User(Message::now("review"))]);
+    let alpha_row = row_of(&mut d, alpha);
+    d.act(|s, _| {
+        let t = s.projects[s.project].threads.iter_mut().find(|t| t.id == child).unwrap();
+        t.parent = Some(alpha_row);
+        t.hidden = true;
+    });
+    let list = |children| ThreadCall::List { title_contains: None, statuses: Vec::new(), include_children: children, limit: 10, cursor: None };
+
+    let (ok, listed) = call_threads(&mut d, alpha, list(false), 5);
+    assert!(ok, "{listed}");
+    let titles: Vec<&str> = listed["threads"].as_array().unwrap().iter().map(|t| t["title"].as_str().unwrap()).collect();
+    assert!(titles.contains(&"Alpha") && titles.contains(&"Beta") && !titles.contains(&"Alpha's child"), "{titles:?}");
+    assert_eq!(listed["currentThreadId"], alpha_row);
+    let (_, all) = call_threads(&mut d, alpha, list(true), 5);
+    let kid = all["threads"].as_array().unwrap().iter().find(|t| t["title"] == "Alpha's child").expect("the child, when asked for");
+    assert_eq!(kid["parentThreadId"], alpha_row);
+    assert_eq!(kid["status"], "finished");
+
+    let (ok, found) = call_threads(&mut d, beta, ThreadCall::Search { query: "parser".into(), limit: 10 }, 5);
+    assert!(ok, "{found}");
+    let matches = found["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 1, "{found}");
+    assert_eq!(matches[0]["threadId"], alpha_row);
+    assert_eq!(matches[0]["source"], "assistant");
+    assert!(matches[0]["snippet"].as_str().unwrap().contains("parser"));
+
+    let read = |view, limit| ThreadCall::Read { thread: alpha_row, view, before: None, after: None, limit, max_chars_per_item: 500, item: None, text_offset: None };
+    let (ok, page) = call_threads(&mut d, beta, read(ReadView::Messages, 1), 5);
+    assert!(ok, "{page}");
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["text"], "found it in the parser", "newest first");
+    assert_eq!(page["hasMore"], true);
+    let (_, brief) = call_threads(&mut d, beta, read(ReadView::Brief, 10), 5);
+    assert!(brief["brief"].as_str().unwrap().contains("**User:** find the bug"), "{brief}");
+
+    // A long message is cut, and the whole answer stays under the cap.
+    let long = "word ".repeat(9_000);
+    let big = add_thread(&mut d, "Big", vec![Block::Text(long.clone()), Block::Text(long.clone()), Block::Text(long)]);
+    let big_row = row_of(&mut d, big);
+    let (tx, rx) = std::sync::mpsc::channel();
+    d.act(|s, cx| s.on_thread_call(beta, ThreadCall::Read { thread: big_row, view: ReadView::Messages, before: None, after: None, limit: 10, max_chars_per_item: 20_000, item: None, text_offset: None }, tx, cx));
+    let reply = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(reply.text.len() <= crate::thread_tool::READ_MAX_BYTES, "{} bytes", reply.text.len());
+    let page: serde_json::Value = serde_json::from_str(&reply.text).unwrap();
+    assert_eq!(page["items"][0]["textTruncated"], true);
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// Mark a thread as mid-turn, as it is when its agent calls a tool.
+fn mid_turn(d: &mut Driver, id: usize) {
+    d.act(|s, _| s.projects.iter_mut().flat_map(|p| &mut p.threads).find(|t| t.id == id).unwrap().state = crate::model::ThreadState::Running);
+}
+
+#[gpui::test]
+fn sends_to_a_thread_and_waits_for_its_reply(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message, Sender};
+    use crate::thread_tool::{SendMode, ThreadCall};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let alpha = add_thread(&mut d, "Alpha", vec![Block::User(Message::now("plan it"))]);
+    let beta = add_thread(&mut d, "Beta", vec![Block::User(Message::now("docs"))]);
+    let (alpha_row, beta_row) = (row_of(&mut d, alpha), row_of(&mut d, beta));
+    mid_turn(&mut d, alpha);
+    let (ok, sent) = call_threads(&mut d, alpha, ThreadCall::Send { thread: beta_row, message: "explain the parser".into(), mode: SendMode::Auto }, 5);
+    assert!(ok, "{sent}");
+    assert_eq!(sent["delivery"], "started");
+    let from = d.read(|s| s.projects.iter().flat_map(|p| &p.threads).find(|t| t.id == beta).unwrap().blocks.iter().rev().find_map(|b| match b {
+        Block::User(m) => Some(m.from.clone()),
+        _ => None,
+    }));
+    assert_eq!(from, Some(Sender::Thread { id: alpha_row, title: "Alpha".into() }));
+    let (ok, waited) = call_threads(&mut d, alpha, ThreadCall::Wait { thread: beta_row, timeout_ms: 45_000 }, 40);
+    assert!(ok, "{waited}");
+    assert_eq!(waited["timedOut"], false, "{waited}");
+    assert_eq!(waited["status"], "finished");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn a_busy_thread_queues_and_steer_on_idle_is_refused(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message};
+    use crate::thread_tool::{SendMode, ThreadCall};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let alpha = add_thread(&mut d, "Alpha", vec![Block::User(Message::now("plan it"))]);
+    let beta = add_thread(&mut d, "Beta", vec![Block::User(Message::now("docs"))]);
+    let beta_row = row_of(&mut d, beta);
+    mid_turn(&mut d, alpha);
+    let (ok, why) = call_threads(&mut d, alpha, ThreadCall::Send { thread: beta_row, message: "go".into(), mode: SendMode::Steer }, 5);
+    assert!(!ok && why.as_str().unwrap().contains("no running turn"), "{why}");
+    mid_turn(&mut d, beta);
+    let (ok, sent) = call_threads(&mut d, alpha, ThreadCall::Send { thread: beta_row, message: "after that".into(), mode: SendMode::Queue }, 5);
+    assert!(ok, "{sent}");
+    assert_eq!(sent["delivery"], "queued");
+    assert_eq!(d.read(|s| s.projects.iter().flat_map(|p| &p.threads).find(|t| t.id == beta).unwrap().queued.len()), 1);
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn sends_are_refused_where_they_should_be(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message};
+    use crate::thread_tool::{SendMode, ThreadCall};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let alpha = add_thread(&mut d, "Alpha", vec![Block::User(Message::now("plan it"))]);
+    let beta = add_thread(&mut d, "Beta", vec![Block::User(Message::now("docs"))]);
+    let (alpha_row, beta_row) = (row_of(&mut d, alpha), row_of(&mut d, beta));
+    let send = |thread| ThreadCall::Send { thread, message: "hi".into(), mode: SendMode::Auto };
+    // Not mid-turn: a stale session can't act.
+    let (ok, why) = call_threads(&mut d, alpha, send(beta_row), 5);
+    assert!(!ok && why.as_str().unwrap().contains("mid-turn"), "{why}");
+    mid_turn(&mut d, alpha);
+    let (ok, why) = call_threads(&mut d, alpha, send(alpha_row), 5);
+    assert!(!ok && why.as_str().unwrap().contains("itself"), "{why}");
+    let (ok, why) = call_threads(&mut d, alpha, send(999_999), 5);
+    assert!(!ok && why.as_str().unwrap().contains("No thread"), "{why}");
+    // A thread in another project isn't reachable.
+    d.act(|s, _| {
+        let mut other = crate::model::Project::chats();
+        let mut t = crate::model::Thread::new(9_999, 0);
+        t.blocks.push(Block::User(Message::now("elsewhere")));
+        t.stored = Some(888_888);
+        other.threads.push(t);
+        s.projects.push(other);
+    });
+    let (ok, why) = call_threads(&mut d, alpha, send(888_888), 5);
+    assert!(!ok && why.as_str().unwrap().contains("No thread"), "{why}");
+    // A thread allowed to do more than the caller isn't touched.
+    d.act(|s, _| s.projects.iter_mut().flat_map(|p| &mut p.threads).find(|t| t.id == beta).unwrap().last_mode = Some("auto".into()));
+    d.act(|s, _| s.projects.iter_mut().flat_map(|p| &mut p.threads).find(|t| t.id == alpha).unwrap().last_mode = Some("ask".into()));
+    let (ok, why) = call_threads(&mut d, alpha, send(beta_row), 5);
+    assert!(!ok && why.as_str().unwrap().contains("more than"), "{why}");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn a_wait_ends_when_its_thread_goes_away_or_times_out(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message};
+    use crate::thread_tool::ThreadCall;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let alpha = add_thread(&mut d, "Alpha", vec![Block::User(Message::now("plan it"))]);
+    let beta = add_thread(&mut d, "Beta", vec![Block::User(Message::now("docs"))]);
+    let beta_row = row_of(&mut d, beta);
+    mid_turn(&mut d, beta);
+    let (ok, waited) = call_threads(&mut d, alpha, ThreadCall::Wait { thread: beta_row, timeout_ms: 1 }, 5);
+    assert!(ok, "{waited}");
+    assert_eq!(waited["timedOut"], true);
+    // Removed while waited on: the wait ends at once, saying so.
+    let (tx, rx) = std::sync::mpsc::channel();
+    d.act(|s, cx| s.on_thread_call(alpha, ThreadCall::Wait { thread: beta_row, timeout_ms: 45_000 }, tx, cx));
+    d.act(|s, _| s.projects.iter_mut().for_each(|p| p.threads.retain(|t| t.id != beta)));
+    let start = Instant::now();
+    let reply = loop {
+        if let Ok(reply) = rx.try_recv() {
+            break reply;
+        }
+        assert!(start.elapsed().as_secs() < 5, "the wait didn't notice its thread go");
+        d.settle();
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(reply.error && reply.text.contains("no longer exists"), "{}", reply.text);
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn interrupt_stops_the_turn(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message};
+    use crate::thread_tool::ThreadCall;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let alpha = add_thread(&mut d, "Alpha", vec![Block::User(Message::now("plan it"))]);
+    let beta = add_thread(&mut d, "Beta", vec![Block::User(Message::now("docs"))]);
+    let beta_row = row_of(&mut d, beta);
+    mid_turn(&mut d, alpha);
+    let (ok, idle) = call_threads(&mut d, alpha, ThreadCall::Interrupt { thread: beta_row, stop: false }, 5);
+    assert!(ok, "{idle}");
+    assert_eq!(idle["status"], "no_active_run");
+    mid_turn(&mut d, beta);
+    d.act(|s, _| s.projects.iter_mut().flat_map(|p| &mut p.threads).find(|t| t.id == beta).unwrap().submit("later", "later".into(), false));
+    let (ok, stopped) = call_threads(&mut d, alpha, ThreadCall::Interrupt { thread: beta_row, stop: true }, 5);
+    assert!(ok, "{stopped}");
+    assert_eq!(stopped["status"], "interrupt_requested");
+    assert_eq!(d.read(|s| s.projects.iter().flat_map(|p| &p.threads).find(|t| t.id == beta).unwrap().queued.len()), 0, "stop holds back what was queued");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[cfg(unix)]
+/// An agent named `name` whose command is a file called `file`, so Chat takes
+/// it for the adapter of that name, but which runs the stand-in agent.
+fn stand_in(d: &mut Driver, project: &Path, name: &str, file: &str) -> usize {
+    let bin = project.parent().unwrap().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let path = bin.join(file);
+    let mock = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/mock-agent.py");
+    std::fs::write(&path, format!("#!/bin/sh\nexec python3 {mock} \"$@\"\n")).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut at = 0;
+    d.act(|s, _| {
+        s.settings.agents.push(crate::agent::AgentSpec { name: name.into(), command: path.to_string_lossy().into(), args: Vec::new() });
+        at = s.settings.agents.len() - 1;
+    });
+    at
+}
+
+/// The thread saved as row `row`.
+fn by_row<R>(d: &mut Driver, row: i64, f: impl FnOnce(&crate::model::Thread) -> R) -> R {
+    d.read(|s| f(s.projects.iter().flat_map(|p| &p.threads).find(|t| t.stored == Some(row)).expect("a thread with that row")))
+}
+
+/// Wait up to `secs` for the thread saved as row `row` to satisfy `done`.
+fn wait_row(d: &mut Driver, row: i64, secs: u64, done: impl Fn(&crate::model::Thread) -> bool) {
+    let start = Instant::now();
+    while !by_row(d, row, &done) {
+        assert!(start.elapsed().as_secs() < secs, "the thread never got there");
+        d.settle();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[gpui::test]
+fn launches_a_thread_in_the_sidebar(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message, Sender};
+    use crate::thread_tool::{NewThread, ThreadCall};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let alpha = add_thread(&mut d, "Alpha", vec![Block::User(Message::now("plan it"))]);
+    let alpha_row = row_of(&mut d, alpha);
+    mid_turn(&mut d, alpha);
+    let launch = NewThread { title: Some("Docs".into()), message: Some("write docs".into()), ..Default::default() };
+    let (ok, out) = call_threads(&mut d, alpha, ThreadCall::Launch(launch), 5);
+    assert!(ok, "{out}");
+    let row = out["threadId"].as_i64().expect("the new thread's id");
+    assert_ne!(row, alpha_row);
+    let (title, hidden, agent, first) = by_row(&mut d, row, |t| {
+        let first = t.blocks.iter().find_map(|b| match b {
+            Block::User(m) => Some((m.text.to_string(), m.from.clone())),
+            _ => None,
+        });
+        (t.title.to_string(), t.hidden, t.agent, first)
+    });
+    assert_eq!(title, "Docs");
+    assert!(!hidden, "a launched thread shows in the sidebar");
+    assert_eq!(agent, d.read(|s| s.projects[s.project].threads.iter().find(|t| t.id == alpha).unwrap().agent));
+    assert_eq!(first, Some(("write docs".into(), Sender::Thread { id: alpha_row, title: "Alpha".into() })));
+    assert!(d.read(|s| s.projects[s.project].threads.iter().any(|t| t.stored == Some(row))), "in Alpha's project");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn creates_several_threads_at_once(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message};
+    use crate::thread_tool::{NewThread, ThreadCall};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let alpha = add_thread(&mut d, "Alpha", vec![Block::User(Message::now("plan it"))]);
+    mid_turn(&mut d, alpha);
+    let titled = |t: &str| NewThread { title: Some(t.into()), message: Some(format!("work on {t}")), ..Default::default() };
+    let (ok, out) = call_threads(&mut d, alpha, ThreadCall::Create { threads: vec![titled("One"), titled("Two"), titled("Three")] }, 5);
+    assert!(ok, "{out}");
+    let rows: Vec<i64> = out["threads"].as_array().unwrap().iter().map(|t| t["threadId"].as_i64().unwrap()).collect();
+    assert_eq!(rows.len(), 3);
+    let titles: Vec<String> = rows.iter().map(|r| by_row(&mut d, *r, |t| t.title.to_string())).collect();
+    assert_eq!(titles, ["One", "Two", "Three"]);
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_launched_thread_on_another_agent_starts_on_its_picks(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message};
+    use crate::thread_tool::{NewThread, ThreadCall};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let claude = stand_in(&mut d, &project, "Claude Code", "claude-agent-acp");
+    let codex = stand_in(&mut d, &project, "Codex", "codex-acp");
+    d.act(|s, _| {
+        let key = s.picks_key(s.project);
+        s.settings.project_picks.entry(key).or_default().insert("Codex".into(), vec![("model".into(), "gpt-5".into())]);
+    });
+    let alpha = add_thread(&mut d, "Alpha", vec![Block::User(Message::now("plan it"))]);
+    d.act(|s, _| {
+        let t = s.projects[s.project].threads.iter_mut().find(|t| t.id == alpha).unwrap();
+        t.agent = claude;
+        t.last_mode = Some("acceptEdits".into());
+    });
+    mid_turn(&mut d, alpha);
+    let on_codex = |mode: Option<&str>| NewThread { title: Some("Review".into()), message: Some("review the parser".into()), agent: Some("codex".into()), mode: mode.map(Into::into), ..Default::default() };
+    let (ok, why) = call_threads(&mut d, alpha, ThreadCall::Launch(on_codex(Some("full-access"))), 5);
+    assert!(!ok && why.as_str().unwrap().contains("mode_escalation_denied"), "{why}");
+    let (ok, out) = call_threads(&mut d, alpha, ThreadCall::Launch(on_codex(None)), 5);
+    assert!(ok, "{out}");
+    let row = out["threadId"].as_i64().unwrap();
+    let (agent, picks, mode) = by_row(&mut d, row, |t| (t.agent, t.picks.clone(), t.last_mode.clone()));
+    assert_eq!(agent, codex);
+    assert!(picks.contains(&("model".into(), "gpt-5".into())), "{picks:?}");
+    assert_eq!(mode.as_deref(), Some("read-only"), "acceptEdits steps down to Codex's read-only");
+    assert_eq!(out["mode"], "read-only");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn launch_with_brief_context_carries_the_callers_digest(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message};
+    use crate::thread_tool::{Context, NewThread, ThreadCall};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let alpha = add_thread(&mut d, "Alpha", vec![Block::User(Message::now("find the bug")), Block::Text("found it in the parser".into())]);
+    mid_turn(&mut d, alpha);
+    let launch = NewThread { title: Some("Docs".into()), message: Some("write docs".into()), context: Context::Brief, ..Default::default() };
+    let (ok, out) = call_threads(&mut d, alpha, ThreadCall::Launch(launch), 5);
+    assert!(ok, "{out}");
+    let row = out["threadId"].as_i64().unwrap();
+    // The stand-in agent says back what it was sent, a word at a time.
+    let said = |t: &crate::model::Thread| t.blocks.iter().find_map(|b| match b {
+        Block::Text(s) if s.contains("You said:") && s.contains("read the code first") => Some(s.to_string()),
+        _ => None,
+    });
+    wait_row(&mut d, row, 30, |t| said(t).is_some());
+    let reply = by_row(&mut d, row, said).unwrap();
+    let at = |needle: &str| reply.find(needle).unwrap_or_else(|| panic!("{needle:?} not in {reply:?}"));
+    assert!(at("[Chat: the agent in thread \"Alpha\"") < at("found it in the parser"));
+    assert!(at("found it in the parser") < at("write docs"));
+    let shown = by_row(&mut d, row, |t| t.blocks.iter().find_map(|b| if let Block::User(m) = b { Some(m.text.to_string()) } else { None }));
+    assert_eq!(shown.as_deref(), Some("write docs"), "the person sees the message, not the digest");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn picks_for_created_threads_are_not_saved_to_codex(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message};
+    use crate::thread_tool::{NewThread, ThreadCall};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let claude = stand_in(&mut d, &project, "Claude Code", "claude-agent-acp");
+    stand_in(&mut d, &project, "Codex", "codex-acp");
+    let alpha = add_thread(&mut d, "Alpha", vec![Block::User(Message::now("plan it"))]);
+    d.act(|s, _| {
+        let t = s.projects[s.project].threads.iter_mut().find(|t| t.id == alpha).unwrap();
+        t.agent = claude;
+        t.last_mode = Some("bypassPermissions".into());
+    });
+    mid_turn(&mut d, alpha);
+    let before = d.read(|s| (s.settings.project_picks.clone(), s.settings.base_picks.clone()));
+    let launch = NewThread { title: Some("Fix".into()), message: Some("explain the parser".into()), agent: Some("Codex".into()), mode: Some("auto".into()), ..Default::default() };
+    let (ok, out) = call_threads(&mut d, alpha, ThreadCall::Launch(launch), 5);
+    assert!(ok, "{out}");
+    let row = out["threadId"].as_i64().unwrap();
+    let mode_now = |t: &crate::model::Thread| t.settings.iter().find(|s| s.role == crate::agent::Role::Mode).map(|s| s.current.clone());
+    wait_row(&mut d, row, 30, |t| t.ready);
+    assert_eq!(by_row(&mut d, row, mode_now).as_deref(), Some("auto"), "the asked-for mode is put on the session");
+    wait_row(&mut d, row, 30, |t| !t.state.busy());
+    let after = d.read(|s| (s.settings.project_picks.clone(), s.settings.base_picks.clone()));
+    assert_eq!(before, after, "a created thread's picks aren't saved as anyone's defaults");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+// ── Hand-offs ───────────────────────────────────────────────────────────────
+
+/// A Mock thread mid-turn in mode `ask`, ready to hand work off.
+fn caller(d: &mut Driver, title: &str, blocks: Vec<crate::model::Block>) -> (usize, i64) {
+    let id = add_thread(d, title, blocks);
+    d.act(|s, _| s.projects[s.project].threads.iter_mut().find(|t| t.id == id).unwrap().last_mode = Some("ask".into()));
+    mid_turn(d, id);
+    let row = row_of(d, id);
+    (id, row)
+}
+
+fn delegate(task: &str) -> crate::thread_tool::Delegate {
+    crate::thread_tool::Delegate { task: task.into(), timeout_ms: crate::thread_tool::WAIT_DEFAULT_MS, ..Default::default() }
+}
+
+fn task_of(d: &mut Driver, id: i64) -> crate::task::Task {
+    d.read(|s| s.tasks.iter().find(|t| t.id == id).cloned().expect("a task"))
+}
+
+#[gpui::test]
+fn delegating_starts_a_hidden_child(cx: &mut TestAppContext) {
+    use crate::thread_tool::{NEXT, Role, ThreadCall};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let (alpha, alpha_row) = caller(&mut d, "Alpha", vec![crate::model::Block::User(crate::model::Message::now("plan it"))]);
+    let (ok, out) = call_threads(&mut d, alpha, ThreadCall::Delegate(crate::thread_tool::Delegate { role: Role::Review, ..delegate("review parser") }), 5);
+    assert!(ok, "{out}");
+    assert_eq!(out["status"], "running");
+    assert_eq!(out["next"], NEXT);
+    let child = out["childThreadId"].as_i64().unwrap();
+    let task = out["taskId"].as_i64().unwrap();
+    assert_eq!(task_of(&mut d, task).child, child);
+    let (hidden, parent, root, title) = by_row(&mut d, child, |t| (t.hidden, t.parent, t.root, t.title.to_string()));
+    assert_eq!((hidden, parent, root, title.as_str()), (true, Some(alpha_row), Some(alpha_row), "review parser"));
+    let listed = d.read(|s| {
+        let threads = &s.projects[s.project].threads;
+        super::chrome::thread_order(threads, s.settings.thread_sort, chrono::Local::now()).iter().any(|(_, i)| threads[*i].stored == Some(child))
+    });
+    assert!(!listed, "a child stays out of the sidebar");
+    // The stand-in agent says back what it was sent.
+    let said = |t: &crate::model::Thread| t.blocks.iter().find_map(|b| match b {
+        crate::model::Block::Text(s) if s.contains("You said:") && s.contains("read the code first") => Some(s.to_string()),
+        _ => None,
+    });
+    wait_row(&mut d, child, 30, |t| said(t).is_some());
+    let reply = by_row(&mut d, child, said).unwrap();
+    let at = |needle: &str| reply.find(needle).unwrap_or_else(|| panic!("{needle:?} not in {reply:?}"));
+    assert!(at("[Chat: the agent in thread \"Alpha\"") < at("Act as the review sub-agent for this task."));
+    assert!(at("Act as the review sub-agent for this task.") < at("review parser"));
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn a_long_task_title_is_cut_to_72_characters(cx: &mut TestAppContext) {
+    use crate::thread_tool::ThreadCall;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let (alpha, _) = caller(&mut d, "Alpha", Vec::new());
+    let (ok, out) = call_threads(&mut d, alpha, ThreadCall::Delegate(delegate(&"explain ".repeat(20))), 5);
+    assert!(ok, "{out}");
+    let title = by_row(&mut d, out["childThreadId"].as_i64().unwrap(), |t| t.title.to_string());
+    assert_eq!(title.chars().count(), 72, "{title:?}");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn task_status_reads_and_marks_the_result_delivered(cx: &mut TestAppContext) {
+    use crate::task::{Delivery, TaskStatus};
+    use crate::thread_tool::ThreadCall;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let (alpha, _) = caller(&mut d, "Alpha", Vec::new());
+    let (ok, out) = call_threads(&mut d, alpha, ThreadCall::Delegate(delegate("explain the parser")), 5);
+    assert!(ok, "{out}");
+    let (task, child) = (out["taskId"].as_i64().unwrap(), out["childThreadId"].as_i64().unwrap());
+    let start = Instant::now();
+    while !task_of(&mut d, task).status.ended() {
+        assert!(start.elapsed().as_secs() < 30, "the child never finished");
+        d.settle();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let last = by_row(&mut d, child, |t| t.blocks.iter().rev().find_map(|b| if let crate::model::Block::Text(s) = b { Some(s.to_string()) } else { None }).unwrap());
+    assert_eq!(task_of(&mut d, task).delivery, Delivery::Owed);
+    let (ok, status) = call_threads(&mut d, alpha, ThreadCall::TaskStatus { task }, 5);
+    assert!(ok, "{status}");
+    assert_eq!(status["status"], "completed");
+    assert_eq!(status["summary"].as_str(), Some(last.trim()));
+    assert!(status.get("next").is_none(), "nothing to follow once it's done");
+    let t = task_of(&mut d, task);
+    assert_eq!((t.status, t.delivery), (TaskStatus::Completed, Delivery::Delivered));
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn cancel_stops_the_child_and_drops_the_wake(cx: &mut TestAppContext) {
+    use crate::task::{Delivery, TaskStatus};
+    use crate::thread_tool::ThreadCall;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let (alpha, _) = caller(&mut d, "Alpha", Vec::new());
+    let (_, out) = call_threads(&mut d, alpha, ThreadCall::Delegate(delegate("review parser")), 5);
+    let (task, child) = (out["taskId"].as_i64().unwrap(), out["childThreadId"].as_i64().unwrap());
+    wait_row(&mut d, child, 30, |t| t.ready && t.state.busy());
+    d.act(|s, _| {
+        let t = s.projects.iter_mut().flat_map(|p| &mut p.threads).find(|t| t.stored == Some(child)).unwrap();
+        t.submit_from(crate::model::Sender::Person, "later", "later".into(), false);
+        assert_eq!(t.queued.len(), 1, "queued behind the running turn");
+    });
+    let (ok, cancelled) = call_threads(&mut d, alpha, ThreadCall::TaskCancel { task, reason: None }, 5);
+    assert!(ok, "{cancelled}");
+    assert_eq!(cancelled["status"], "cancelled");
+    let t = task_of(&mut d, task);
+    assert_eq!((t.status, t.delivery), (TaskStatus::Cancelled, Delivery::Dropped));
+    assert_eq!(by_row(&mut d, child, |t| t.queued.len()), 0);
+    wait_row(&mut d, child, 30, |t| !t.state.busy());
+
+    // A child the person has since given a broader mode is out of reach.
+    let (_, out) = call_threads(&mut d, alpha, ThreadCall::Delegate(delegate("review parser")), 5);
+    let (task, child) = (out["taskId"].as_i64().unwrap(), out["childThreadId"].as_i64().unwrap());
+    wait_row(&mut d, child, 30, |t| t.ready);
+    d.act(|s, _| {
+        let t = s.projects.iter_mut().flat_map(|p| &mut p.threads).find(|t| t.stored == Some(child)).unwrap();
+        t.settings.iter_mut().find(|s| s.role == crate::agent::Role::Mode).unwrap().current = "auto".into();
+    });
+    let (ok, why) = call_threads(&mut d, alpha, ThreadCall::TaskCancel { task, reason: None }, 5);
+    assert!(!ok && why.as_str().unwrap().contains("allows more than your mode"), "{why}");
+    assert_eq!(task_of(&mut d, task).status, TaskStatus::Running);
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn wait_mode_returns_the_result_or_falls_back_to_waking(cx: &mut TestAppContext) {
+    use crate::task::Delivery;
+    use crate::thread_tool::{Delegate, NEXT, ThreadCall};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let (alpha, _) = caller(&mut d, "Alpha", Vec::new());
+    let (ok, done) = call_threads(&mut d, alpha, ThreadCall::Delegate(Delegate { wait: true, timeout_ms: 45_000, ..delegate("explain the parser") }), 40);
+    assert!(ok, "{done}");
+    assert_eq!((done["status"].as_str(), done["waitTimedOut"].as_bool()), (Some("completed"), Some(false)), "{done}");
+    assert!(!done["summary"].as_str().unwrap_or_default().is_empty());
+    assert_eq!(task_of(&mut d, done["taskId"].as_i64().unwrap()).delivery, Delivery::Delivered, "the wait handed the result over");
+
+    // A child that stops to ask the person ends the wait too.
+    let (ok, asking) = call_threads(&mut d, alpha, ThreadCall::Delegate(Delegate { wait: true, timeout_ms: 45_000, ..delegate("review parser") }), 40);
+    assert!(ok, "{asking}");
+    assert_eq!(asking["status"], "waiting", "{asking}");
+    assert!(asking["pendingApproval"].is_string(), "{asking}");
+
+    let (ok, late) = call_threads(&mut d, alpha, ThreadCall::Delegate(Delegate { wait: true, timeout_ms: 1, ..delegate("explain the parser") }), 10);
+    assert!(ok, "{late}");
+    assert_eq!(late["waitTimedOut"], true, "{late}");
+    assert_eq!(late["next"], NEXT);
+    assert_eq!(task_of(&mut d, late["taskId"].as_i64().unwrap()).delivery, Delivery::Owed, "a timed-out wait leaves the wake owed");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+// ── Waking the parent ───────────────────────────────────────────────────────
+
+/// What Chat itself sent the thread saved as row `row`.
+fn from_chat(d: &mut Driver, row: i64) -> Vec<String> {
+    by_row(d, row, |t| {
+        t.blocks
+            .iter()
+            .filter_map(|b| match b {
+                crate::model::Block::User(m) if m.from == crate::model::Sender::Chat => Some(m.text.to_string()),
+                _ => None,
+            })
+            .collect()
+    })
+}
+
+/// Set the thread with in-memory id `id` idle, as when its turn has ended.
+fn idle(d: &mut Driver, id: usize) {
+    d.act(|s, _| s.projects.iter_mut().flat_map(|p| &mut p.threads).find(|t| t.id == id).unwrap().state = crate::model::ThreadState::Done);
+}
+
+fn wait_task(d: &mut Driver, task: i64, secs: u64) {
+    let start = Instant::now();
+    while !task_of(d, task).status.ended() {
+        assert!(start.elapsed().as_secs() < secs, "the task never ended");
+        d.settle();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A task of `parent`'s that has already ended, as if its child had finished.
+fn ended_task(d: &mut Driver, parent: i64, title: &str, status: crate::task::TaskStatus, result: &str) -> (i64, i64) {
+    let child = add_thread(d, title, vec![crate::model::Block::User(crate::model::Message::now(title.to_owned()))]);
+    let child_row = row_of(d, child);
+    let mut id = 0;
+    d.act(|s, _| {
+        let t = s.projects.iter_mut().flat_map(|p| &mut p.threads).find(|t| t.id == child).unwrap();
+        (t.parent, t.root, t.hidden) = (Some(parent), Some(parent), true);
+        id = s.tasks.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+        s.tasks.push(crate::task::Task {
+            id, parent, child: child_row, prompt: title.into(), role: Default::default(), status, result: Some(result.into()),
+            delivery: crate::task::Delivery::Owed, created_at: 0, ended_at: Some(1),
+        });
+    });
+    (id, child_row)
+}
+
+#[gpui::test]
+fn a_finished_child_wakes_an_idle_parent(cx: &mut TestAppContext) {
+    use crate::task::Delivery;
+    use crate::thread_tool::ThreadCall;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let (alpha, alpha_row) = caller(&mut d, "Alpha", Vec::new());
+    let (_, out) = call_threads(&mut d, alpha, ThreadCall::Delegate(crate::thread_tool::Delegate { title: Some("review parser".into()), ..delegate("explain the parser") }), 5);
+    let (task, child) = (out["taskId"].as_i64().unwrap(), out["childThreadId"].as_i64().unwrap());
+    idle(&mut d, alpha);
+    wait_task(&mut d, task, 30);
+    d.settle();
+    let reply = by_row(&mut d, child, |t| t.blocks.iter().rev().find_map(|b| if let crate::model::Block::Text(s) = b { Some(s.trim().to_owned()) } else { None }).unwrap());
+    assert_eq!(from_chat(&mut d, alpha_row), [format!("Delegated task {task} (review parser) in child thread {child} [completed]:\n{reply}")]);
+    assert_eq!(task_of(&mut d, task).delivery, Delivery::Delivered);
+    assert!(by_row(&mut d, alpha_row, |t| t.state.busy()), "the parent's agent takes it up");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn a_busy_parent_gets_the_result_after_its_turn(cx: &mut TestAppContext) {
+    use crate::task::Delivery;
+    use crate::thread_tool::ThreadCall;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let (alpha, alpha_row) = caller(&mut d, "Alpha", Vec::new());
+    let (_, out) = call_threads(&mut d, alpha, ThreadCall::Delegate(delegate("explain the parser")), 5);
+    let task = out["taskId"].as_i64().unwrap();
+    wait_task(&mut d, task, 30);
+    d.settle();
+    assert!(from_chat(&mut d, alpha_row).is_empty(), "nothing lands mid-turn on an agent that can't be steered");
+    assert_eq!(task_of(&mut d, task).delivery, Delivery::Owed);
+    idle(&mut d, alpha);
+    d.act(|s, cx| s.on_turn_end(alpha, cx));
+    assert_eq!(from_chat(&mut d, alpha_row).len(), 1);
+    assert_eq!(task_of(&mut d, task).delivery, Delivery::Delivered);
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn children_finishing_together_arrive_as_one_message(cx: &mut TestAppContext) {
+    use crate::task::TaskStatus;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let (alpha, alpha_row) = caller(&mut d, "Alpha", Vec::new());
+    let (one, one_child) = ended_task(&mut d, alpha_row, "Docs", TaskStatus::Completed, "wrote the docs");
+    let (two, two_child) = ended_task(&mut d, alpha_row, "Tests", TaskStatus::Completed, "added two tests");
+    idle(&mut d, alpha);
+    d.act(|s, cx| s.on_turn_end(alpha, cx));
+    assert_eq!(
+        from_chat(&mut d, alpha_row),
+        [format!("Delegated task {one} (Docs) in child thread {one_child} [completed]:\nwrote the docs\n\nDelegated task {two} (Tests) in child thread {two_child} [completed]:\nadded two tests")]
+    );
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn results_over_16kb_point_to_task_status(cx: &mut TestAppContext) {
+    use crate::task::TaskStatus;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let (alpha, alpha_row) = caller(&mut d, "Alpha", Vec::new());
+    let (one, _) = ended_task(&mut d, alpha_row, "Small", TaskStatus::Completed, "short");
+    let (two, two_child) = ended_task(&mut d, alpha_row, "Big", TaskStatus::Completed, &"x".repeat(17_000));
+    idle(&mut d, alpha);
+    d.act(|s, cx| s.on_turn_end(alpha, cx));
+    let sent = from_chat(&mut d, alpha_row);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains(&format!("Delegated task {one} (Small)")) && sent[0].contains("short"));
+    assert!(sent[0].ends_with(&format!("Delegated task {two} (Big) in child thread {two_child} [completed]. Use task_status with taskId {two} to read the result.")), "{}", &sent[0][..200.min(sent[0].len())]);
+    assert!(sent[0].len() < 16 * 1024);
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn a_failed_or_stopped_child_says_so(cx: &mut TestAppContext) {
+    use crate::thread_tool::ThreadCall;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let (alpha, alpha_row) = caller(&mut d, "Alpha", Vec::new());
+    let (_, out) = call_threads(&mut d, alpha, ThreadCall::Delegate(delegate("sign in first")), 5);
+    let (failed, failed_child) = (out["taskId"].as_i64().unwrap(), out["childThreadId"].as_i64().unwrap());
+    let (_, out) = call_threads(&mut d, alpha, ThreadCall::Delegate(delegate("review parser")), 5);
+    let (stopped, stopped_child) = (out["taskId"].as_i64().unwrap(), out["childThreadId"].as_i64().unwrap());
+    wait_task(&mut d, failed, 30);
+    wait_row(&mut d, stopped_child, 30, |t| t.state == crate::model::ThreadState::Waiting);
+    d.act(|s, _| s.projects.iter_mut().flat_map(|p| &mut p.threads).find(|t| t.stored == Some(stopped_child)).unwrap().send(crate::agent::Command::Cancel));
+    wait_task(&mut d, stopped, 30);
+    idle(&mut d, alpha);
+    d.act(|s, cx| s.on_turn_end(alpha, cx));
+    let sent = from_chat(&mut d, alpha_row).join("\n");
+    assert!(sent.contains(&format!("in child thread {failed_child} [failed]:\n")), "{sent}");
+    assert!(sent.contains("isn't signed in"), "the reason: {sent}");
+    assert!(sent.contains(&format!("in child thread {stopped_child} [stopped]")), "{sent}");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn an_unloaded_parent_is_woken(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message};
+    use crate::task::TaskStatus;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let (alpha, alpha_row) = caller(&mut d, "Alpha", vec![Block::User(Message::now("plan it")), Block::Text("planned".into())]);
+    idle(&mut d, alpha);
+    d.act(|s, _| s.save_now());
+    // Put away, as a thread not looked at for a while is.
+    d.act(|s, _| {
+        let t = s.projects.iter_mut().flat_map(|p| &mut p.threads).find(|t| t.id == alpha).unwrap();
+        t.blocks.clear();
+        t.unloaded = true;
+    });
+    ended_task(&mut d, alpha_row, "Docs", TaskStatus::Completed, "wrote the docs");
+    d.act(|s, cx| s.deliver_owed(alpha_row, cx));
+    let blocks = by_row(&mut d, alpha_row, |t| t.blocks.iter().filter(|b| matches!(b, Block::User(_) | Block::Text(_))).count());
+    assert!(blocks >= 3, "its earlier turns are back, with the result after them ({blocks})");
+    assert_eq!(from_chat(&mut d, alpha_row).len(), 1);
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn owed_results_survive_a_restart(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message};
+    use crate::task::{Delivery, TaskStatus};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let (alpha_row, running, done);
+    {
+        let mut d = boot(cx, &config);
+        d.settle();
+        let (alpha, row) = caller(&mut d, "Alpha", vec![Block::User(Message::now("plan it"))]);
+        alpha_row = row;
+        idle(&mut d, alpha);
+        (done, _) = ended_task(&mut d, row, "Docs", TaskStatus::Completed, "wrote the docs");
+        let (cut, cut_child) = ended_task(&mut d, row, "Tests", TaskStatus::Running, "");
+        running = cut;
+        d.act(|s, _| {
+            let k = s.tasks.iter_mut().find(|k| k.id == cut).unwrap();
+            (k.result, k.ended_at) = (None, None);
+            s.projects.iter_mut().flat_map(|p| &mut p.threads).find(|t| t.stored == Some(cut_child)).unwrap().blocks.push(Block::Text("half way".into()));
+            s.save_now();
+        });
+    }
+    let mut d = boot(cx, &config);
+    d.settle();
+    let k = task_of(&mut d, running);
+    assert_eq!((k.status, k.result.as_deref()), (TaskStatus::Stopped, Some("half way")), "cut off by quitting");
+    let sent = from_chat(&mut d, alpha_row);
+    assert_eq!(sent.len(), 1, "woken once, with both: {sent:?}");
+    assert!(sent[0].contains("wrote the docs") && sent[0].contains("[stopped]"), "{}", sent[0]);
+    assert_eq!((task_of(&mut d, done).delivery, task_of(&mut d, running).delivery), (Delivery::Delivered, Delivery::Delivered));
+    d.act(|s, _| s.save_now());
+    let saved = crate::store::Store::open().unwrap().load_tasks();
+    assert!(saved.iter().all(|t| t.delivery == Delivery::Delivered), "not owed again next time: {saved:?}");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+// ── What the person sees ────────────────────────────────────────────────────
+
+#[gpui::test]
+fn a_message_from_another_thread_shows_who_sent_it_and_opens_it(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message, Sender};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let alpha = add_thread(&mut d, "Alpha", vec![Block::User(Message::now("plan it"))]);
+    let alpha_row = row_of(&mut d, alpha);
+    let beta = add_thread(&mut d, "Beta", vec![Block::User(Message::from_now(Sender::Thread { id: alpha_row, title: "Alpha".into() }, "write the docs"))]);
+    d.act(|s, cx| {
+        let at = s.projects[s.project].threads.iter().position(|t| t.id == beta).unwrap();
+        s.select_thread(at, cx);
+    });
+    d.settle();
+    assert!(d.cx.debug_bounds("from-thread").is_some(), "a row says who sent it");
+    let sender = d.read(|s| s.current_thread().map(|t| t.blocks.len()));
+    assert_eq!(sender, Some(1));
+    let open = d.cx.debug_bounds("open-sender").expect("an Open thread button");
+    d.cx.simulate_click(open.center(), Modifiers::none());
+    d.settle();
+    assert_eq!(d.read(|s| s.current_thread().map(|t| t.id)), Some(alpha), "it opens the thread that sent it");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// Show the thread with in-memory id `id` in the chat.
+fn show(d: &mut Driver, id: usize) {
+    d.act(|s, cx| {
+        let at = s.projects[s.project].threads.iter().position(|t| t.id == id).unwrap();
+        s.select_thread(at, cx);
+    });
+    d.settle();
+}
+
+#[gpui::test]
+fn a_child_card_opens_the_child_beside_the_parent(cx: &mut TestAppContext) {
+    use crate::thread_tool::ThreadCall;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let (alpha, _) = caller(&mut d, "Alpha", vec![crate::model::Block::User(crate::model::Message::now("plan it"))]);
+    let (_, out) = call_threads(&mut d, alpha, ThreadCall::Delegate(delegate("review parser")), 5);
+    let child = out["childThreadId"].as_i64().unwrap();
+    show(&mut d, alpha);
+    let card = d.cx.debug_bounds("child-card").expect("a card for the hand-off in the parent");
+    d.cx.simulate_click(card.center(), Modifiers::none());
+    d.settle();
+    assert_eq!(d.active(), TabKind::Thread(child), "the child opens in a tab");
+    assert_eq!(d.read(|s| s.current_thread().map(|t| t.id)), Some(alpha), "the parent stays in the chat");
+    assert!(d.cx.debug_bounds("child-composer").is_some(), "with a composer of its own");
+    // ⌘-click shows the child in the chat instead.
+    d.act(|s, _| s.active = 0);
+    d.settle();
+    let card = d.cx.debug_bounds("child-card").unwrap();
+    d.cx.simulate_click(card.center(), Modifiers::command());
+    d.settle();
+    assert_eq!(d.read(|s| s.current_thread().and_then(|t| t.stored)), Some(child));
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn typing_in_a_child_tab_sends_to_the_child(cx: &mut TestAppContext) {
+    use crate::model::{Block, Sender};
+    use crate::thread_tool::ThreadCall;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let (alpha, _) = caller(&mut d, "Alpha", vec![Block::User(crate::model::Message::now("plan it"))]);
+    let (_, out) = call_threads(&mut d, alpha, ThreadCall::Delegate(delegate("explain the parser")), 5);
+    let (task, child) = (out["taskId"].as_i64().unwrap(), out["childThreadId"].as_i64().unwrap());
+    wait_task(&mut d, task, 30);
+    show(&mut d, alpha);
+    let card = d.cx.debug_bounds("child-card").expect("a card for the hand-off");
+    d.cx.simulate_click(card.center(), Modifiers::none());
+    d.settle();
+    let ws = d.ws.clone();
+    let draft = |d: &mut Driver| d.cx.update(|_, cx| ws.read(cx).composer.read(cx).value().to_string());
+    let parent_draft = draft(&mut d);
+    d.cx.update(|window, cx| {
+        ws.update(cx, |s, cx| {
+            let input = s.child_inputs.get(&child).expect("the child tab's composer").clone();
+            input.update(cx, |i, cx| i.set_value("go on", window, cx));
+            s.submit_child(child, window, cx);
+        })
+    });
+    d.settle();
+    let last = by_row(&mut d, child, |t| t.blocks.iter().rev().find_map(|b| if let Block::User(m) = b { Some((m.text.to_string(), m.from.clone())) } else { None }));
+    assert_eq!(last, Some(("go on".to_string(), Sender::Person)));
+    assert_eq!(draft(&mut d), parent_draft, "the parent's composer is untouched");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn a_childs_approval_shows_above_the_parents_composer(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message, ThreadState};
+    use crate::thread_tool::ThreadCall;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let (alpha, _) = caller(&mut d, "Alpha", vec![Block::User(Message::now("plan it"))]);
+    let (_, out) = call_threads(&mut d, alpha, ThreadCall::Delegate(delegate("review parser")), 5);
+    let child = out["childThreadId"].as_i64().unwrap();
+    wait_row(&mut d, child, 30, |t| t.state == ThreadState::Waiting);
+    show(&mut d, alpha);
+    assert!(d.cx.debug_bounds("child-approval").is_some(), "the child's request shows in the parent");
+    let allow = d.cx.debug_bounds("child-allow").expect("a button to allow it");
+    d.cx.simulate_click(allow.center(), Modifiers::none());
+    d.settle();
+    let chosen = by_row(&mut d, child, |t| t.blocks.iter().find_map(|b| if let Block::Permission(p) = b { p.chosen.clone() } else { None }));
+    assert_eq!(chosen.as_deref(), Some("Allow"), "answered in the child");
+    // (Drawn bounds outlive the frame that drew them, so the bar's going is
+    // checked by what it's drawn from: the child no longer waits on anyone.)
+    assert!(by_row(&mut d, child, |t| t.state != ThreadState::Waiting), "and nothing is left to ask the parent");
+
+    // A question can't be answered from a bar: it opens the child.
+    let (_, out) = call_threads(&mut d, alpha, ThreadCall::Delegate(delegate("a question for you")), 5);
+    let asking = out["childThreadId"].as_i64().unwrap();
+    wait_row(&mut d, asking, 30, |t| t.state == ThreadState::Waiting);
+    d.settle();
+    let open = d.cx.debug_bounds("open-child").expect("a button to open the asking child");
+    d.cx.simulate_click(open.center(), Modifiers::none());
+    d.settle();
+    assert_eq!(d.active(), TabKind::Thread(asking));
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn a_parent_row_says_how_many_children_run(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message};
+    use crate::thread_tool::ThreadCall;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let (alpha, _) = caller(&mut d, "Alpha", vec![Block::User(Message::now("plan it"))]);
+    call_threads(&mut d, alpha, ThreadCall::Delegate(delegate("review parser")), 5);
+    call_threads(&mut d, alpha, ThreadCall::Delegate(delegate("review the lexer")), 5);
+    d.settle();
+    assert!(d.cx.debug_bounds("children-running-2").is_some(), "the parent's row says 2 running");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+// ── From the review ─────────────────────────────────────────────────────────
+
+#[cfg(unix)]
+/// A thread with no session is ranked by the mode it would reopen in: the one
+/// in its picks. With nothing to go on, only a full-access caller may touch it.
+#[gpui::test]
+fn a_thread_without_a_session_is_ranked_by_the_mode_it_reopens_in(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message};
+    use crate::thread_tool::{SendMode, ThreadCall};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let claude = stand_in(&mut d, &project, "Claude Code", "claude-agent-acp");
+    let codex = stand_in(&mut d, &project, "Codex", "codex-acp");
+    let on = |d: &mut Driver, title: &str, agent: usize, picks: Vec<(String, String)>| {
+        let id = add_thread(d, title, vec![Block::User(Message::now("earlier"))]);
+        d.act(|s, _| {
+            let t = s.projects[s.project].threads.iter_mut().find(|t| t.id == id).unwrap();
+            (t.agent, t.picks, t.last_mode) = (agent, picks, None);
+        });
+        row_of(d, id)
+    };
+    let deploy = on(&mut d, "Deploy", claude, vec![("model".into(), "default".into()), ("mode".into(), "bypassPermissions".into())]);
+    let never = on(&mut d, "Never opened", codex, Vec::new());
+    let careful = on(&mut d, "Careful", claude, vec![("mode".into(), "default".into())]);
+    let alpha = add_thread(&mut d, "Alpha", vec![Block::User(Message::now("plan it"))]);
+    d.act(|s, _| {
+        let t = s.projects[s.project].threads.iter_mut().find(|t| t.id == alpha).unwrap();
+        (t.agent, t.last_mode) = (claude, Some("default".into()));
+    });
+    mid_turn(&mut d, alpha);
+    let send = |thread| ThreadCall::Send { thread, message: "ship it".into(), mode: SendMode::Auto };
+    let (ok, why) = call_threads(&mut d, alpha, send(deploy), 5);
+    assert!(!ok && why.as_str().unwrap().contains("allows more than your mode"), "reopens in bypassPermissions: {why}");
+    let (ok, why) = call_threads(&mut d, alpha, send(never), 5);
+    assert!(!ok, "a thread whose mode nothing says is out of reach: {why}");
+    let (ok, out) = call_threads(&mut d, alpha, send(careful), 5);
+    assert!(ok, "{out}");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[cfg(unix)]
+/// A child whose agent doesn't offer the mode Chat chose for it never runs.
+#[gpui::test]
+fn a_child_whose_agent_lacks_its_mode_never_runs(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message};
+    use crate::task::TaskStatus;
+    use crate::thread_tool::ThreadCall;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let claude = stand_in(&mut d, &project, "Claude Code", "claude-agent-acp");
+    stand_in(&mut d, &project, "Codex", "codex-acp");
+    let alpha = add_thread(&mut d, "Alpha", vec![Block::User(Message::now("plan it"))]);
+    d.act(|s, _| {
+        let t = s.projects[s.project].threads.iter_mut().find(|t| t.id == alpha).unwrap();
+        (t.agent, t.last_mode) = (claude, Some("acceptEdits".into()));
+    });
+    mid_turn(&mut d, alpha);
+    let task = crate::thread_tool::Delegate { agent: Some("Codex".into()), ..delegate("review parser") };
+    let (ok, out) = call_threads(&mut d, alpha, ThreadCall::Delegate(task), 5);
+    assert!(ok, "{out}");
+    let (task, child) = (out["taskId"].as_i64().unwrap(), out["childThreadId"].as_i64().unwrap());
+    wait_task(&mut d, task, 30);
+    let k = task_of(&mut d, task);
+    assert_eq!(k.status, TaskStatus::Failed);
+    assert!(k.result.as_deref().is_some_and(|r| r.contains("doesn't offer mode read-only")), "{:?}", k.result);
+    assert!(by_row(&mut d, child, |t| !t.blocks.iter().any(|b| matches!(b, Block::Text(_)))), "the agent never answered");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// A child's permission, answered in its tab, answers the child, even when
+/// the parent waits on a permission with the same id.
+#[gpui::test]
+fn a_permission_answered_in_the_child_tab_answers_the_child(cx: &mut TestAppContext) {
+    use crate::model::{Block, Permission};
+    use crate::thread_tool::ThreadCall;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let (alpha, _) = caller(&mut d, "Alpha", vec![Block::User(crate::model::Message::now("plan it"))]);
+    let (_, out) = call_threads(&mut d, alpha, ThreadCall::Delegate(delegate("review parser")), 5);
+    let child = out["childThreadId"].as_i64().unwrap();
+    wait_row(&mut d, child, 30, |t| t.state == crate::model::ThreadState::Waiting);
+    let (child_id, (id, answers, tool)) = by_row(&mut d, child, |t| (t.id, t.blocks.iter().find_map(|b| if let Block::Permission(p) = b { Some((p.id, p.answers.clone(), p.tool.clone())) } else { None }).unwrap()));
+    d.act(|s, _| {
+        let t = s.projects[s.project].threads.iter_mut().find(|t| t.id == alpha).unwrap();
+        t.blocks.push(Block::Permission(Permission { id, title: "Run rm -rf build".into(), answers: answers.clone(), chosen: None, tool: tool.clone() }));
+    });
+    show(&mut d, alpha);
+    let card = d.cx.debug_bounds("child-card").unwrap();
+    d.cx.simulate_click(card.center(), Modifiers::none());
+    d.settle();
+    let allow = d.cx.debug_bounds(Box::leak(format!("permission-allow-{child_id}").into_boxed_str())).expect("the child's permission in its tab");
+    d.cx.simulate_click(allow.center(), Modifiers::none());
+    d.settle();
+    let chosen = |d: &mut Driver, f: &dyn Fn(&crate::model::Thread) -> bool| {
+        d.read(|s| s.projects.iter().flat_map(|p| &p.threads).find(|t| f(t)).unwrap().blocks.iter().find_map(|b| if let Block::Permission(p) = b { Some(p.chosen.clone()) } else { None }).flatten())
+    };
+    assert!(chosen(&mut d, &|t| t.stored == Some(child)).is_some(), "the child is answered");
+    assert_eq!(chosen(&mut d, &|t| t.id == alpha), None, "the parent's own request is left alone");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// A child's question, answered from its tab, answers the child.
+#[gpui::test]
+fn a_question_answered_in_the_child_tab_answers_the_child(cx: &mut TestAppContext) {
+    use crate::model::Block;
+    use crate::thread_tool::ThreadCall;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let (alpha, _) = caller(&mut d, "Alpha", vec![Block::User(crate::model::Message::now("plan it"))]);
+    let (_, out) = call_threads(&mut d, alpha, ThreadCall::Delegate(delegate("a question for you")), 5);
+    let child = out["childThreadId"].as_i64().unwrap();
+    wait_row(&mut d, child, 30, |t| t.state == crate::model::ThreadState::Waiting);
+    let (child_id, ask) = by_row(&mut d, child, |t| (t.id, t.blocks.iter().find_map(|b| if let Block::Ask(a) = b { Some(a.id) } else { None }).unwrap()));
+    show(&mut d, alpha);
+    d.act(|s, cx| {
+        s.pick(child_id, ask, "question_0".into(), "Redis".into(), cx);
+        s.reply(child_id, ask, false, cx);
+    });
+    let answered = by_row(&mut d, child, |t| t.blocks.iter().any(|b| matches!(b, Block::Ask(a) if a.outcome.is_some())));
+    assert!(answered, "the child's question is answered");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// A thread an agent launches comes with a first message: an empty one isn't
+/// kept, and the person's next new thread would take it over.
+#[gpui::test]
+fn launching_needs_a_first_message(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message};
+    use crate::thread_tool::{NewThread, ThreadCall};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let alpha = add_thread(&mut d, "Alpha", vec![Block::User(Message::now("plan it"))]);
+    mid_turn(&mut d, alpha);
+    let before = d.read(|s| s.projects[s.project].threads.len());
+    let (ok, why) = call_threads(&mut d, alpha, ThreadCall::Launch(NewThread { title: Some("Docs".into()), ..Default::default() }), 5);
+    assert!(!ok && why.as_str().unwrap().contains("message"), "{why}");
+    assert_eq!(d.read(|s| s.projects[s.project].threads.len()), before, "no blank thread left behind");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// `thread_interrupt` with `stop` pauses the thread's hand-offs too.
+#[gpui::test]
+fn interrupting_with_stop_pauses_the_threads_children(cx: &mut TestAppContext) {
+    use crate::task::TaskStatus;
+    use crate::thread_tool::ThreadCall;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let (alpha, alpha_row) = caller(&mut d, "Alpha", Vec::new());
+    let (_, out) = call_threads(&mut d, alpha, ThreadCall::Delegate(delegate("review parser")), 5);
+    let (task, child) = (out["taskId"].as_i64().unwrap(), out["childThreadId"].as_i64().unwrap());
+    wait_row(&mut d, child, 30, |t| t.ready && t.state.busy());
+    let (beta, _) = caller(&mut d, "Beta", Vec::new());
+    let (ok, out) = call_threads(&mut d, beta, ThreadCall::Interrupt { thread: alpha_row, stop: true }, 5);
+    assert!(ok, "{out}");
+    assert_eq!(task_of(&mut d, task).status, TaskStatus::Paused);
+    wait_row(&mut d, child, 30, |t| !t.state.busy());
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// The person's Stop pauses the parent's hand-offs; its next message from
+/// the person sets them going again.
+#[gpui::test]
+fn stopping_the_parent_pauses_its_children_until_it_hears_from_the_person(cx: &mut TestAppContext) {
+    use crate::model::{Block, Sender};
+    use crate::task::{Delivery, TaskStatus};
+    use crate::thread_tool::ThreadCall;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let (alpha, alpha_row) = caller(&mut d, "Alpha", vec![Block::User(crate::model::Message::now("plan it"))]);
+    let (_, out) = call_threads(&mut d, alpha, ThreadCall::Delegate(delegate("review parser")), 5);
+    let (task, child) = (out["taskId"].as_i64().unwrap(), out["childThreadId"].as_i64().unwrap());
+    wait_row(&mut d, child, 30, |t| t.ready && t.state.busy());
+    d.act(|s, cx| {
+        let at = s.projects[s.project].threads.iter().position(|t| t.id == alpha).unwrap();
+        s.select_thread(at, cx);
+        s.stop(cx);
+    });
+    wait_row(&mut d, child, 30, |t| !t.state.busy());
+    d.settle();
+    let k = task_of(&mut d, task);
+    assert_eq!((k.status, k.delivery), (TaskStatus::Paused, Delivery::Owed), "paused, its result still to come");
+    assert!(from_chat(&mut d, alpha_row).is_empty(), "the stopped parent isn't woken");
+    let ws = d.ws.clone();
+    d.cx.update(|window, cx| {
+        ws.update(cx, |s, cx| {
+            s.composer.update(cx, |c, cx| c.set_value("now try the lexer too", window, cx));
+            s.submit(&super::Submit, window, cx);
+        })
+    });
+    d.settle();
+    assert_eq!(task_of(&mut d, task).status, TaskStatus::Running, "set going again");
+    let last = by_row(&mut d, child, |t| t.blocks.iter().rev().find_map(|b| if let Block::User(m) = b { Some(m.from.clone()) } else { None }));
+    assert!(matches!(last, Some(Sender::Thread { id, .. }) if id == alpha_row), "told to carry on, by its parent: {last:?}");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// A wake left queued when Chat quit is sent when Chat opens again.
+#[gpui::test]
+fn a_queued_wake_is_sent_after_a_restart(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message, Sender};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let alpha_row;
+    {
+        let mut d = boot(cx, &config);
+        d.settle();
+        let (alpha, row) = caller(&mut d, "Alpha", vec![Block::User(Message::now("plan it"))]);
+        alpha_row = row;
+        d.act(|s, _| {
+            let t = s.projects[s.project].threads.iter_mut().find(|t| t.id == alpha).unwrap();
+            t.submit_from(Sender::Chat, "Delegated task 9 (docs) in child thread 4 [completed]:\nwrote them", "Delegated task 9 (docs) in child thread 4 [completed]:\nwrote them".into(), false);
+            assert_eq!(t.queued.len(), 1, "queued behind the turn");
+            t.state = crate::model::ThreadState::Done;
+            s.save_now();
+        });
+    }
+    let mut d = boot(cx, &config);
+    d.settle();
+    let sent = from_chat(&mut d, alpha_row);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(by_row(&mut d, alpha_row, |t| t.queued.len()), 0);
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// Stop reaches a grandchild even when the child between has ended its turn.
+#[gpui::test]
+fn stop_pauses_grandchildren_below_a_child_that_ended_its_turn(cx: &mut TestAppContext) {
+    use crate::task::TaskStatus;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let (alpha, alpha_row) = caller(&mut d, "Alpha", Vec::new());
+    let (_, c_row) = ended_task(&mut d, alpha_row, "Middle", TaskStatus::Completed, "handed it on");
+    let (g_task, _) = ended_task(&mut d, c_row, "Grandchild", TaskStatus::Running, "");
+    d.act(|s, cx| {
+        let at = s.projects[s.project].threads.iter().position(|t| t.id == alpha).unwrap();
+        s.select_thread(at, cx);
+        s.stop(cx);
+    });
+    assert_eq!(task_of(&mut d, g_task).status, TaskStatus::Paused);
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// A result already owed waits while its thread is stopped or paused.
+#[gpui::test]
+fn a_stopped_or_paused_thread_is_not_woken_by_an_owed_result(cx: &mut TestAppContext) {
+    use crate::task::{Delivery, TaskStatus};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let (alpha, alpha_row) = caller(&mut d, "Alpha", Vec::new());
+    let (done, _) = ended_task(&mut d, alpha_row, "Docs", TaskStatus::Completed, "wrote the docs");
+    d.act(|s, cx| {
+        let t = s.projects[s.project].threads.iter_mut().find(|t| t.id == alpha).unwrap();
+        (t.state, t.last_outcome) = (crate::model::ThreadState::Done, Some(crate::model::TurnOutcome::Stopped));
+        s.deliver_owed(alpha_row, cx);
+    });
+    assert!(from_chat(&mut d, alpha_row).is_empty(), "the person just stopped it");
+    assert_eq!(task_of(&mut d, done).delivery, Delivery::Owed);
+    // A paused child holds its own children's results the same way.
+    let (beta, beta_row) = caller(&mut d, "Beta", Vec::new());
+    let (_, c_row) = ended_task(&mut d, beta_row, "Middle", TaskStatus::Paused, "");
+    ended_task(&mut d, c_row, "Grandchild", TaskStatus::Completed, "found it");
+    let _ = beta;
+    d.act(|s, cx| s.deliver_owed(c_row, cx));
+    assert!(from_chat(&mut d, c_row).is_empty(), "a paused child isn't set going by a result");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// Any message to a thread reopens the hand-offs its stop paused, not only the person's.
+#[gpui::test]
+fn a_message_from_another_thread_resumes_paused_hand_offs(cx: &mut TestAppContext) {
+    use crate::task::TaskStatus;
+    use crate::thread_tool::{SendMode, ThreadCall};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let (alpha, alpha_row) = caller(&mut d, "Alpha", Vec::new());
+    idle(&mut d, alpha);
+    let (paused, _) = ended_task(&mut d, alpha_row, "Docs", TaskStatus::Paused, "");
+    let (beta, _) = caller(&mut d, "Beta", Vec::new());
+    let (ok, out) = call_threads(&mut d, beta, ThreadCall::Send { thread: alpha_row, message: "go on".into(), mode: SendMode::Auto }, 5);
+    assert!(ok, "{out}");
+    assert_eq!(task_of(&mut d, paused).status, TaskStatus::Running);
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// Markdown and SVG files can show as source, drawn, or both side by side,
+/// picked from the file's header; other files have no such choice.
+#[gpui::test]
+fn draws_markdown_and_svg_beside_their_source(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let notes = project.join("NOTES.md");
+    std::fs::write(&notes, "# Notes\n\nSome *words*.\n").unwrap();
+    let logo = project.join("logo.svg");
+    std::fs::write(&logo, r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40" fill="red"/></svg>"#).unwrap();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let main_rs = project.join("src/main.rs");
+    d.act(|s, cx| s.open(TabKind::File(main_rs.clone()), cx));
+    d.settle();
+    assert!(d.cx.debug_bounds("preview-split").is_none(), "Rust has nothing to draw");
+
+    for file in [notes, logo] {
+        d.act(|s, cx| s.open(TabKind::File(file.clone()), cx));
+        d.settle();
+        assert_eq!(d.read(|s| s.previews.get(&file).copied()), None, "source first");
+
+        let split = d.cx.debug_bounds("preview-split").expect("the header offers a split");
+        d.cx.simulate_click(split.center(), Modifiers::none());
+        d.settle();
+        let (editor, drawn) = (d.cx.debug_bounds("file-editor").unwrap(), d.cx.debug_bounds("file-rendered").unwrap());
+        assert!(editor.right() <= drawn.left(), "source left of the drawing: {editor:?} {drawn:?}");
+
+        let rendered = d.cx.debug_bounds("preview-rendered").unwrap();
+        d.cx.simulate_click(rendered.center(), Modifiers::none());
+        d.settle();
+        let mode = d.read(|s| s.previews.get(&file).copied());
+        assert_eq!(mode, Some(super::editing::Preview::Rendered));
+        // A gone element's bounds linger, so judge by the drawing taking the whole pane.
+        let whole = d.cx.debug_bounds("file-rendered").unwrap();
+        assert_eq!(whole.left(), editor.left(), "{file:?} shows only drawn");
+        assert!(whole.size.width > editor.size.width + drawn.size.width);
+    }
+}
+

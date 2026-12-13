@@ -31,6 +31,8 @@ const MAX_BLOCKS: usize = 300;
 const MAX_OUTPUT: usize = 3000;
 /// The longest message a phone may send.
 const MAX_TEXT: usize = 100_000;
+/// Where a phone puts a file in its message's text (the object replacement character).
+const PLACED: char = '\u{FFFC}';
 const WIDTH: f32 = 300.;
 /// The popover's anchor on the rail.
 pub(super) const ANCHOR: &str = "remote";
@@ -106,6 +108,10 @@ impl RemoteState {
     #[cfg(test)]
     pub(super) fn pairing_secret(&self) -> Option<String> {
         self.pairing.as_ref().map(|p| p.secret.clone())
+    }
+    #[cfg(test)]
+    pub(super) fn uploaded_for_test(&self, conn: ConnId, token: &str, path: std::path::PathBuf) -> bool {
+        self.server.as_ref().is_some_and(|s| s.uploaded_for_test(conn, token, path))
     }
     #[cfg(test)]
     pub(super) fn devices(&self) -> Vec<String> {
@@ -201,10 +207,14 @@ enum Request {
     Send {
         thread: usize,
         text: String,
+        #[serde(default)]
+        files: Vec<SentFile>,
     },
     NewThread {
         project: String,
         text: String,
+        #[serde(default)]
+        files: Vec<SentFile>,
     },
     Stop {
         thread: usize,
@@ -226,7 +236,22 @@ enum Request {
         #[serde(default)]
         skip: bool,
     },
+    /// Put a project just above `before`, or last; by key. Chats stay first.
+    MoveProject {
+        project: String,
+        #[serde(default)]
+        before: Option<String>,
+    },
     Ping,
+}
+
+/// A file the phone sent ahead of a message, by the token it was given back,
+/// and the name it had there.
+#[derive(Deserialize)]
+pub(super) struct SentFile {
+    #[serde(rename = "ref")]
+    pub(super) token: String,
+    pub(super) name: String,
 }
 
 #[derive(Serialize)]
@@ -239,6 +264,8 @@ struct ProjectInfo {
     unread: usize,
     latest: Option<String>,
     active_at: Option<i64>,
+    /// Folded away at the foot of the Mac's rail; the phone lists it last too.
+    folded: bool,
 }
 
 #[derive(Serialize)]
@@ -263,7 +290,7 @@ fn state_name(state: ThreadState) -> &'static str {
 }
 
 /// How a phone names a project: its folder, or `chats` for the folderless one.
-fn project_key(project: &Project) -> String {
+pub(super) fn project_key(project: &Project) -> String {
     project.path.as_ref().map_or_else(|| "chats".into(), |p| p.display().to_string())
 }
 
@@ -431,6 +458,9 @@ impl Workspace {
             }
             let _ = self.remote.saved.save();
             self.remote.conns.insert(conn, Conn { authorized: true, ..fresh() });
+            if let Some(server) = &self.remote.server {
+                server.admit(conn);
+            }
             self.remote_send(conn, json!({"type": "welcome", "mac": self.remote.mac_name}));
             self.remote_tick(cx);
             return;
@@ -492,6 +522,9 @@ impl Workspace {
             let _ = self.remote.saved.save();
             if let Some(c) = self.remote.conns.get_mut(&request.conn) {
                 c.authorized = true;
+                if let Some(server) = &self.remote.server {
+                    server.admit(request.conn);
+                }
             }
             self.remote_send(request.conn, json!({"type": "paired", "mac": self.remote.mac_name}));
             self.remote_tick(cx);
@@ -532,6 +565,18 @@ impl Workspace {
     fn remote_request(&mut self, conn: ConnId, request: Request, cx: &mut Context<Self>) {
         match request {
             Request::Ping => self.remote_send(conn, json!({"type": "pong"})),
+            Request::MoveProject { project, before } => {
+                let at = |key: &str| self.projects.iter().position(|p| project_key(p) == key);
+                let Some(from) = at(&project) else { return };
+                let to = match before.as_deref().map(at) {
+                    Some(Some(b)) if from < b => b - 1,
+                    Some(Some(b)) => b,
+                    Some(None) => return,
+                    None => self.projects.len() - 1,
+                };
+                self.move_project(from, to, cx);
+                self.remote_tick(cx);
+            }
             Request::View { project, thread } => {
                 if let Some((p, i)) = thread.and_then(|t| self.locate(t)) {
                     self.load_thread(p, i);
@@ -545,12 +590,13 @@ impl Workspace {
                 }
                 self.remote_tick(cx);
             }
-            Request::Send { thread, text } => {
+            Request::Send { thread, text, files } => {
                 if let Some((p, i)) = self.locate(thread) {
-                    self.remote_submit(p, i, text, cx);
+                    let message = self.remote_message(conn, &text, &files);
+                    self.remote_submit(p, i, message, cx);
                 }
             }
-            Request::NewThread { project, text } => {
+            Request::NewThread { project, text, files } => {
                 let Some(p) = self.projects.iter().position(|pr| project_key(pr) == project) else {
                     return self.remote_send(conn, json!({"type": "error", "message": format!("That project isn't open on the {}.", chat_core::platform::COMPUTER)}));
                 };
@@ -562,12 +608,16 @@ impl Workspace {
                 // At the end, so no index into the list moves; lists sort by activity.
                 self.projects[p].threads.push(thread);
                 let i = self.projects[p].threads.len() - 1;
-                self.remote_submit(p, i, text, cx);
+                let message = self.remote_message(conn, &text, &files);
+                self.remote_submit(p, i, message, cx);
                 self.remote_send(conn, json!({"type": "created", "thread": id}));
             }
             Request::Stop { thread } => {
                 if let Some((p, i)) = self.locate(thread) {
                     self.projects[p].threads[i].send(Command::Cancel);
+                    if let Some(row) = self.projects[p].threads[i].stored {
+                        self.pause_children(row);
+                    }
                 }
             }
             Request::Answer { thread, permission, answer } => {
@@ -664,12 +714,44 @@ impl Workspace {
         Ok(())
     }
 
-    /// Send a phone's message to a thread, as the composer would.
-    fn remote_submit(&mut self, p: usize, i: usize, text: String, cx: &mut Context<Self>) {
+    /// A phone's message as the composer would hold it, with a chip for each
+    /// file it sent (ones the Mac doesn't know are left out). Each U+FFFC in the
+    /// text marks where the next file goes; files without a mark (all of them,
+    /// from a phone that doesn't place them) go first, as before.
+    pub(super) fn remote_message(&self, conn: ConnId, text: &str, files: &[SentFile]) -> super::composer::Draft {
+        let chip = |file: &SentFile| {
+            let path = self.remote.server.as_ref().and_then(|s| s.upload(conn, &file.token))?;
+            let name: String = file.name.chars().filter(|c| !c.is_control()).take(120).collect();
+            let mention = super::mentions::path_mention(&path, None);
+            Some(FileMention { label: if name.trim().is_empty() { mention.label.clone() } else { name }, ..mention })
+        };
         let text: String = text.trim().chars().take(MAX_TEXT).collect();
+        let parts: Vec<&str> = text.split(PLACED).collect();
+        let marks = parts.len() - 1;
+        let mut draft = super::composer::Draft::default();
+        for file in files.iter().skip(marks) {
+            if let Some(chip) = chip(file) {
+                draft.push_chip(chip);
+                draft.push_text(" ");
+            }
+        }
+        for (i, part) in parts.iter().enumerate() {
+            draft.push_text(part);
+            if let Some(chip) = files.get(i).filter(|_| i < marks).and_then(chip) {
+                draft.push_chip(chip);
+            }
+        }
+        draft
+    }
+
+    fn remote_submit(&mut self, p: usize, i: usize, message: super::composer::Draft, cx: &mut Context<Self>) {
+        use super::composer_view::{Mentions, replace_file_mentions};
+        let text = replace_file_mentions(&message, Mentions::Paths).trim().to_string();
         if text.is_empty() {
             return;
         }
+        let shown = replace_file_mentions(&message, Mentions::Chips).trim().to_string();
+        let title = replace_file_mentions(&message, Mentions::Names);
         self.load_thread(p, i);
         if self.projects[p].threads[i].session.is_none() {
             self.connect(p, i, cx);
@@ -677,9 +759,12 @@ impl Workspace {
         let steer = self.settings.follow_up_mode == FollowUpMode::Steer;
         let t = &mut self.projects[p].threads[i];
         if t.blocks.is_empty() {
-            t.title = text.lines().next().unwrap_or_default().chars().take(80).collect::<String>().into();
+            t.title = title.trim().lines().next().unwrap_or_default().chars().take(80).collect::<String>().into();
         }
-        t.submit(text.clone(), text, steer);
+        t.submit(shown, text, steer);
+        if let Some(row) = t.stored {
+            self.resume_children(row, cx);
+        }
         self.save_soon(cx);
     }
 
@@ -757,11 +842,12 @@ impl Workspace {
     }
 
     fn project_infos(&self) -> Vec<ProjectInfo> {
+        let folds = self.rail_folds();
         self.projects
             .iter()
             .enumerate()
             .map(|(lane, p)| {
-                let shown = p.threads.iter().filter(|t| !t.is_blank());
+                let shown = p.threads.iter().filter(|t| !t.is_blank() && !t.hidden);
                 let latest = shown.clone().max_by_key(|t| t.active_at.or(t.created_at).unwrap_or(0));
                 ProjectInfo {
                     key: project_key(p),
@@ -772,6 +858,7 @@ impl Workspace {
                     unread: shown.clone().filter(|t| t.unread).count(),
                     latest: latest.map(|t| t.title.to_string()),
                     active_at: latest.and_then(|t| t.active_at.or(t.created_at)),
+                    folded: folds[lane],
                 }
             })
             .collect()
@@ -838,7 +925,7 @@ impl Workspace {
         for (n, b) in t.blocks[start..].iter().enumerate() {
             let index = start + n;
             blocks.push(match b {
-                Block::User(m) => with_media(json!({"kind": "user", "index": index, "text": m.text.to_string(), "at": m.at}), &m.text, shared),
+                Block::User(m) => with_media(json!({"kind": "user", "index": index, "text": m.text.to_string(), "at": m.at, "from": sender_label(&m.from)}), &m.text, shared),
                 Block::Text(text) => with_media(json!({"kind": "text", "index": index, "text": text}), text, shared),
                 Block::Thought(_) => continue,
                 Block::Tool(call) => {
@@ -1272,11 +1359,20 @@ fn repo_json(folder: &std::path::Path, snapshot: Result<crate::git::Snapshot, St
     })
 }
 
+/// Who sent a message the person didn't, as the phone shows it.
+fn sender_label(from: &crate::model::Sender) -> Option<String> {
+    match from {
+        crate::model::Sender::Person => None,
+        crate::model::Sender::Chat => Some("From Chat: your hand-offs' results".into()),
+        crate::model::Sender::Thread { title, .. } => Some(format!("From thread \u{201c}{title}\u{201d}")),
+    }
+}
+
 fn thread_infos(project: &Project) -> Vec<ThreadInfo> {
     let mut threads: Vec<ThreadInfo> = project
         .threads
         .iter()
-        .filter(|t| !t.is_blank())
+        .filter(|t| !t.is_blank() && !t.hidden)
         .map(|t| ThreadInfo {
             id: t.id,
             title: t.title.to_string(),

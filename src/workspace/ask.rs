@@ -4,8 +4,9 @@ use super::*;
 
 impl Workspace {
     /// Pick or unpick one choice of a question the agent asked.
-    pub(super) fn pick(&mut self, ask: u64, field: String, value: String, cx: &mut Context<Self>) {
-        let Some(thread) = self.current_thread_mut() else { return };
+    pub(super) fn pick(&mut self, thread: usize, ask: u64, field: String, value: String, cx: &mut Context<Self>) {
+        let Some((p, i)) = self.thread_at(thread) else { return };
+        let thread = &mut self.projects[p].threads[i];
         let id = thread.id;
         for block in &mut thread.blocks {
             if let Block::Ask(a) = block
@@ -19,15 +20,16 @@ impl Workspace {
         cx.notify();
     }
     /// Send the answers to a set of questions, or with `skip`, decline them.
-    pub(super) fn reply(&mut self, ask: u64, skip: bool, cx: &mut Context<Self>) {
-        let Some(id) = self.current_thread().map(|t| t.id) else { return };
+    pub(super) fn reply(&mut self, thread: usize, ask: u64, skip: bool, cx: &mut Context<Self>) {
+        let Some((p, i)) = self.thread_at(thread) else { return };
+        let id = thread;
         let typed: HashMap<String, String> = self
             .ask_inputs
             .iter()
             .filter(|((t, a, _), _)| *t == id && *a == ask)
             .map(|((_, _, field), input)| (field.clone(), input.read(cx).value().to_string()))
             .collect();
-        let Some(thread) = self.current_thread_mut() else { return };
+        let thread = &mut self.projects[p].threads[i];
         let Some(a) = thread.blocks.iter_mut().find_map(|b| match b {
             Block::Ask(a) if a.id == ask && a.outcome.is_none() => Some(a),
             _ => None,
@@ -144,17 +146,17 @@ impl Workspace {
             cx.propagate();
             return;
         }
-        let Some((_, id, question, choice)) = self.ask_position() else { return };
+        let Some((thread, id, question, choice)) = self.ask_position() else { return };
         let Some((_, ask)) = self.waiting_ask() else { return };
         let q = &ask.questions[question];
         let Some(value) = choice_values(&q.kind).get(choice).cloned() else { return };
         let field = q.field.clone();
-        self.pick(id, field, value, cx);
+        self.pick(thread, id, field, value, cx);
     }
     /// ⌘ Enter or Escape: send the answers, or skip; then back to the composer.
     pub(super) fn ask_finish(&mut self, skip: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((_, id, _, _)) = self.ask_position() else { return };
-        self.reply(id, skip, cx);
+        let Some((thread, id, _, _)) = self.ask_position() else { return };
+        self.reply(thread, id, skip, cx);
         if self.waiting_ask().is_none_or(|(_, a)| a.id != id) {
             self.ask_cursor = None;
             match self.waiting_ask().map(|(t, a)| (t, a.id)) {
@@ -169,8 +171,17 @@ impl Workspace {
     /// Give each text field of the showing thread's waiting questions an input,
     /// and let go of those whose questions are settled.
     pub(super) fn prepare_ask_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(thread) = self.current_thread() else { return };
-        let id = thread.id;
+        // The thread in the chat, and those open in tabs beside it.
+        let mut shown: Vec<usize> = self.current_thread().map(|t| t.id).into_iter().collect();
+        let rows: Vec<i64> = self.child_inputs.keys().copied().chain(self.popout_threads().map(|(row, _)| row)).collect();
+        shown.extend(rows.into_iter().filter_map(|row| self.thread_by_row_anywhere(row)).map(|(p, i)| self.projects[p].threads[i].id));
+        for id in shown {
+            self.prepare_ask_inputs_for(id, window, cx);
+        }
+    }
+    fn prepare_ask_inputs_for(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((p, i)) = self.thread_at(id) else { return };
+        let thread = &self.projects[p].threads[i];
         let mut wanted = Vec::new();
         for block in &thread.blocks {
             if let Block::Ask(a) = block
@@ -193,7 +204,7 @@ impl Workspace {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
             cx.subscribe_in(&input, window, move |s, _, e: &gpui_component::input::InputEvent, window, cx| {
                 if let gpui_component::input::InputEvent::PressEnter { .. } = e {
-                    s.reply(ask, false, cx);
+                    s.reply(id, ask, false, cx);
                     if s.waiting_ask().is_none_or(|(_, a)| a.id != ask) {
                         s.ask_cursor = None;
                         s.composer.update(cx, |c, cx| c.focus(window, cx));

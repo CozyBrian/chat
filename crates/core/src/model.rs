@@ -393,28 +393,64 @@ pub struct Message {
     pub text: SharedString,
     /// `None` for messages from before times were kept.
     pub at: Option<i64>,
+    /// Who sent it: the person, or another thread's agent. Messages saved
+    /// before senders were kept came from the person.
+    #[serde(default)]
+    pub from: Sender,
 }
 
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum SavedMessage {
     Text(SharedString),
-    Timed { text: SharedString, at: Option<i64> },
+    Timed { text: SharedString, at: Option<i64>, #[serde(default)] from: Sender },
 }
 
 impl From<SavedMessage> for Message {
     fn from(saved: SavedMessage) -> Self {
         match saved {
-            SavedMessage::Text(text) => Self { text, at: None },
-            SavedMessage::Timed { text, at } => Self { text, at },
+            SavedMessage::Text(text) => Self { text, at: None, from: Sender::Person },
+            SavedMessage::Timed { text, at, from } => Self { text, at, from },
         }
     }
 }
 
 impl Message {
     pub fn now(text: impl Into<SharedString>) -> Self {
-        Self { text: text.into(), at: Some(now_ms()) }
+        Self::from_now(Sender::Person, text)
     }
+    pub fn from_now(from: Sender, text: impl Into<SharedString>) -> Self {
+        Self { text: text.into(), at: Some(now_ms()), from }
+    }
+}
+
+/// Who a message came from. A thread's agent can message another thread
+/// (`thread_send`, `delegate_task`), and Chat itself writes the message that
+/// brings a child's result back to its parent.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Sender {
+    #[default]
+    Person,
+    Chat,
+    /// Another thread's agent, by the thread's saved id and its title then.
+    Thread { id: i64, title: String },
+}
+
+/// The first line of a message from another thread, so the agent reading it
+/// knows the person didn't write it.
+pub fn sender_line(id: i64, title: &str) -> String {
+    format!("[Chat: the agent in thread \"{title}\" ({id}) sent this message, not the user.]")
+}
+
+/// How a thread's last turn ended, kept so what's reported back to a thread
+/// that asked for the work can say so.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TurnOutcome {
+    Finished,
+    Refused,
+    OutOfTokens,
+    Stopped,
+    Failed(String),
 }
 
 /// Notices that mark a turn cut off before the agent finished.
@@ -507,12 +543,29 @@ pub struct Thread {
     turn_cost: f64,
     /// Finished turns not yet saved to the stats.
     pub finished: Vec<TurnRecord>,
+    /// The thread that handed this one its task (`delegate_task`), by saved id,
+    /// and the top of that chain. `None` for threads the person started.
+    pub parent: Option<i64>,
+    pub root: Option<i64>,
+    /// A child left out of the sidebar; it opens from its card in the parent.
+    pub hidden: bool,
+    /// The permission mode it last reported, saved so it can be ranked while
+    /// its session is stopped.
+    pub last_mode: Option<String>,
+    /// How the last turn ended.
+    pub last_outcome: Option<TurnOutcome>,
+    /// Who sent the messages the running turn answers: the first that started
+    /// it, then any steered in. What it ends with is owed to each thread here.
+    pub turn_senders: Vec<Sender>,
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct QueuedMessage {
     pub shown: SharedString,
     prompt: String,
     steer: bool,
+    #[serde(default)]
+    pub from: Sender,
 }
 
 /// A file's net change across a thread: its text before the first edit and after the last.
@@ -558,6 +611,12 @@ impl Thread {
             turn_spent: None,
             turn_cost: 0.,
             finished: Vec::new(),
+            parent: None,
+            root: None,
+            hidden: false,
+            last_mode: None,
+            last_outcome: None,
+            turn_senders: Vec::new(),
         }
     }
     pub fn send(&self, command: Command) {
@@ -573,12 +632,20 @@ impl Thread {
     pub fn notice(&mut self, text: impl Into<String>) {
         self.blocks.push(Block::Notice(text.into()));
     }
-    fn prompt(&mut self, shown: impl Into<SharedString>, mut prompt: String) {
+    #[cfg(test)]
+    fn prompt(&mut self, shown: impl Into<SharedString>, prompt: String) {
+        self.prompt_from(Sender::Person, shown, prompt);
+    }
+    fn prompt_from(&mut self, from: Sender, shown: impl Into<SharedString>, mut prompt: String) {
         if let Some(brief) = self.pending_brief() {
             prompt = format!("{brief}\n\n{prompt}");
         }
+        if let Sender::Thread { id, title } = &from {
+            prompt = format!("{}\n\n{prompt}", sender_line(*id, title));
+        }
         self.turn_start = self.blocks.len();
-        self.blocks.push(Block::User(Message::now(shown)));
+        self.turn_senders = vec![from.clone()];
+        self.blocks.push(Block::User(Message::from_now(from, shown)));
         self.turn_began = Some(now_ms());
         self.mark_active(now_ms());
         self.state = ThreadState::Running;
@@ -638,7 +705,18 @@ impl Thread {
     }
 
     pub fn submit(&mut self, shown: impl Into<SharedString>, prompt: String, steer: bool) {
-        self.queued.push_back(QueuedMessage { shown: shown.into(), prompt, steer });
+        self.submit_from(Sender::Person, shown, prompt, steer);
+    }
+    /// Send what's queued, now that nothing runs (as when Chat reopens).
+    pub fn send_queued(&mut self) {
+        if !self.state.busy() {
+            self.advance_follow_ups();
+        }
+    }
+    /// Send a message on behalf of `from`, queued behind a running turn (or
+    /// steered into it when asked and the agent can).
+    pub fn submit_from(&mut self, from: Sender, shown: impl Into<SharedString>, prompt: String, steer: bool) {
+        self.queued.push_back(QueuedMessage { shown: shown.into(), prompt, steer, from });
         self.advance_follow_ups();
     }
 
@@ -655,12 +733,19 @@ impl Thread {
         let Some(message) = self.queued.pop_front() else { return };
         if busy {
             let index = self.blocks.len();
-            self.blocks.push(Block::User(Message::now(message.shown.clone())));
+            self.blocks.push(Block::User(Message::from_now(message.from.clone(), message.shown.clone())));
             self.mark_active(now_ms());
-            self.send(Command::Steer(message.prompt.clone()));
+            let steer = match &message.from {
+                Sender::Thread { id, title } => format!("{}\n\n{}", sender_line(*id, title), message.prompt),
+                _ => message.prompt.clone(),
+            };
+            if !self.turn_senders.contains(&message.from) {
+                self.turn_senders.push(message.from.clone());
+            }
+            self.send(Command::Steer(steer));
             self.pending_steer = Some((index, message));
         } else {
-            self.prompt(message.shown, message.prompt);
+            self.prompt_from(message.from, message.shown, message.prompt);
         }
     }
     /// Unanswered permission requests can't be answered once a turn is over.
@@ -775,11 +860,13 @@ impl Thread {
                 }
                 // Put back what the thread was switched to before it was closed.
                 for (id, value) in std::mem::take(&mut self.picks) {
-                    let Some(setting) = self.settings.iter_mut().find(|s| s.id == id) else { continue };
+                    let mode = id == crate::agent::MODE_PICK;
+                    let at = self.settings.iter().position(|s| s.id == id).or_else(|| self.settings.iter().position(|s| mode && s.role == Role::Mode));
+                    let Some(setting) = at.map(|at| &mut self.settings[at]) else { continue };
                     if setting.current != value && setting.choices.iter().any(|c| c.id == value) {
                         setting.current = value.clone();
                         if let Some(session) = &self.session {
-                            let _ = session.commands.unbounded_send(Command::Set { setting: id, choice: value });
+                            let _ = session.commands.unbounded_send(Command::Set { setting: setting.id.clone(), choice: value });
                         }
                     }
                 }
@@ -830,6 +917,14 @@ impl Thread {
             Event::TurnEnded(result) => {
                 self.keep_images();
                 self.dismiss_permissions();
+                self.last_outcome = Some(match &result {
+                    Ok(Stop::Finished) => TurnOutcome::Finished,
+                    Ok(Stop::Cancelled) => TurnOutcome::Stopped,
+                    Ok(Stop::Refused) => TurnOutcome::Refused,
+                    Ok(Stop::Limit) => TurnOutcome::OutOfTokens,
+                    Err(Failure::SignedOut { agent, .. }) => TurnOutcome::Failed(format!("{agent} isn't signed in")),
+                    Err(Failure::Other(error)) => TurnOutcome::Failed(error.clone()),
+                });
                 let stop = match &result {
                     Ok(Stop::Finished) => "finished",
                     Ok(Stop::Cancelled) => "cancelled",
@@ -871,6 +966,10 @@ impl Thread {
                     Ok(SteerOutcome::Injected) => {}
                     Ok(SteerOutcome::PromptRequired) => {
                         self.blocks.remove(index);
+                        // It goes as a turn of its own, owed to its sender then.
+                        if self.turn_senders.first() != Some(&message.from) {
+                            self.turn_senders.retain(|s| *s != message.from);
+                        }
                         message.steer = false;
                         self.queued.push_front(message);
                     }
@@ -1054,11 +1153,15 @@ pub struct Project {
     pub folders: Vec<PathBuf>,
     /// Set when the main folder is another project's too; see [`Project::key`].
     pub own_key: Option<String>,
+    /// The picture it goes by on the rail, if one was picked: the file as
+    /// chosen, and what's drawn for it (a PNG made from an `.ico`, say).
+    pub icon: Option<PathBuf>,
+    pub icon_drawn: Option<PathBuf>,
     pub threads: Vec<Thread>,
 }
 impl Project {
     pub fn chats() -> Self {
-        Self { id: next_project_id(), name: "Chats".into(), path: None, folders: Vec::new(), own_key: None, threads: Vec::new() }
+        Self { id: next_project_id(), name: "Chats".into(), path: None, folders: Vec::new(), own_key: None, icon: None, icon_drawn: None, threads: Vec::new() }
     }
     /// What the project's threads and picks are filed under: its main folder's
     /// path, unless it shares that folder with another project. Empty for chats.
@@ -1076,6 +1179,8 @@ impl Project {
             path: Some(entry.path),
             folders: entry.folders,
             own_key: entry.key,
+            icon_drawn: entry.icon.as_deref().and_then(crate::project_icon::drawable),
+            icon: entry.icon,
             threads: Vec::new(),
         }
     }
@@ -1083,7 +1188,7 @@ impl Project {
     pub fn entry(&self) -> Option<crate::settings::ProjectEntry> {
         let path = self.path.clone()?;
         let name = (self.name != folder_name(&path)).then(|| self.name.clone());
-        Some(crate::settings::ProjectEntry { path, name, folders: self.folders.clone(), key: self.own_key.clone() })
+        Some(crate::settings::ProjectEntry { path, name, folders: self.folders.clone(), key: self.own_key.clone(), icon: self.icon.clone() })
     }
     /// Every folder the project spans, the main one first.
     pub fn roots(&self) -> Vec<PathBuf> {
@@ -1135,6 +1240,21 @@ fn clip(text: &str, max: usize) -> String {
 /// brief (messages and replies, the tools run, questions answered), the plan
 /// and the files changed. Thinking, permissions and notices are left out.
 pub fn brief(blocks: &[Block], plan: &[(Step, String)], from: &str, to: &str) -> String {
+    format!(
+        "<handoff>\nThis thread was being worked on by {from} and has been handed to you ({to}). \
+         You didn't see the turns before this, so below is a digest of them. The files on disk \
+         are as {from} left them; read them again rather than trusting the digest for their contents. \
+         Pick up from here; the user's new message follows the digest.\n\n{}\n</handoff>",
+        digest(blocks, plan, from)
+    )
+}
+
+/// A thread in brief, for an agent that didn't see it: the conversation
+/// (messages and replies, the tools run, questions answered), the plan and
+/// the files changed, within a budget. `from` names the agent whose turns
+/// come after the last handoff. What a handoff sends, and what `thread_read`
+/// gives with its brief view.
+pub fn digest(blocks: &[Block], plan: &[(Step, String)], from: &str) -> String {
     // Each block was the work of the agent named by the next handoff after it.
     let mut by: Vec<&str> = vec![from; blocks.len()];
     let mut current = from;
@@ -1201,12 +1321,7 @@ pub fn brief(blocks: &[Block], plan: &[(Step, String)], from: &str, to: &str) ->
         entries.insert(1, format!("[{dropped} earlier entries left out]"));
     }
 
-    let mut out = format!(
-        "<handoff>\nThis thread was being worked on by {from} and has been handed to you ({to}). \
-         You didn't see the turns before this, so below is a digest of them. The files on disk \
-         are as {from} left them; read them again rather than trusting the digest for their contents. \
-         Pick up from here; the user's new message follows the digest.\n\n## Conversation\n\n"
-    );
+    let mut out = String::from("## Conversation\n\n");
     out.push_str(&entries.join("\n\n"));
     if !plan.is_empty() {
         out.push_str("\n\n## Plan\n\n");
@@ -1229,7 +1344,6 @@ pub fn brief(blocks: &[Block], plan: &[(Step, String)], from: &str, to: &str) ->
         }
     }
     out.truncate(out.trim_end().len());
-    out.push_str("\n</handoff>");
     out
 }
 
@@ -1290,6 +1404,20 @@ mod tests {
         std::iter::from_fn(|| rx.try_next().ok().flatten())
             .filter_map(|c| if let Command::Prompt(p) = c { Some(p) } else { None })
             .collect()
+    }
+
+    #[test]
+    fn a_mode_pick_finds_the_agents_mode_setting() {
+        use crate::agent::Choice;
+        let mut t = Thread::new(1, 0);
+        let mut rx = listen(&mut t);
+        t.picks = vec![(crate::agent::MODE_PICK.into(), "auto".into())];
+        let choice = |id: &str| Choice { id: id.into(), name: id.into(), detail: None };
+        let mode = Setting { id: "mode".into(), name: "Mode".into(), role: Role::Mode, current: "ask".into(), choices: vec![choice("ask"), choice("auto")] };
+        t.apply(Event::Ready { agent: "Mock".into(), session: "s".into(), history: History::New, settings: vec![mode], supports_steering: false });
+        assert_eq!(t.settings[0].current, "auto");
+        let set: Vec<_> = std::iter::from_fn(|| rx.try_next().ok().flatten()).filter_map(|c| if let Command::Set { setting, choice } = c { Some((setting, choice)) } else { None }).collect();
+        assert_eq!(set, [("mode".to_string(), "auto".to_string())], "set under the agent's own id");
     }
 
     #[test]
@@ -1517,6 +1645,70 @@ mod tests {
         t.apply(Event::TurnEnded(Ok(Stop::Finished)));
         assert!(t.state == ThreadState::Done);
         assert!(matches!(t.blocks.last(), Some(Block::TurnEnded { .. })));
+    }
+
+    #[test]
+    fn a_digest_is_the_brief_without_the_handoff_wording() {
+        let mut t = Thread::new(1, 0);
+        t.prompt("find the bug", "find the bug".into());
+        t.apply(Event::Text("found it in the parser".into()));
+        t.apply(Event::TurnEnded(Ok(Stop::Finished)));
+        let digest = digest(&t.blocks, &t.plan, "Claude");
+        assert!(digest.starts_with("## Conversation\n\n**User:** find the bug"), "{digest}");
+        assert!(digest.contains("**Claude:** found it in the parser"));
+        assert!(!digest.contains("handoff") && !digest.contains("handed"));
+        let brief = brief(&t.blocks, &t.plan, "Claude", "Codex");
+        assert!(brief.starts_with("<handoff>\n") && brief.ends_with("\n</handoff>"));
+        assert!(brief.contains(&digest), "the brief is the digest, wrapped");
+    }
+
+    #[test]
+    fn a_message_from_another_thread_tells_the_agent_who_sent_it() {
+        let mut t = Thread::new(1, 0);
+        let mut rx = listen(&mut t);
+        t.submit_from(Sender::Thread { id: 7, title: "Plan".into() }, "hi", "hi".into(), false);
+        assert_eq!(prompts(&mut rx), vec!["[Chat: the agent in thread \"Plan\" (7) sent this message, not the user.]\n\nhi".to_string()]);
+        assert!(matches!(&t.blocks[0], Block::User(m) if m.from == Sender::Thread { id: 7, title: "Plan".into() }));
+        assert_eq!(t.turn_senders, vec![Sender::Thread { id: 7, title: "Plan".into() }]);
+    }
+
+    #[test]
+    fn queued_messages_keep_their_sender() {
+        let mut t = Thread::new(1, 0);
+        let mut rx = listen(&mut t);
+        t.submit("first", "first".into(), false);
+        t.submit_from(Sender::Thread { id: 7, title: "Plan".into() }, "second", "second".into(), false);
+        assert_eq!(t.turn_senders, vec![Sender::Person]);
+        assert!(matches!(t.queued.front(), Some(q) if q.from == Sender::Thread { id: 7, title: "Plan".into() }));
+        t.apply(Event::TurnEnded(Ok(Stop::Finished)));
+        assert_eq!(t.turn_senders, vec![Sender::Thread { id: 7, title: "Plan".into() }]);
+        let sent = prompts(&mut rx);
+        assert!(sent[1].starts_with("[Chat: the agent in thread \"Plan\" (7)"), "{sent:?}");
+    }
+
+    #[test]
+    fn a_turn_notes_how_it_ended() {
+        let mut t = Thread::new(1, 0);
+        for (stop, outcome) in [
+            (Ok(Stop::Finished), TurnOutcome::Finished),
+            (Ok(Stop::Limit), TurnOutcome::OutOfTokens),
+            (Ok(Stop::Refused), TurnOutcome::Refused),
+            (Ok(Stop::Cancelled), TurnOutcome::Stopped),
+            (Err(Failure::Other("Network gone".into())), TurnOutcome::Failed("Network gone".into())),
+        ] {
+            t.submit("go", "go".into(), false);
+            t.apply(Event::TurnEnded(stop));
+            assert_eq!(t.last_outcome, Some(outcome));
+        }
+    }
+
+    #[test]
+    fn messages_saved_without_a_sender_came_from_the_person() {
+        let old: Block = serde_json::from_str(r#"{"User":{"text":"hi","at":1}}"#).unwrap();
+        assert!(matches!(&old, Block::User(m) if m.from == Sender::Person));
+        let from = Sender::Thread { id: 3, title: "T".into() };
+        let back: Block = serde_json::from_value(serde_json::to_value(Block::User(Message { text: "x".into(), at: None, from: from.clone() })).unwrap()).unwrap();
+        assert!(matches!(&back, Block::User(m) if m.from == from));
     }
 
     #[test]
