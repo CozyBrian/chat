@@ -6,22 +6,44 @@ struct ThreadsView: View {
     let project: ProjectInfo
     @State private var search = ""
     @State private var composing = false
-    @State private var path: [Int] = []
+    @Environment(\.dynamicTypeSize) private var typeSize
+    /// On iPad: the open thread, shown beside the list rather than pushed.
+    var selection: Binding<Int?>?
 
     var body: some View {
         let threads = (store.threads[project.key] ?? []).filter {
             search.isEmpty || $0.title.localizedCaseInsensitiveContains(search)
         }
         List {
-            ForEach(groups(threads), id: \.0) { day, items in
-                Section(day) {
-                    ForEach(items) { t in
-                        NavigationLink(value: t.id) { row(t) }
+            if let selection {
+                // One plain run of rows, newest first. Each row chooses its thread
+                // itself rather than through the list's selection, which on iPad
+                // turns the row accent-blue with white text once the list has focus;
+                // here a grey tile alone marks the open thread, as in Mail.
+                ForEach(threads) { t in
+                    Button { selection.wrappedValue = t.id } label: {
+                        wideRow(t).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu { menu(t) }
+                    .listRowBackground(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(selection.wrappedValue == t.id ? Color(.systemGray5) : .clear)
+                            .padding(.horizontal, 8)
+                    )
+                    .accessibilityAddTraits(selection.wrappedValue == t.id ? .isSelected : [])
+                }
+            } else {
+                ForEach(groups(threads), id: \.0) { day, items in
+                    Section(day) {
+                        ForEach(items) { t in
+                            NavigationLink(value: t.id) { row(t) }.contextMenu { menu(t) }
+                        }
                     }
                 }
             }
         }
-        .listStyle(.insetGrouped)
+        .modifier(ListLook(plain: selection != nil))
         .overlay {
             if store.threads[project.key] == nil {
                 ProgressView()
@@ -31,16 +53,67 @@ struct ThreadsView: View {
         }
         .searchable(text: $search, prompt: "Search threads")
         .navigationTitle(project.name)
+        .modifier(Subtitle(text: selection == nil ? nil : summary))
         .navigationDestination(for: Int.self) { ThreadView(threadId: $0, projectKey: project.key) }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button { composing = true } label: { Image(systemName: "square.and.pencil") }
+                    .keyboardShortcut("n", modifiers: .command)
+                    .accessibilityLabel("New thread")
+                    .modifier(BarTint(on: selection != nil))
             }
         }
         .sheet(isPresented: $composing) {
             NewThreadSheet(project: project)
         }
         .onAppear { store.watch(project: project.key) }
+    }
+
+    /// Under the title on iPad, as Mail's "377 Unread".
+    private var summary: String {
+        let all = store.threads[project.key] ?? []
+        let waiting = all.filter(\.waiting).count
+        let running = all.filter { $0.state == "running" }.count
+        let unread = all.filter(\.unread).count
+        if waiting > 0 { return waiting == 1 ? "1 needs you" : "\(waiting) need you" }
+        if running > 0 { return "\(running) working" }
+        if unread > 0 { return "\(unread) unread" }
+        return all.count == 1 ? "1 thread" : "\(all.count) threads"
+    }
+
+    /// iPad: the title, and under it what the thread is doing when that's worth saying.
+    private func wideRow(_ t: ThreadInfo) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            StateMark(state: t.state, unread: t.unread)
+                .frame(width: 12)
+                .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 5 }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(t.title).font(.headline).fontWeight(t.unread || t.waiting ? .semibold : .regular)
+                    .lineLimit(typeSize.isAccessibilitySize ? 4 : 2)
+                status(t).font(.subheadline).lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    /// What a row offers on a long press or a secondary click; stopping is in
+    /// the thread itself too.
+    @ViewBuilder
+    private func menu(_ t: ThreadInfo) -> some View {
+        Button { UIPasteboard.general.string = t.title } label: { Label("Copy Title", systemImage: "doc.on.doc") }
+        if t.state == "running" || t.state == "waiting" {
+            Button(role: .destructive) { store.stop(t.id) } label: { Label("Stop", systemImage: "stop.fill") }
+        }
+    }
+
+    @ViewBuilder
+    private func status(_ t: ThreadInfo) -> some View {
+        if t.waiting {
+            Text("Needs you").foregroundStyle(Theme.amber)
+        } else if t.state == "failed" {
+            Text(t.problem.map { "Failed · \($0)" } ?? "Failed").foregroundStyle(Theme.red)
+        }
+        // Working and unread already show in the mark beside the title.
     }
 
     private func row(_ t: ThreadInfo) -> some View {
@@ -84,12 +157,19 @@ struct NewThreadSheet: View {
     @FocusState private var focused: Bool
 
     var body: some View {
+        let key = Store.composerKey(newIn: project.key)
+        let empty = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !store.hasAttachments(key)
         NavigationStack {
-            TextField("Ask for a change, or how something works…", text: $text, axis: .vertical)
-                .lineLimit(4...12)
-                .focused($focused)
+            VStack(alignment: .leading, spacing: 8) {
+                TextField("Ask for a change, or how something works…", text: $text, axis: .vertical)
+                    .lineLimit(4...12)
+                    .focused($focused)
+                AttachmentStrip(key: key)
+                AttachButton(key: key).padding(.leading, -6)
+            }
                 .padding()
                 .frame(maxHeight: .infinity, alignment: .top)
+                .attachmentDrop(key)
                 .navigationTitle("New thread in \(project.name)")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
@@ -99,11 +179,47 @@ struct NewThreadSheet: View {
                             store.newThread(in: project.key, text: text)
                             dismiss()
                         }
-                        .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(empty || store.attachmentsSending(key))
                     }
                 }
         }
         .presentationDetents([.medium, .large])
         .onAppear { focused = true }
+    }
+}
+
+
+/// Cards on iPhone; on iPad a plain list, as the middle column of Mail.
+private struct ListLook: ViewModifier {
+    let plain: Bool
+
+    func body(content: Content) -> some View {
+        if plain {
+            content.listStyle(.plain).toolbarTitleDisplayMode(.inlineLarge)
+        } else {
+            content.listStyle(.insetGrouped)
+        }
+    }
+}
+
+/// A line under the navigation title, where the system has one.
+struct Subtitle: ViewModifier {
+    let text: String?
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *), let text {
+            content.navigationSubtitle(text)
+        } else {
+            content
+        }
+    }
+}
+
+/// `barTint`, only in the iPad's columns.
+private struct BarTint: ViewModifier {
+    let on: Bool
+
+    func body(content: Content) -> some View {
+        if on { content.barTint() } else { content }
     }
 }

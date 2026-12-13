@@ -105,7 +105,7 @@ struct Block: Decodable, Identifiable, Hashable {
     var id: Int { index }
 
     enum CodingKeys: String, CodingKey {
-        case kind, index, text, at, title, tool, status, output, files, adds, dels
+        case kind, index, text, at, from, title, tool, status, output, files, adds, dels
         case permissionId = "id"
         case detail, answers, chosen, open, questions, answered, skipped
         case workedMs, media

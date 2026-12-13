@@ -3105,6 +3105,25 @@ fn serves_a_paired_phone(cx: &mut TestAppContext) {
     line(&mut d, 1, serde_json::json!({"type": "reply", "thread": id, "ask": ask["id"], "skip": true}));
     assert!(sent(&mut d, 1, "ask_error").last().unwrap()["message"].as_str().unwrap().contains("already answered"));
 
+    // Files sent ahead of a message go in as chips for the Mac's copies; a
+    // token the Mac never gave out is left out.
+    let shot = project.parent().unwrap().join("upload.png");
+    std::fs::write(&shot, b"png").unwrap();
+    let admitted = d.read(|s| s.remote.uploaded_for_test(1, "tok", shot.clone()));
+    assert!(admitted, "an accepted phone may send files");
+    line(&mut d, 1, serde_json::json!({
+        "type": "new_thread", "project": key, "text": "what's this?",
+        "files": [{"ref": "tok", "name": "IMG_0001.png"}, {"ref": "forged", "name": "secret.txt"}],
+    }));
+    let id = sent(&mut d, 1, "created").last().unwrap()["thread"].as_u64().unwrap() as usize;
+    line(&mut d, 1, serde_json::json!({"type": "view", "project": key, "thread": id}));
+    d.act(|s, cx| s.remote_tick(cx));
+    let thread = sent(&mut d, 1, "thread").last().unwrap()["thread"].clone();
+    assert_eq!(thread["title"], "IMG_0001.png what's this?");
+    let asked = thread["blocks"][0]["text"].as_str().unwrap().to_string();
+    assert!(asked.starts_with("[IMG\\_0001.png](<chip:") && asked.contains(&format!("|@{}>)", shot.display())), "{asked}");
+    assert!(asked.ends_with(" what's this?") && !asked.contains("secret"), "{asked}");
+
     // A known phone comes back in without the secret; removed, it's turned away.
     d.act(|s, cx| s.remote_incoming(Incoming::Hello { conn: 2, device: "phone".into(), name: "Test phone".into(), secret: None }, cx));
     assert_eq!(sent(&mut d, 2, "welcome").len(), 1);

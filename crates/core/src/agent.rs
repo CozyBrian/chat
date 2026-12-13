@@ -576,8 +576,23 @@ pub fn connect(
 ) -> (UnboundedSender<Command>, UnboundedReceiver<Event>, impl Future<Output = ()> + Send + 'static) {
     let (command_tx, command_rx) = unbounded();
     let (event_tx, event_rx) = unbounded();
+    // Shared so a retry picks up whatever was queued for the first attempt;
+    // nothing is read from it until the session is ready.
+    let commands = Arc::new(futures::lock::Mutex::new(command_rx));
     let run = async move {
-        let result = run(spec.clone(), cwd, extra, previous, picks, tool, thread, command_rx, event_tx.clone()).await;
+        let attempt = |stderr: Arc<Mutex<String>>| {
+            run(spec.clone(), cwd.clone(), extra.clone(), previous.clone(), picks.clone(), tool.clone(), thread.clone(), commands.clone(), event_tx.clone(), stderr)
+        };
+        let stderr = Arc::new(Mutex::new(String::new()));
+        let mut result = attempt(stderr.clone()).await;
+        // An install npx was cut off in leaves its cache unable to install
+        // again; cleared, the agent starts the next time.
+        if let Err(error) = &result
+            && let Some(dir) = npx_cache_failure(error, &stderr).await
+            && repair_npx_cache(dir).await
+        {
+            result = attempt(Arc::default()).await;
+        }
         let _ = event_tx.unbounded_send(Event::Closed(result.err().map(|e| spec.failure(e))));
     };
     (command_tx, event_rx, run)
@@ -682,8 +697,9 @@ async fn run(
     picks: Vec<(String, String)>,
     tool: Option<Vec<String>>,
     thread: Option<String>,
-    mut commands: UnboundedReceiver<Command>,
+    commands: Arc<futures::lock::Mutex<UnboundedReceiver<Command>>>,
     events: UnboundedSender<Event>,
+    stderr: Arc<Mutex<String>>,
 ) -> Result<(), agent_client_protocol::Error> {
     // Found here rather than at spawn, so a missing command is named along with
     // where it was looked for instead of surfacing as a bare "os error 2".
@@ -717,17 +733,22 @@ async fn run(
         .into_iter()
         .collect();
     let meta = session_meta(&spec);
-    let mut agent = AcpAgent::new(config);
-    if std::env::var_os("CHAT_ACP_LOG").is_some() {
-        agent = agent.with_debug(|line, direction| {
+    let log = std::env::var_os("CHAT_ACP_LOG").is_some();
+    // Stderr is kept for telling why the agent didn't start: the error for a
+    // process that died may or may not carry it.
+    let agent = AcpAgent::new(config).with_debug(move |line, direction| {
+        if matches!(direction, LineDirection::Stderr) {
+            keep_tail(&mut stderr.lock().unwrap_or_else(|e| e.into_inner()), line);
+        }
+        if log {
             let arrow = match direction {
                 LineDirection::Stdin => "→",
                 LineDirection::Stdout => "←",
                 LineDirection::Stderr => "!",
             };
             eprintln!("{arrow} {line}");
-        });
-    }
+        }
+    });
     // Permission requests wait here until the user answers.
     let waiting = Arc::new(Mutex::new(HashMap::new()));
     // And questions, likewise; both share one run of ids.
@@ -888,6 +909,7 @@ async fn run(
                     .and_then(|steering| steering["supported"].as_bool())
                     .unwrap_or(false),
             });
+            let mut commands = commands.lock().await;
             // Long requests run as tasks so commands (cancel above all) keep flowing.
             while let Some(command) = commands.next().await {
                 match command {
@@ -1109,6 +1131,27 @@ fn save_image(data: &str, mime: &str) -> Option<PathBuf> {
 /// Where images in threads are kept: the agent's, and ones pasted in.
 fn images_dir() -> PathBuf {
     crate::settings::dir().unwrap_or_else(std::env::temp_dir).join("images")
+}
+
+/// Where a file sent from a phone is kept, by `hash` of its contents. A
+/// picture the agent takes goes in the images folder under the hash, so a
+/// message mentioning it sends the picture itself; anything else keeps its
+/// name, in a folder of its own beside the images.
+pub fn upload_path(hash: &str, name: &str) -> PathBuf {
+    upload_path_in(&images_dir(), hash, name)
+}
+
+fn upload_path_in(images: &Path, hash: &str, name: &str) -> PathBuf {
+    let name: String = Path::new(name)
+        .file_name()
+        .map(|n| n.to_string_lossy().chars().filter(|c| !c.is_control()).take(120).collect())
+        .filter(|n: &String| !n.trim().is_empty() && !n.starts_with('.'))
+        .unwrap_or_else(|| "file".into());
+    let ext = Path::new(&name).extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
+        return images.join(format!("{hash}.{ext}"));
+    }
+    images.with_file_name("uploads").join(hash).join(name)
 }
 
 /// Keep an image in the images folder, named by its contents.
@@ -1531,6 +1574,83 @@ async fn find_command(command: &str) -> Result<(PathBuf, Option<String>), String
     rx.await.unwrap_or_else(|_| Err("Couldn't look for the agent's command".to_string()))
 }
 
+/// The npx cache folder an `ENOTEMPTY` failure names, as `…/_npx/<hash>`.
+/// npm moves a package aside to a folder named from its path before
+/// replacing it; an install stopped halfway leaves that folder behind, and
+/// every later install of the package fails on it until it's gone.
+fn broken_npx_cache(message: &str) -> Option<PathBuf> {
+    if !message.contains("ENOTEMPTY") {
+        return None;
+    }
+    let at = message.find("/_npx/")?;
+    let start = message[..at].rfind(|c: char| c.is_whitespace() || c == '\'' || c == '"').map_or(0, |i| i + 1);
+    let rest = &message[at + "/_npx/".len()..];
+    let hash = &rest[..rest.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(rest.len())];
+    let dir = PathBuf::from(&message[start..at]).join("_npx").join(hash);
+    (!hash.is_empty() && dir.is_absolute()).then_some(dir)
+}
+
+/// How much of an agent's stderr is kept, from the end.
+const STDERR_TAIL: usize = 16 * 1024;
+
+fn keep_tail(kept: &mut String, line: &str) {
+    kept.push_str(line);
+    kept.push('\n');
+    if kept.len() > STDERR_TAIL {
+        let mut cut = kept.len() - STDERR_TAIL;
+        while !kept.is_char_boundary(cut) {
+            cut += 1;
+        }
+        kept.drain(..cut);
+    }
+}
+
+/// The broken npx cache behind a failed start, from the error or the agent's
+/// stderr. A process that died can be reported before its stderr is all
+/// read, so that is given a moment to arrive.
+async fn npx_cache_failure(error: &agent_client_protocol::Error, stderr: &Mutex<String>) -> Option<PathBuf> {
+    let error = error.to_string();
+    let found = || broken_npx_cache(&error).or_else(|| broken_npx_cache(&stderr.lock().unwrap_or_else(|e| e.into_inner())));
+    if !error.contains("transport closed") {
+        return found();
+    }
+    for _ in 0..10 {
+        if let Some(dir) = found() {
+            return Some(dir);
+        }
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let _ = tx.send(());
+        });
+        let _ = rx.await;
+    }
+    None
+}
+
+/// When each npx cache folder was last cleared, so threads that hit the same
+/// broken folder together clear it once; the rest retry, and npm has them
+/// wait on the reinstall.
+static REPAIRED: Mutex<Vec<(PathBuf, std::time::Instant)>> = Mutex::new(Vec::new());
+
+/// Clear a broken npx cache folder for npx to install afresh. Whether it's
+/// worth starting the agent again.
+async fn repair_npx_cache(dir: PathBuf) -> bool {
+    {
+        let mut repaired = REPAIRED.lock().unwrap_or_else(|e| e.into_inner());
+        repaired.retain(|(_, at)| at.elapsed() < std::time::Duration::from_secs(120));
+        if repaired.iter().any(|(d, _)| *d == dir) {
+            return true;
+        }
+        repaired.push((dir.clone(), std::time::Instant::now()));
+    }
+    let (tx, rx) = futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(std::fs::remove_dir_all(&dir).is_ok() || !dir.exists());
+    });
+    rx.await.unwrap_or(false)
+}
+
 /// Work out [`shell_path`] on a background thread.
 pub fn warm_shell_path() {
     std::thread::spawn(|| {
@@ -1541,6 +1661,19 @@ pub fn warm_shell_path() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uploads_land_where_the_agent_finds_them() {
+        let images = Path::new("/config/images");
+        // Pictures the agent takes are attached as images: named by contents in the images folder.
+        assert_eq!(upload_path_in(images, "ab12", "IMG_0001.JPG"), Path::new("/config/images/ab12.jpg"));
+        assert_eq!(mentioned_images(&format!("@{} hi", upload_path_in(images, "ab12", "x.png").display()), images), [images.join("ab12.png")]);
+        // Anything else keeps its name, in a folder of its own; no climbing out.
+        assert_eq!(upload_path_in(images, "ab12", "notes.pdf"), Path::new("/config/uploads/ab12/notes.pdf"));
+        assert_eq!(upload_path_in(images, "ab12", "../../etc/passwd"), Path::new("/config/uploads/ab12/passwd"));
+        assert_eq!(upload_path_in(images, "ab12", ".."), Path::new("/config/uploads/ab12/file"));
+        assert_eq!(upload_path_in(images, "ab12", ""), Path::new("/config/uploads/ab12/file"));
+    }
 
     #[test]
     fn the_session_prompt_carries_the_thread_rules() {
@@ -1900,6 +2033,41 @@ mod tests {
 
         commands.unbounded_send(Command::Prompt("sign in".into())).unwrap();
         assert_eq!(next(), Event::TurnEnded(Err(Failure::SignedOut { agent: "Mock".into(), command: None })));
+    }
+
+    #[test]
+    fn finds_the_broken_npx_cache_in_an_enotempty_failure() {
+        let message = r#"Internal error: "Process exited with exit status: 190: npm error code ENOTEMPTY\nnpm error syscall rename\nnpm error path /Users/me/.npm/_npx/d820eb7d96bc2600/node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64\nnpm error dest /Users/me/.npm/_npx/d820eb7d96bc2600/node_modules/@anthropic-ai/.claude-agent-sdk-darwin-arm64-uUso6wUG\nnpm error errno -66""#;
+        assert_eq!(broken_npx_cache(message), Some(PathBuf::from("/Users/me/.npm/_npx/d820eb7d96bc2600")));
+        let quoted = "ENOTEMPTY: directory not empty, rename '/tmp/c/_npx/ab12/node_modules/x' -> '/tmp/c/_npx/ab12/node_modules/.x-1'";
+        assert_eq!(broken_npx_cache(quoted), Some(PathBuf::from("/tmp/c/_npx/ab12")));
+        assert_eq!(broken_npx_cache("npm error code E404 /Users/me/.npm/_npx/d820/node_modules"), None);
+        assert_eq!(broken_npx_cache("ENOTEMPTY rename npm/_npx/d820/node_modules"), None);
+        assert_eq!(broken_npx_cache("ENOTEMPTY /Users/me/.npm/_npx//node_modules"), None);
+    }
+
+    /// An agent whose npx cache is broken is started again once it's cleared.
+    #[test]
+    fn starts_again_after_clearing_a_broken_npx_cache() {
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/mock-agent.py");
+        if std::process::Command::new("python3").arg("--version").output().is_err() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("chat-npx-{}", std::process::id()));
+        let cache = root.join("_npx").join("ab12cd");
+        std::fs::create_dir_all(cache.join("node_modules/.pkg-x1")).unwrap();
+        // Fails the way npx does while the broken folder is there.
+        let launch = format!(
+            "if [ -d '{c}' ]; then echo \"npm error code ENOTEMPTY\" >&2; echo \"npm error path {c}/node_modules/pkg\" >&2; exit 190; fi; exec python3 '{script}'",
+            c = cache.display()
+        );
+        let spec = AgentSpec::new("Mock", "/bin/sh", &["-c", &launch]);
+        let (_commands, mut events, run) = connect(spec, std::env::temp_dir(), Vec::new(), None, Vec::new(), None, None);
+        std::thread::spawn(move || block_on(run));
+        let ready = (0..10).map(|_| block_on(events.next()).expect("connection closed early")).find(|e| !matches!(e, Event::Commands(_)));
+        assert!(matches!(ready, Some(Event::Ready { .. })), "{ready:?}");
+        assert!(!cache.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Reopening a session keeps it, and its replay never reaches the thread.

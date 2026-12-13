@@ -50,6 +50,9 @@ final class Store {
 
     @ObservationIgnored let bridge = Bridge()
     @ObservationIgnored var fetching: [String: UInt64] = [:]
+    /// What's attached to each composer (see `composerKey`), and the uploads under way.
+    var attachments: [String: [Attachment]] = [:]
+    @ObservationIgnored var uploading: [UUID: UInt64] = [:]
     @ObservationIgnored private var retry: Task<Void, Never>?
     @ObservationIgnored private var attempts = 0
     /// What's showing, re-sent after a reconnect.
@@ -242,6 +245,7 @@ final class Store {
         case .line(let line):
             receive(line)
         case .disconnected(let reason):
+            Store.debugLog("disconnected: \(reason)")
             if pairing != nil {
                 pairingFailed(Store.friendly(reason))
                 return
@@ -347,6 +351,7 @@ final class Store {
         attempts = 0
         lastConnected = .now
         sendView()
+        resendAttachments()
     }
 
     private func decode<T: Decodable>(_ type: T.Type, _ value: Any) -> T? {
@@ -358,6 +363,10 @@ final class Store {
 
     /// Follow a project's thread list. Kept after leaving it: harmless, and
     /// screens appear and disappear in no reliable order.
+    /// What's open, so a layout change (iPad split ↔ stack) can reopen it.
+    var viewingProject: String? { viewing.project }
+    var viewingThread: Int? { viewing.thread }
+
     func watch(project: String?) {
         viewing.project = project
         sendView()
@@ -388,12 +397,14 @@ final class Store {
     }
 
     func send(_ text: String, to thread: Int) {
-        bridge.send(["type": "send", "thread": thread, "text": text])
+        let files = takeAttachments(Store.composerKey(thread: thread))
+        bridge.send(["type": "send", "thread": thread, "text": text, "files": files])
     }
 
     func newThread(in project: String, text: String) {
         created = nil
-        bridge.send(["type": "new_thread", "project": project, "text": text])
+        let files = takeAttachments(Store.composerKey(newIn: project))
+        bridge.send(["type": "new_thread", "project": project, "text": text, "files": files])
     }
 
     func stop(_ thread: Int) {

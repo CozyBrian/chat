@@ -194,7 +194,7 @@ struct ContextPanel: View {
         ForEach(list, id: \.path) { file in
             row {
                 Text(file.status == "?" ? "U" : file.status)
-                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                    .font(Theme.mono.bold())
                     .foregroundStyle(statusColor(file.status))
             } label: {
                 PathLabel(path: file.path)
@@ -289,6 +289,6 @@ struct Stat: View {
             if adds > 0 { Text("+\(adds)").foregroundStyle(Theme.green) }
             if dels > 0 { Text("−\(dels)").foregroundStyle(Theme.red) }
         }
-        .font(.system(size: 12, design: .monospaced))
+        .font(Theme.mono)
     }
 }

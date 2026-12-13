@@ -108,6 +108,10 @@ impl RemoteState {
         self.pairing.as_ref().map(|p| p.secret.clone())
     }
     #[cfg(test)]
+    pub(super) fn uploaded_for_test(&self, conn: ConnId, token: &str, path: std::path::PathBuf) -> bool {
+        self.server.as_ref().is_some_and(|s| s.uploaded_for_test(conn, token, path))
+    }
+    #[cfg(test)]
     pub(super) fn devices(&self) -> Vec<String> {
         self.saved.devices.iter().map(|d| d.id.clone()).collect()
     }
@@ -201,10 +205,14 @@ enum Request {
     Send {
         thread: usize,
         text: String,
+        #[serde(default)]
+        files: Vec<SentFile>,
     },
     NewThread {
         project: String,
         text: String,
+        #[serde(default)]
+        files: Vec<SentFile>,
     },
     Stop {
         thread: usize,
@@ -227,6 +235,15 @@ enum Request {
         skip: bool,
     },
     Ping,
+}
+
+/// A file the phone sent ahead of a message, by the token it was given back,
+/// and the name it had there.
+#[derive(Deserialize)]
+struct SentFile {
+    #[serde(rename = "ref")]
+    token: String,
+    name: String,
 }
 
 #[derive(Serialize)]
@@ -431,6 +448,9 @@ impl Workspace {
             }
             let _ = self.remote.saved.save();
             self.remote.conns.insert(conn, Conn { authorized: true, ..fresh() });
+            if let Some(server) = &self.remote.server {
+                server.admit(conn);
+            }
             self.remote_send(conn, json!({"type": "welcome", "mac": self.remote.mac_name}));
             self.remote_tick(cx);
             return;
@@ -492,6 +512,9 @@ impl Workspace {
             let _ = self.remote.saved.save();
             if let Some(c) = self.remote.conns.get_mut(&request.conn) {
                 c.authorized = true;
+                if let Some(server) = &self.remote.server {
+                    server.admit(request.conn);
+                }
             }
             self.remote_send(request.conn, json!({"type": "paired", "mac": self.remote.mac_name}));
             self.remote_tick(cx);
@@ -545,12 +568,13 @@ impl Workspace {
                 }
                 self.remote_tick(cx);
             }
-            Request::Send { thread, text } => {
+            Request::Send { thread, text, files } => {
                 if let Some((p, i)) = self.locate(thread) {
-                    self.remote_submit(p, i, text, cx);
+                    let message = self.remote_message(conn, &text, &files);
+                    self.remote_submit(p, i, message, cx);
                 }
             }
-            Request::NewThread { project, text } => {
+            Request::NewThread { project, text, files } => {
                 let Some(p) = self.projects.iter().position(|pr| project_key(pr) == project) else {
                     return self.remote_send(conn, json!({"type": "error", "message": "That project isn't open on the Mac."}));
                 };
@@ -562,7 +586,8 @@ impl Workspace {
                 // At the end, so no index into the list moves; lists sort by activity.
                 self.projects[p].threads.push(thread);
                 let i = self.projects[p].threads.len() - 1;
-                self.remote_submit(p, i, text, cx);
+                let message = self.remote_message(conn, &text, &files);
+                self.remote_submit(p, i, message, cx);
                 self.remote_send(conn, json!({"type": "created", "thread": id}));
             }
             Request::Stop { thread } => {
@@ -668,11 +693,29 @@ impl Workspace {
     }
 
     /// Send a phone's message to a thread, as the composer would.
-    fn remote_submit(&mut self, p: usize, i: usize, text: String, cx: &mut Context<Self>) {
-        let text: String = text.trim().chars().take(MAX_TEXT).collect();
+    /// A phone's message as the composer would hold it: a chip for each file
+    /// it sent (ones the Mac doesn't know are left out), then the text.
+    fn remote_message(&self, conn: ConnId, text: &str, files: &[SentFile]) -> super::composer::Draft {
+        let mut draft = super::composer::Draft::default();
+        for file in files {
+            let Some(path) = self.remote.server.as_ref().and_then(|s| s.upload(conn, &file.token)) else { continue };
+            let name: String = file.name.chars().filter(|c| !c.is_control()).take(120).collect();
+            let mention = super::mentions::path_mention(&path, None);
+            draft.push_chip(FileMention { label: if name.trim().is_empty() { mention.label.clone() } else { name }, ..mention });
+            draft.push_text(" ");
+        }
+        draft.push_text(&text.trim().chars().take(MAX_TEXT).collect::<String>());
+        draft
+    }
+
+    fn remote_submit(&mut self, p: usize, i: usize, message: super::composer::Draft, cx: &mut Context<Self>) {
+        use super::composer_view::{Mentions, replace_file_mentions};
+        let text = replace_file_mentions(&message, Mentions::Paths).trim().to_string();
         if text.is_empty() {
             return;
         }
+        let shown = replace_file_mentions(&message, Mentions::Chips).trim().to_string();
+        let title = replace_file_mentions(&message, Mentions::Names);
         self.load_thread(p, i);
         if self.projects[p].threads[i].session.is_none() {
             self.connect(p, i, cx);
@@ -680,9 +723,9 @@ impl Workspace {
         let steer = self.settings.follow_up_mode == FollowUpMode::Steer;
         let t = &mut self.projects[p].threads[i];
         if t.blocks.is_empty() {
-            t.title = text.lines().next().unwrap_or_default().chars().take(80).collect::<String>().into();
+            t.title = title.trim().lines().next().unwrap_or_default().chars().take(80).collect::<String>().into();
         }
-        t.submit(text.clone(), text, steer);
+        t.submit(shown, text, steer);
         if let Some(row) = t.stored {
             self.resume_children(row, cx);
         }

@@ -12,6 +12,11 @@
 //! `chat_bridge_fetch` writes one to a file, resuming a broken-off download,
 //! and reports through its own callback: `FETCH_PROGRESS` "received total",
 //! `FETCH_DONE` the Mac's header (JSON), `FETCH_FAILED` why.
+//!
+//! Files going the other way (pictures and documents attached to a message)
+//! go the same way: `chat_bridge_upload` sends one on a stream of its own and
+//! reports through the same events, `FETCH_DONE` carrying the Mac's reply,
+//! `{"ref": token}`, which the message then names.
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -90,6 +95,7 @@ pub fn pair_code(mac: &str, phone: &str, secret: &str) -> String {
 
 impl Bridge {
     pub fn new(secret: Option<&str>) -> Option<Self> {
+        log_to_file();
         let key = match secret {
             Some(hex_key) => {
                 let bytes: [u8; 32] = hex::decode(hex_key).ok()?.try_into().ok()?;
@@ -188,13 +194,59 @@ impl Bridge {
         id
     }
 
-    /// Call a download off; what it got so far stays, to resume from. No more
-    /// events come for it.
+    /// Send the file at `src` to the Mac as `name`. Its events are a download's:
+    /// progress, then done with the Mac's reply (`{"ref": token}`) or failed.
+    /// Returns the upload's id, which its events carry and `cancel_fetch` takes.
+    pub fn upload(&self, src: PathBuf, name: &str, emit: impl Fn(u64, i32, &str) + Send + Sync + 'static) -> u64 {
+        let id = self.inner.next_fetch.fetch_add(1, Ordering::Relaxed);
+        let this = self.inner.clone();
+        let name = name.to_string();
+        let task = self.runtime.spawn(async move {
+            let result = this.send_file(&src, &name, &|got, total| emit(id, EVENT_FETCH_PROGRESS, &format!("{got} {total}"))).await;
+            this.fetches.lock().unwrap().remove(&id);
+            match result {
+                Ok(reply) => emit(id, EVENT_FETCH_DONE, &reply),
+                Err(reason) => emit(id, EVENT_FETCH_FAILED, &reason),
+            }
+        });
+        let mut fetches = self.inner.fetches.lock().unwrap();
+        if !task.is_finished() {
+            fetches.insert(id, task);
+        }
+        id
+    }
+
+    /// Call a download or upload off; what a download got so far stays, to
+    /// resume from. No more events come for it.
     pub fn cancel_fetch(&self, id: u64) {
         if let Some(task) = self.inner.fetches.lock().unwrap().remove(&id) {
             task.abort();
         }
     }
+}
+
+/// Names are looked up with public resolvers (Cloudflare, Google, Quad9, over
+/// UDP and DNS-over-HTTPS), never the network's own. Some networks answer for
+/// iroh's relays with a filter's address: the lookup "works", so iroh's usual
+/// fallback to public resolvers never runs, and then nothing gets through.
+fn public_dns() -> iroh::dns::DnsResolver {
+    // No system configuration, so the public "fallback" set is all there is.
+    iroh::dns::DnsResolver::builder().with_fallback_mode(iroh::dns::FallbackMode::Eager).build()
+}
+
+/// `s` as a JSON string, quotes and all.
+fn json_string(s: &str) -> String {
+    let mut out = String::from('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn part_path(dest: &Path) -> PathBuf {
@@ -215,7 +267,11 @@ impl Inner {
         let endpoint = self
             .endpoint
             .get_or_try_init(|| async {
-                iroh::Endpoint::builder(iroh::endpoint::presets::N0).secret_key(self.key.clone()).bind().await
+                iroh::Endpoint::builder(iroh::endpoint::presets::N0)
+                    .secret_key(self.key.clone())
+                    .dns_resolver(public_dns())
+                    .bind()
+                    .await
             })
             .await
             .map_err(|e| format!("Couldn't start networking: {e}"))?;
@@ -280,6 +336,44 @@ impl Inner {
         let _ = send.finish();
         connection.close(0u32.into(), b"bye");
         result
+    }
+
+    async fn send_file(&self, src: &Path, name: &str, progress: &(impl Fn(u64, u64) + Send + Sync)) -> Result<String, String> {
+        let connection = self.connection.lock().unwrap().clone().ok_or("Not connected to the Mac.")?;
+        let mut file = tokio::fs::File::open(src).await.map_err(|e| e.to_string())?;
+        let size = file.metadata().await.map_err(|e| e.to_string())?.len();
+        let (mut send, recv) = connection.open_bi().await.map_err(|e| e.to_string())?;
+        let request = format!(r#"{{"put":{},"size":{size}}}"#, json_string(name));
+        send.write_all(format!("{request}\n").as_bytes()).await.map_err(|e| e.to_string())?;
+        let mut sent = 0u64;
+        let mut said = Instant::now();
+        progress(0, size);
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let n = file.read(&mut buf).await.map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            send.write_all(&buf[..n]).await.map_err(|e| e.to_string())?;
+            sent += n as u64;
+            if said.elapsed() >= PROGRESS_EVERY {
+                said = Instant::now();
+                progress(sent, size);
+            }
+        }
+        send.finish().map_err(|e| e.to_string())?;
+        progress(sent, size);
+        let mut reader = BufReader::new(recv);
+        let mut line = String::new();
+        (&mut reader).take(64 * 1024).read_line(&mut line).await.map_err(|e| e.to_string())?;
+        let reply = line.trim_end().to_string();
+        if let Some(error) = reply.split(r#""error":""#).nth(1).and_then(|r| r.split('"').next()) {
+            return Err(error.to_string());
+        }
+        if !reply.contains(r#""ref":""#) {
+            return Err("The Mac didn't take the file.".into());
+        }
+        Ok(reply)
     }
 
     async fn download(&self, token: &str, thumb: bool, dest: &Path, progress: &(impl Fn(u64, u64) + Send + Sync)) -> Result<String, String> {
@@ -426,7 +520,23 @@ pub unsafe extern "C" fn chat_bridge_fetch(bridge: *const c_void, token: *const 
     })
 }
 
-/// Call a download off; no more events come for it. What it got is kept.
+/// Send the file at `src` to the Mac, named `name`. Events come to `callback`
+/// as a download's do: FETCH_PROGRESS "sent total", FETCH_DONE the Mac's reply
+/// (`{"ref": token}`), FETCH_FAILED why. 0 if arguments are bad. Call it off
+/// with chat_bridge_cancel_fetch.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chat_bridge_upload(bridge: *const c_void, src: *const c_char, name: *const c_char, ctx: *mut c_void, callback: Callback) -> u64 {
+    let (Some(src), Some(name)) = (unsafe { str_in(src) }, unsafe { str_in(name) }) else { return 0 };
+    let ctx = Ctx(ctx);
+    unsafe { as_bridge(bridge) }.upload(PathBuf::from(src), name, move |id, kind, text| {
+        let ctx = ctx;
+        if let Ok(text) = CString::new(text) {
+            callback(ctx.0, id, kind, text.as_ptr());
+        }
+    })
+}
+
+/// Call a download or upload off; no more events come for it. What a download got is kept.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chat_bridge_cancel_fetch(bridge: *const c_void, id: u64) {
     unsafe { as_bridge(bridge) }.cancel_fetch(id);
@@ -465,6 +575,11 @@ mod tests {
     #[test]
     fn pair_code_matches_the_mac() {
         assert_eq!(pair_code("mac", "phone", "secret"), "852198");
+    }
+
+    #[test]
+    fn names_are_escaped_for_json() {
+        assert_eq!(json_string("a \"b\"\\c\n"), r#""a \"b\"\\c\u000a""#);
     }
 
     #[test]
@@ -542,4 +657,20 @@ mod tests {
         assert_eq!(wait(EVENT_FETCH_FAILED), (EVENT_FETCH_FAILED, "Gone".to_string()));
         std::fs::remove_dir_all(&dir).ok();
     }
+}
+
+/// With `CHAT_BRIDGE_LOG` set to a path, iroh's logs (and ours) go there, for
+/// seeing why a device can't reach the Mac. Once per process.
+fn log_to_file() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let Some(path) = std::env::var_os("CHAT_BRIDGE_LOG") else { return };
+        let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(path) else { return };
+        let filter = std::env::var("CHAT_BRIDGE_LOG_FILTER").unwrap_or_else(|_| "info,iroh=debug,iroh_relay=debug,chat_bridge=debug".into());
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+            .with_writer(Mutex::new(file))
+            .with_ansi(false)
+            .try_init();
+    });
 }

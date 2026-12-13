@@ -1141,11 +1141,67 @@ impl Element for ComposerElement {
     }
 }
 
-/// A hovered chip's card, above it with its bottom-left at the chip's top-left.
+/// A hovered chip's card, above it with its bottom-left at the chip's top-left,
+/// or below it when there's no room above.
 pub fn chip_preview(chip: Bounds<Pixels>, card: Div) -> AnyElement {
-    deferred(anchored().position(chip.origin - point(px(0.), px(PREVIEW_GAP))).anchor(Corner::BottomLeft).snap_to_window_with_margin(px(8.)).child(card))
-        .with_priority(2)
-        .into_any_element()
+    deferred(ChipPreview { chip, card: card.into_any_element() }).with_priority(2).into_any_element()
+}
+
+/// The card a hovered chip shows, kept off the chip: it flips under the chip
+/// rather than sliding over it when the window's top is too near, and slides
+/// sideways only to stay in the window.
+struct ChipPreview {
+    /// The chip, in window coordinates.
+    chip: Bounds<Pixels>,
+    card: AnyElement,
+}
+
+impl IntoElement for ChipPreview {
+    type Element = Self;
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for ChipPreview {
+    type RequestLayoutState = LayoutId;
+    type PrepaintState = ();
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+    fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, LayoutId) {
+        let card = self.card.request_layout(window, cx);
+        let style = Style { position: Position::Absolute, display: Display::Flex, ..Style::default() };
+        (window.request_layout(style, [card], cx), card)
+    }
+    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, card: &mut LayoutId, window: &mut Window, cx: &mut App) {
+        let size = window.layout_bounds(*card).size;
+        let margin = px(8.);
+        let gap = px(PREVIEW_GAP);
+        let view = window.viewport_size();
+        let above = self.chip.top() - gap - size.height;
+        let below = self.chip.bottom() + gap;
+        // Above if it fits; else below if that fits; else whichever side has
+        // more room, held inside the window.
+        let y = if above >= margin {
+            above
+        } else if below + size.height <= view.height - margin {
+            below
+        } else if self.chip.top() > view.height - self.chip.bottom() {
+            above.max(margin)
+        } else {
+            below
+        };
+        let x = self.chip.left().min(view.width - margin - size.width).max(margin);
+        let offset = point(x, y) - bounds.origin;
+        window.with_element_offset(point(offset.x.round(), offset.y.round()), |window| self.card.prepaint(window, cx));
+    }
+    fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut LayoutId, _: &mut (), window: &mut Window, cx: &mut App) {
+        self.card.paint(window, cx);
+    }
 }
 
 /// A picture as a hovered chip shows it, shrunk to fit and never grown.

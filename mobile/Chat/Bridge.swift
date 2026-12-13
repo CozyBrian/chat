@@ -15,10 +15,11 @@ final class Bridge {
     /// The connection events are wanted for; anything from an older one is dropped.
     private var current: UInt64 = 0
 
-    /// What a download says: how far it got, then that it's done or why not.
+    /// What a download (or upload) says: how far it got, then that it's done,
+    /// with the Mac's header or reply, or why not.
     enum FetchEvent {
         case progress(received: Int64, total: Int64)
-        case done
+        case done(String)
         case failed(String)
     }
     /// Downloads under way, by id. Only touched on the main thread.
@@ -28,6 +29,12 @@ final class Bridge {
 
     /// With the saved key, or a fresh one (saved for next time).
     init() {
+        #if DEBUG
+        // iroh's own logs, for when a device can't reach the Mac: Documents/bridge.log.
+        if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+            setenv("CHAT_BRIDGE_LOG", docs.appendingPathComponent("bridge.log").path, 0)
+        }
+        #endif
         if let saved = Keychain.read(Keychain.phoneKey), let h = saved.withCString({ chat_bridge_new($0) }) {
             handle = h
         } else {
@@ -88,36 +95,52 @@ final class Bridge {
     func fetch(token: String, thumb: Bool, to dest: URL, onEvent: @escaping (FetchEvent) -> Void) -> UInt64 {
         let ctx = Unmanaged.passUnretained(self).toOpaque()
         let id = token.withCString { t in
-            dest.path.withCString { d in
-                chat_bridge_fetch(handle, t, thumb, d, ctx) { ctx, id, kind, text in
-                    guard let ctx, let text else { return }
-                    let message = String(cString: text)
-                    let bridge = Unmanaged<Bridge>.fromOpaque(ctx).takeUnretainedValue()
-                    let event: FetchEvent
-                    switch kind {
-                    case CHAT_EVENT_FETCH_PROGRESS:
-                        let parts = message.split(separator: " ").compactMap { Int64($0) }
-                        event = .progress(received: parts.first ?? 0, total: parts.last ?? 0)
-                    case CHAT_EVENT_FETCH_DONE: event = .done
-                    default: event = .failed(message)
-                    }
-                    DispatchQueue.main.async {
-                        guard let handler = bridge.fetches[id] else { return }
-                        if case .progress = event {} else { bridge.fetches[id] = nil }
-                        handler(event)
-                    }
-                }
-            }
+            dest.path.withCString { d in chat_bridge_fetch(handle, t, thumb, d, ctx, Bridge.fetchCallback) }
         }
+        return track(id, failure: "That isn't a file the Mac shared.", onEvent)
+    }
+
+    /// Send the file at `file` to the Mac as `name`; done carries the Mac's
+    /// reply, `{"ref": token}`. Call on the main thread; `onEvent` is called there too.
+    @discardableResult
+    func upload(file: URL, name: String, onEvent: @escaping (FetchEvent) -> Void) -> UInt64 {
+        let ctx = Unmanaged.passUnretained(self).toOpaque()
+        let id = file.path.withCString { f in
+            name.withCString { n in chat_bridge_upload(handle, f, n, ctx, Bridge.fetchCallback) }
+        }
+        return track(id, failure: "Couldn't send the file.", onEvent)
+    }
+
+    private func track(_ id: UInt64, failure: String, _ onEvent: @escaping (FetchEvent) -> Void) -> UInt64 {
         if id == 0 {
-            onEvent(.failed("That isn't a file the Mac shared."))
+            onEvent(.failed(failure))
         } else {
             fetches[id] = onEvent
         }
         return id
     }
 
-    /// Stop a download; what it got is kept to resume from.
+    /// Where the Rust side reports a transfer, on a background thread.
+    private static let fetchCallback: chat_bridge_callback = { ctx, id, kind, text in
+        guard let ctx, let text else { return }
+        let message = String(cString: text)
+        let bridge = Unmanaged<Bridge>.fromOpaque(ctx).takeUnretainedValue()
+        let event: FetchEvent
+        switch kind {
+        case CHAT_EVENT_FETCH_PROGRESS:
+            let parts = message.split(separator: " ").compactMap { Int64($0) }
+            event = .progress(received: parts.first ?? 0, total: parts.last ?? 0)
+        case CHAT_EVENT_FETCH_DONE: event = .done(message)
+        default: event = .failed(message)
+        }
+        DispatchQueue.main.async {
+            guard let handler = bridge.fetches[id] else { return }
+            if case .progress = event {} else { bridge.fetches[id] = nil }
+            handler(event)
+        }
+    }
+
+    /// Stop a download or upload; what a download got is kept to resume from.
     func cancelFetch(_ id: UInt64) {
         fetches[id] = nil
         chat_bridge_cancel_fetch(handle, id)

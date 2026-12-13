@@ -239,8 +239,21 @@ enum Out {
     Close,
 }
 
-/// The files each connection may fetch, by the token it was given for each.
-type Allowed = Arc<Mutex<HashMap<ConnId, HashMap<String, PathBuf>>>>;
+/// What each connection may do with files, once it's let in.
+#[derive(Default)]
+struct Access {
+    /// Let in by the workspace: only then may it send files.
+    admitted: bool,
+    /// The files it may fetch, by the token it was given for each.
+    files: HashMap<String, PathBuf>,
+    /// The files it sent, by the token it was given back for each.
+    uploads: HashMap<String, PathBuf>,
+}
+
+type Allowed = Arc<Mutex<HashMap<ConnId, Access>>>;
+
+/// The largest file a phone may send.
+const MAX_UPLOAD: u64 = 200 * 1024 * 1024;
 
 /// The running endpoint. Dropping it closes every connection.
 pub struct Server {
@@ -285,7 +298,24 @@ impl Server {
     }
     /// Let this connection fetch these files, by their tokens, from now on.
     pub fn allow(&self, conn: ConnId, files: impl IntoIterator<Item = (String, PathBuf)>) {
-        self.allowed.lock().unwrap().entry(conn).or_default().extend(files);
+        self.allowed.lock().unwrap().entry(conn).or_default().files.extend(files);
+    }
+    /// Let this connection send files from now on: it's been let in.
+    pub fn admit(&self, conn: ConnId) {
+        self.allowed.lock().unwrap().entry(conn).or_default().admitted = true;
+    }
+    /// For the workspace's tests: as if this connection had sent the file at
+    /// `path` and been given `token`. Whether it was let in to send it.
+    #[doc(hidden)]
+    pub fn uploaded_for_test(&self, conn: ConnId, token: &str, path: PathBuf) -> bool {
+        let mut allowed = self.allowed.lock().unwrap();
+        let access = allowed.entry(conn).or_default();
+        access.uploads.insert(token.to_string(), path);
+        access.admitted
+    }
+    /// Where a file this connection sent was kept, by the token it was given.
+    pub fn upload(&self, conn: ConnId, token: &str) -> Option<PathBuf> {
+        self.allowed.lock().unwrap().get(&conn)?.uploads.get(token).cloned()
     }
     pub fn close(&self, conn: ConnId) {
         if let Some(out) = self.outs.lock().unwrap().remove(&conn) {
@@ -389,7 +419,7 @@ async fn handle(
             }
         }
     });
-    // Every stream after the first asks for one file.
+    // Every stream after the first asks for one file, or sends one.
     let files = tokio::spawn({
         let connection = connection.clone();
         async move {
@@ -436,10 +466,16 @@ async fn handle(
     connection.close(0u32.into(), b"bye");
 }
 
-/// What a phone asks for on a file stream.
+/// What a phone asks for on a file stream: a file by its token (`get`), or
+/// to send one (`put`, its name, and its `size` in bytes, which follow).
 #[derive(Deserialize)]
 struct FileRequest {
+    #[serde(default)]
     get: String,
+    #[serde(default)]
+    put: Option<String>,
+    #[serde(default)]
+    size: u64,
     /// Where to start, to pick up a download that broke off.
     #[serde(default)]
     offset: u64,
@@ -472,7 +508,17 @@ async fn serve_file(
         send.write_all(refuse("Unknown request").as_bytes()).await?;
         return send.finish().map_err(std::io::Error::other);
     };
-    let path = allowed.lock().unwrap().get(&conn).and_then(|files| files.get(&request.get).cloned());
+    if let Some(name) = &request.put {
+        let reply = match receive_file(conn, name, request.size, &mut reader, allowed).await {
+            Ok(token) => format!("{}\n", serde_json::json!({"ref": token})),
+            Err(message) => refuse(&message),
+        };
+        send.write_all(reply.as_bytes()).await?;
+        send.finish().map_err(std::io::Error::other)?;
+        let _ = send.stopped().await;
+        return Ok(());
+    }
+    let path = allowed.lock().unwrap().get(&conn).and_then(|access| access.files.get(&request.get).cloned());
     let Some(path) = path else {
         send.write_all(refuse("That file isn't shared with this phone.").as_bytes()).await?;
         return send.finish().map_err(std::io::Error::other);
@@ -505,6 +551,68 @@ async fn serve_file(
     send.finish().map_err(std::io::Error::other)?;
     let _ = send.stopped().await;
     Ok(())
+}
+
+/// Take a file a phone sends: `size` bytes after the request line, kept by its
+/// contents (see `agent::upload_path`). The token it's known by from now on,
+/// or why not.
+async fn receive_file(conn: ConnId, name: &str, size: u64, reader: &mut BufReader<iroh::endpoint::RecvStream>, allowed: &Allowed) -> Result<String, String> {
+    use tokio::io::AsyncWriteExt;
+    if !allowed.lock().unwrap().get(&conn).is_some_and(|a| a.admitted) {
+        return Err("This phone isn't let in yet.".into());
+    }
+    if size > MAX_UPLOAD {
+        return Err(format!("Files up to {} MB can be sent.", MAX_UPLOAD / 1024 / 1024));
+    }
+    let staging = crate::agent::upload_path("staging", "file").with_file_name(format!("{conn}-{}.part", rand_suffix()));
+    let failed = |e: std::io::Error| e.to_string();
+    if let Some(dir) = staging.parent() {
+        tokio::fs::create_dir_all(dir).await.map_err(failed)?;
+    }
+    let mut file = tokio::fs::File::create(&staging).await.map_err(failed)?;
+    let mut hash = Sha256::new();
+    let mut got = 0u64;
+    let mut buf = vec![0u8; 256 * 1024];
+    let read = async {
+        loop {
+            let n = reader.read(&mut buf).await.map_err(failed)?;
+            if n == 0 {
+                break;
+            }
+            got += n as u64;
+            if got > size {
+                return Err("More came than was said.".to_string());
+            }
+            hash.update(&buf[..n]);
+            file.write_all(&buf[..n]).await.map_err(failed)?;
+        }
+        file.flush().await.map_err(failed)?;
+        if got != size {
+            return Err("The file broke off.".to_string());
+        }
+        Ok(())
+    };
+    let result = read.await;
+    drop(file);
+    if let Err(e) = result {
+        let _ = tokio::fs::remove_file(&staging).await;
+        return Err(e);
+    }
+    let token = hex::encode(&hash.finalize()[..16]);
+    let path = crate::agent::upload_path(&token, name);
+    if let Some(dir) = path.parent() {
+        tokio::fs::create_dir_all(dir).await.map_err(failed)?;
+    }
+    tokio::fs::rename(&staging, &path).await.map_err(failed)?;
+    if let Some(access) = allowed.lock().unwrap().get_mut(&conn) {
+        access.uploads.insert(token.clone(), path);
+    }
+    Ok(token)
+}
+
+/// A few random hex digits, so files sent at once don't share a staging name.
+fn rand_suffix() -> String {
+    format!("{:012x}", rand::random::<u64>() & 0xffff_ffff_ffff)
 }
 
 /// What kind of file this is, for the phone, by its extension.
