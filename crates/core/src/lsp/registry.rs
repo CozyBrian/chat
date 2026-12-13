@@ -59,6 +59,10 @@ impl ServerSpec {
             Self::new("sourcekit-lsp", "sourcekit-lsp", &[], &["swift"], &["Package.swift", "buildServer.json", "compile_commands.json"]),
             Self::new("terraform-ls", "terraform-ls", &["serve"], &["terraform", "terraform-vars"], &[]),
             Self::new("prisma-language-server", "prisma-language-server", &["--stdio"], &["prisma"], &["package.json"]),
+            Self::new("marksman", "marksman", &["server"], &["markdown"], &[".marksman.toml"]),
+            Self::new("astro-ls", "astro-ls", &["--stdio"], &["astro"], &["astro.config.mjs", "astro.config.ts", "astro.config.js", "package.json"]),
+            // Red Hat's XML server; SVG is XML to it.
+            Self::new("lemminx", "lemminx", &[], &["xml", "svg"], &[]),
         ]
     }
 
@@ -105,6 +109,10 @@ pub fn language_id(path: &Path) -> Option<&'static str> {
         // No default server: plain HCL (Packer, Nomad…) is left to one set in settings.
         "hcl" => "hcl",
         "prisma" => "prisma",
+        "md" | "markdown" | "mdown" | "mkd" => "markdown",
+        "astro" => "astro",
+        "svg" => "svg",
+        "xml" | "xsd" | "xsl" | "xslt" => "xml",
         _ => return None,
     })
 }
@@ -229,6 +237,10 @@ mod tests {
         assert_eq!(language_id(Path::new("/a/prod.tfvars")), Some("terraform-vars"));
         assert_eq!(language_id(Path::new("/a/schema.prisma")), Some("prisma"));
         assert_eq!(language_id(Path::new("/a/App.swift")), Some("swift"));
+        assert_eq!(language_id(Path::new("/a/README.md")), Some("markdown"));
+        assert_eq!(language_id(Path::new("/a/src/pages/index.astro")), Some("astro"));
+        assert_eq!(language_id(Path::new("/a/logo.SVG")), Some("svg"));
+        assert_eq!(language_id(Path::new("/a/pom.xml")), Some("xml"));
     }
 
     #[test]

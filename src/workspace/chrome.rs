@@ -482,6 +482,25 @@ impl Workspace {
         self.open_popover("diff-menu", position, Corner::TopLeft, 180., None, build, window, cx);
     }
 
+    /// A thread's right-click menu in the list.
+    fn thread_menu(&mut self, index: usize, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let project = self.project;
+        if self.projects.get(project).is_none_or(|p| p.threads.get(index).is_none()) {
+            return;
+        }
+        let Some(row) = self.row_id((project, index)) else { return };
+        let weak = cx.weak_entity();
+        let build: crate::menu::Builder = Rc::new(move |_: &App| {
+            let weak = weak.clone();
+            vec![crate::menu::Entry::Item(
+                crate::menu::Item::new("Open in new window").icon(IconName::ExternalLink).on_click(move |_, cx| {
+                    let _ = weak.update(cx, |s, cx| s.open_thread_window(row, cx));
+                }),
+            )]
+        });
+        self.open_popover("thread-menu", position, Corner::TopLeft, 180., None, build, window, cx);
+    }
+
     /// A tab's right-click menu. The tab is found by id when an item is picked,
     /// as its place in the strip may have changed since the menu opened.
     fn tab_menu(&mut self, id: usize, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
@@ -517,7 +536,7 @@ impl Workspace {
                 entries.push(open_with_item(&editors, path, false));
                 entries.extend(link_entries(&weak, path, None, position));
             }
-            if matches!(kind, TabKind::File(_)) {
+            if matches!(kind, TabKind::File(_) | TabKind::Thread(_)) {
                 entries.push(crate::menu::Entry::Item(
                     crate::menu::Item::new("Open in new window").icon(IconName::ExternalLink).on_click(act(Workspace::detach)),
                 ));
@@ -1130,6 +1149,7 @@ impl Workspace {
                         )
                     })
                     .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |s, e: &MouseDownEvent, window, cx| s.thread_menu(i, e.position, window, cx)))
                     .on_click(cx.listener(move |s, _, _, cx| s.select_thread(i, cx))),
             );
             let Some(hit) = hit else { continue };
@@ -1384,6 +1404,18 @@ impl Workspace {
                                 })),
                         )
                     })
+                    // A file's tab drags as the file: to another window, Finder, or any app.
+                    .when_some(match &t.kind {
+                        TabKind::File(path) => Some(path.clone()),
+                        _ => None,
+                    }, |s, path| {
+                        let weak = cx.weak_entity();
+                        s.on_drag(super::detached::Dragged, move |_, _, window, cx| {
+                            let tab = super::detached::PopTab::File(path.clone());
+                            let _ = weak.update(cx, |s, cx| s.start_native_drag(vec![path.clone()], Some((tab, None)), false, window, cx));
+                            cx.new(|_| super::detached::Dragged)
+                        })
+                    })
                     .on_mouse_down(MouseButton::Middle, cx.listener(move |s, _, _, cx| s.close(i, cx)))
                     .on_mouse_down(MouseButton::Right, cx.listener({
                         let id = t.id;
@@ -1401,9 +1433,13 @@ impl Workspace {
             }
         }
         row()
+            .id("tab-strip")
             .h(px(BAR))
             .flex_shrink_0()
             .bg(rgb(colors.chrome))
+            // Files let go here open in tabs, out of any window of their own.
+            .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(rgb(colors.blue_tint)))
+            .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| s.drop_on_strip(paths.paths(), cx)))
             .children(fixed_tabs)
             .child(div().min_w_0().h(px(BAR)).child(tabs))
             .child(div().flex_1().h_full().border_b_1().border_color(rgb(colors.border)))

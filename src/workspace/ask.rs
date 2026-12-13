@@ -173,7 +173,8 @@ impl Workspace {
     pub(super) fn prepare_ask_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The thread in the chat, and those open in tabs beside it.
         let mut shown: Vec<usize> = self.current_thread().map(|t| t.id).into_iter().collect();
-        shown.extend(self.child_inputs.keys().filter_map(|&row| self.thread_by_row_anywhere(row)).map(|(p, i)| self.projects[p].threads[i].id));
+        let rows: Vec<i64> = self.child_inputs.keys().copied().chain(self.popout_threads().map(|(row, _)| row)).collect();
+        shown.extend(rows.into_iter().filter_map(|row| self.thread_by_row_anywhere(row)).map(|(p, i)| self.projects[p].threads[i].id));
         for id in shown {
             self.prepare_ask_inputs_for(id, window, cx);
         }

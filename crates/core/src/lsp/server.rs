@@ -239,6 +239,12 @@ pub fn initialize_params(spec: &ServerSpec, root: &Path) -> InitializeParams {
                 ..Default::default()
             }),
             window: Some(WindowClientCapabilities { work_done_progress: Some(true), ..Default::default() }),
+            // Said outright: lemminx (XML, SVG) fails every request when the
+            // workspace's commands aren't, rather than taking them as unsupported.
+            workspace: Some(lsp_types::WorkspaceClientCapabilities {
+                execute_command: Some(lsp_types::DynamicRegistrationClientCapabilities { dynamic_registration: Some(false) }),
+                ..Default::default()
+            }),
             text_document: Some(TextDocumentClientCapabilities {
                 synchronization: Some(TextDocumentSyncClientCapabilities { dynamic_registration: Some(false), ..Default::default() }),
                 definition: Some(GotoCapability { dynamic_registration: Some(false), link_support: Some(true) }),

@@ -1,7 +1,7 @@
 //! Installing language servers on first use, into Chat's own folder, as Zed
 //! does: nothing global is touched. npm servers go into a private prefix with
-//! the user's own npm; rust-analyzer is its release binary; gopls is built
-//! with `go install` into a private GOBIN. A server already on PATH is
+//! the user's own npm; rust-analyzer, marksman and lemminx are their release
+//! binaries; gopls is built with `go install` into a private GOBIN. A server already on PATH is
 //! always preferred over one installed here.
 use super::{ServerSpec, registry};
 use std::{
@@ -17,7 +17,7 @@ pub enum Installer {
     /// `packages` into a prefix named `dir`; the server is `bin` in its `.bin`.
     /// Several servers can share one package (JSON, CSS and HTML do).
     Npm { dir: &'static str, packages: &'static [&'static str], bin: &'static str },
-    /// The release binary, gzipped, for this machine.
+    /// The release binary for this machine, packed as [`release_url`] says.
     Release { dir: &'static str, bin: &'static str },
     /// `go install module` with a private GOBIN.
     Go { dir: &'static str, module: &'static str, bin: &'static str },
@@ -76,39 +76,79 @@ pub fn installer(spec: &ServerSpec) -> Option<Installer> {
         // HashiCorp's releases are versioned zips with no `latest` link; Go builds it as it does gopls.
         "terraform-ls" => Installer::Go { dir: "terraform-ls", module: "github.com/hashicorp/terraform-ls@latest", bin: "terraform-ls" },
         "prisma-language-server" => Installer::Npm { dir: "prisma-language-server", packages: &["@prisma/language-server"], bin: "prisma-language-server" },
+        // Astro's server drives TypeScript's library, which TypeScript 7 no longer ships.
+        "astro-ls" => Installer::Npm { dir: ASTRO, packages: &["@astrojs/language-server", "typescript@6"], bin: "astro-ls" },
+        "marksman" if release_url("marksman").is_some() => Installer::Release { dir: "marksman", bin: "marksman" },
+        "lemminx" if release_url("lemminx").is_some() => Installer::Release { dir: "lemminx", bin: "lemminx" },
         _ => return None,
     })
 }
 
-/// The latest release of a binary server for this machine.
-fn release_url(name: &str) -> Option<String> {
-    let arch = match std::env::consts::ARCH {
-        "aarch64" => "aarch64",
-        "x86_64" => "x86_64",
-        _ => return None,
-    };
-    let target = match std::env::consts::OS {
-        "macos" => "apple-darwin",
-        "linux" => "unknown-linux-gnu",
-        _ => return None,
-    };
+/// How a release binary comes packed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Packed {
+    Gzip,
+    /// A zip holding the binary alone.
+    Zip,
+    Bare,
+}
+
+/// The latest release of a binary server for this machine, and how it's packed.
+fn release_url(name: &str) -> Option<(String, Packed)> {
+    let (arch, os) = (std::env::consts::ARCH, std::env::consts::OS);
+    if !matches!(arch, "aarch64" | "x86_64") || !matches!(os, "macos" | "linux") {
+        return None;
+    }
     match name {
-        "rust-analyzer" => Some(format!("https://github.com/rust-lang/rust-analyzer/releases/latest/download/rust-analyzer-{arch}-{target}.gz")),
+        "rust-analyzer" => {
+            let target = if os == "macos" { "apple-darwin" } else { "unknown-linux-gnu" };
+            Some((format!("https://github.com/rust-lang/rust-analyzer/releases/latest/download/rust-analyzer-{arch}-{target}.gz"), Packed::Gzip))
+        }
+        "marksman" => {
+            // One universal binary for macOS.
+            let file = match (os, arch) {
+                ("macos", _) => "marksman-macos",
+                (_, "aarch64") => "marksman-linux-arm64",
+                _ => "marksman-linux-x64",
+            };
+            Some((format!("https://github.com/artempyanykh/marksman/releases/latest/download/{file}"), Packed::Bare))
+        }
+        "lemminx" => {
+            let os = if os == "macos" { "osx" } else { "linux" };
+            let arch = if arch == "aarch64" { "aarch_64" } else { "x86_64" };
+            Some((format!("https://github.com/redhat-developer/vscode-xml/releases/latest/download/lemminx-{os}-{arch}.zip"), Packed::Zip))
+        }
         _ => None,
     }
 }
 
 const TS: &str = "typescript-language-server";
+const ASTRO: &str = "astro-ls";
 
 /// The TypeScript a TypeScript server should use: the project's own (in its
 /// `node_modules`, or one above it, as in a monorepo), so the editor matches the
 /// build; else the one Chat installs beside the server.
 pub fn tsdk(root: &Path) -> Option<PathBuf> {
+    tsdk_beside(root, TS)
+}
+
+/// The TypeScript for a server that needs one: the project's, else the one
+/// installed beside the server in its folder `dir`.
+fn tsdk_beside(root: &Path, dir: &str) -> Option<PathBuf> {
     let lib = |dir: &Path| {
         let lib = dir.join("node_modules/typescript/lib");
         lib.join("tsserver.js").is_file().then_some(lib)
     };
-    root.ancestors().find_map(lib).or_else(|| lib(&servers_dir()?.join(TS)))
+    root.ancestors().find_map(lib).or_else(|| lib(&servers_dir()?.join(dir)))
+}
+
+/// The servers that can't start without a TypeScript to use.
+fn needs_typescript(spec: &ServerSpec) -> Option<&'static str> {
+    match spec.name.as_str() {
+        TS => Some(TS),
+        ASTRO => Some(ASTRO),
+        _ => None,
+    }
 }
 
 /// Whether the project brings its own TypeScript.
@@ -120,7 +160,7 @@ pub fn project_tsdk(root: &Path) -> bool {
 /// is nowhere, or, for TypeScript, there's no TypeScript for it to use. A
 /// TypeScript server installed on its own refuses to start without one.
 pub fn needs_install(spec: &ServerSpec, root: &Path, path: Option<&str>) -> bool {
-    locate(spec, path).is_none() || (spec.name == TS && tsdk(root).is_none())
+    locate(spec, path).is_none() || needs_typescript(spec).is_some_and(|dir| tsdk_beside(root, dir).is_none())
 }
 
 /// Options to start a server with, beyond its own: where TypeScript is, when
@@ -131,6 +171,14 @@ pub fn options(spec: &ServerSpec, root: &Path) -> Option<serde_json::Value> {
         let all = options.get_or_insert_with(|| serde_json::json!({}));
         if let Some(map) = all.as_object_mut() {
             map.insert("tsserver".into(), serde_json::json!({ "path": lib }));
+        }
+    }
+    // Astro's server won't start without being told where TypeScript is,
+    // the project's or its own. A path of the user's stays.
+    if spec.name == ASTRO && let Some(lib) = tsdk_beside(root, ASTRO) {
+        let all = options.get_or_insert_with(|| serde_json::json!({}));
+        if let Some(ts) = all.as_object_mut().and_then(|m| m.entry("typescript").or_insert_with(|| serde_json::json!({})).as_object_mut()) {
+            ts.entry("tsdk").or_insert_with(|| lib.to_string_lossy().into_owned().into());
         }
     }
     // rust-analyzer's symbol search finds only types unless told otherwise;
@@ -195,8 +243,8 @@ fn package_spec(package: &str, latest: bool) -> String {
     if latest && !pinned { format!("{package}@latest") } else { package.to_string() }
 }
 
-fn dir_has_typescript(root: &Path) -> bool {
-    root.join(TS).join("node_modules/typescript/lib/tsserver.js").is_file()
+fn dir_has_typescript(root: &Path, dir: &str) -> bool {
+    root.join(dir).join("node_modules/typescript/lib/tsserver.js").is_file()
 }
 
 fn runnable(path: &Path) -> bool {
@@ -256,7 +304,7 @@ pub fn install(spec: &ServerSpec, path: Option<&str>, latest: bool) -> Outcome {
         let bin = how.bin_in(&root);
         // Another server sharing the package may have just installed it. A
         // TypeScript server is only whole with TypeScript beside it.
-        let whole = runnable(&bin) && (spec.name != TS || dir_has_typescript(&root));
+        let whole = runnable(&bin) && needs_typescript(spec).is_none_or(|dir| dir_has_typescript(&root, dir));
         if !latest && whole {
             output.push(format!("already installed at {}", bin.display()));
             return Ok(bin);
@@ -271,12 +319,17 @@ pub fn install(spec: &ServerSpec, path: Option<&str>, latest: bool) -> Outcome {
                 cmd
             }
             Installer::Release { bin: name, .. } => {
-                let url = release_url(name).ok_or("no release for this machine")?;
+                let (url, packed) = release_url(name).ok_or("no release for this machine")?;
                 // Downloaded whole, then moved into place, so a broken download
                 // never leaves a half-written server behind.
+                let fetch = match packed {
+                    Packed::Gzip => r#"curl -fsSL --retry 2 "$1" | gunzip > "$2.part""#,
+                    Packed::Bare => r#"curl -fsSL --retry 2 -o "$2.part" "$1""#,
+                    Packed::Zip => r#"curl -fsSL --retry 2 -o "$2.zip" "$1" && unzip -p "$2.zip" > "$2.part"; ok=$?; rm -f "$2.zip"; [ $ok -eq 0 ]"#,
+                };
+                let script = format!(r#"{fetch} && chmod 755 "$2.part" && mv -f "$2.part" "$2""#);
                 let mut cmd = Command::new("/bin/sh");
-                cmd.args(["-c", r#"curl -fsSL --retry 2 "$1" | gunzip > "$2.part" && chmod 755 "$2.part" && mv -f "$2.part" "$2""#, "sh", &url])
-                    .arg(&bin);
+                cmd.args(["-c", &script, "sh", &url]).arg(&bin);
                 output.push(format!("downloading {url}"));
                 cmd
             }
@@ -299,7 +352,7 @@ pub fn install(spec: &ServerSpec, path: Option<&str>, latest: bool) -> Outcome {
         // Checked as it will be used, so a package that installs but can't
         // serve (a TypeScript without `tsserver`) fails here, once, rather
         // than being installed again and again.
-        if spec.name == TS && !dir_has_typescript(&root) {
+        if let Some(dir) = needs_typescript(spec) && !dir_has_typescript(&root, dir) {
             return Err("TypeScript installed, but without the tsserver this server needs".into());
         }
         if !runnable(&bin) {
@@ -333,6 +386,9 @@ mod tests {
         assert!(installer(&spec("sourcekit-lsp")).is_none());
         assert!(matches!(installer(&spec("terraform-ls")), Some(Installer::Go { .. })));
         assert!(matches!(installer(&spec("prisma-language-server")), Some(Installer::Npm { .. })));
+        assert!(matches!(installer(&spec("astro-ls")), Some(Installer::Npm { packages, .. }) if packages.contains(&"typescript@6")));
+        assert!(matches!(installer(&spec("marksman")), Some(Installer::Release { .. })));
+        assert!(matches!(installer(&spec("lemminx")), Some(Installer::Release { .. })));
         // A server pointed at another command is the user's own.
         let mut own = spec("typescript-language-server");
         own.command = "/opt/tsls".into();
@@ -347,6 +403,8 @@ mod tests {
             Path::new("/x/vscode-langservers-extracted/node_modules/.bin/vscode-css-language-server")
         );
         assert_eq!(installer(&spec("gopls")).unwrap().bin_in(root), Path::new("/x/gopls/bin/gopls"));
+        assert_eq!(installer(&spec("astro-ls")).unwrap().bin_in(root), Path::new("/x/astro-ls/node_modules/.bin/astro-ls"));
+        assert_eq!(installer(&spec("lemminx")).unwrap().bin_in(root), Path::new("/x/lemminx/lemminx"));
     }
 
     #[test]
@@ -374,6 +432,9 @@ mod tests {
         // With its own, the server is left to find it: no path is forced on it.
         let ts = spec(TS);
         assert!(options(&ts, &app).is_none());
+        // Astro's server is always told, as it can't find it itself.
+        let astro = options(&spec(ASTRO), &app).unwrap();
+        assert_eq!(astro["typescript"]["tsdk"], base.join("node_modules/typescript/lib").to_string_lossy().as_ref());
         std::fs::remove_dir_all(&base).unwrap();
     }
 

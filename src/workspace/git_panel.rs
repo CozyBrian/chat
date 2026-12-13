@@ -425,7 +425,13 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(60)).await;
-                if this.update(cx, |s, cx| s.fetch_quietly(cx)).is_err() {
+                if this
+                    .update(cx, |s, cx| {
+                        s.fetch_quietly(cx);
+                        s.check_for_update(cx);
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -565,6 +571,8 @@ impl Workspace {
                     s.refresh_git(cx);
                 }
                 s.fetch_quietly(cx);
+                // A commit or pull in Chat's own repository is a build to install.
+                s.check_for_update(cx);
                 cx.notify();
             });
         })

@@ -938,31 +938,207 @@ fn detaches_a_file_into_its_own_window(cx: &mut TestAppContext) {
     let tab = d.read(|s| s.tabs.iter().position(|t| t.kind == TabKind::File(file.clone()))).expect("a tab for the file");
 
     d.act(move |s, cx| s.detach(tab, cx));
+    d.settle();
     assert!(d.read(|s| !s.tabs.iter().any(|t| t.kind == TabKind::File(file.clone()))), "the tab left the strip");
-    assert!(d.read(|s| s.detached.contains_key(&file) && matches!(s.files.get(&file), Some(Ok(_)))), "the file is still open, in its window");
-    let window = d.read(|s| s.detached[&file]).expect("its window is open");
+    assert!(d.read(|s| s.in_popout(&file) && matches!(s.files.get(&file), Some(Ok(_)))), "the file is still open, in its window");
+    let window = d.read(|s| s.popouts[0].window).expect("its window is open");
     assert_eq!(d.cx.update(|_, cx| cx.windows().len()), 2);
 
     // Opening it again brings its window forward rather than adding a tab.
     let again = file.clone();
     d.act(move |s, cx| s.open(TabKind::File(again), cx));
     assert!(d.read(|s| !s.tabs.iter().any(|t| t.kind == TabKind::File(file.clone()))));
-    d.act(|s, cx| s.open_detached(s.detached.keys().next().unwrap().clone(), cx));
+    let again = file.clone();
+    d.act(move |s, cx| s.open_detached(again, cx));
+    d.settle();
     assert_eq!(d.cx.update(|_, cx| cx.windows().len()), 2, "one window per file");
 
     // Back to a tab: the window closes, the file stays open in the tab.
     let back = file.clone();
     d.act(move |s, cx| s.attach(back, cx));
+    d.settle();
     assert_eq!(d.cx.update(|_, cx| cx.windows().len()), 1);
     assert!(d.read(|s| s.tabs.iter().any(|t| t.kind == TabKind::File(file.clone())) && s.files.contains_key(&file)));
 
     // Closing a detached window lets the file go.
     let tab = d.read(|s| s.tabs.iter().position(|t| t.kind == TabKind::File(file.clone()))).unwrap();
     d.act(move |s, cx| s.detach(tab, cx));
-    let window = d.read(|s| s.detached.get(&file).copied().flatten()).filter(|w| *w != window).expect("a new window");
+    d.settle();
+    let window = d.read(|s| s.popouts.first().and_then(|p| p.window)).filter(|w| *w != window).expect("a new window");
     d.cx.update(|_, cx| window.update(cx, |_, window, _| window.remove_window()).unwrap());
     d.settle();
-    assert!(d.read(|s| s.detached.is_empty() && !s.files.contains_key(&file)), "nothing holds the file anymore");
+    assert!(d.read(|s| s.popouts.is_empty() && !s.files.contains_key(&file)), "nothing holds the file anymore");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// A window of its own holds several tabs: files from the main window and
+/// from Finder, and threads. Tabs move between windows, and a window closes
+/// with its last tab.
+#[gpui::test]
+fn popout_windows_hold_tabs(cx: &mut TestAppContext) {
+    use super::detached::PopTab;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let (util, main) = (project.join("src/util.rs"), project.join("src/main.rs"));
+    let windows = |d: &mut Driver| d.cx.update(|_, cx| cx.windows().len());
+
+    let first = util.clone();
+    d.act(move |s, cx| s.open_detached(first, cx));
+    d.settle();
+    let id = d.read(|s| s.popouts[0].id);
+
+    // Dropped from Finder: a tab in the same window. Folders are passed over.
+    let dropped = vec![main.clone(), project.join("src")];
+    d.act(move |s, cx| s.drop_paths(id, &dropped, cx));
+    d.settle();
+    assert_eq!(windows(&mut d), 2, "no new window");
+    assert_eq!(d.read(|s| s.popouts[0].tabs.clone()), vec![PopTab::File(util.clone()), PopTab::File(main.clone())]);
+    assert_eq!(d.read(|s| s.popouts[0].active), 1, "the dropped file shows");
+
+    // A main-window tab dropped on the window lands in it, and leaves the strip.
+    let opened = project.join("Cargo.toml");
+    std::fs::write(&opened, "[package]\n").unwrap();
+    let tab = opened.clone();
+    d.act(move |s, cx| s.open(TabKind::File(tab), cx));
+    let dropped = vec![opened.clone()];
+    d.act(move |s, cx| s.drop_paths(id, &dropped, cx));
+    d.settle();
+    assert_eq!(d.read(|s| s.popouts[0].tabs.len()), 3);
+    assert!(d.read(|s| !s.tabs.iter().any(|t| t.kind == TabKind::File(opened.clone()))), "moved, not copied");
+
+    // A thread joins as a tab, and shows its transcript and composer.
+    let mut thread = None;
+    d.act(|s, _| thread = s.fresh_thread(s.project));
+    let thread = thread.expect("a saved id");
+    d.act(move |s, cx| s.show_tab(PopTab::Thread(thread), Some(id), None, cx));
+    d.settle();
+    assert_eq!(d.read(|s| s.popouts[0].tabs.last().cloned()), Some(PopTab::Thread(thread)));
+    assert!(d.read(|s| s.popouts[0].inputs.contains_key(&thread)), "its composer, made in its window");
+
+    // A file's tab dragged out and let go where nothing takes it: a window of its own.
+    let drag = |path: &PathBuf, from: usize| super::detached::NativeDrag {
+        paths: vec![path.clone()],
+        tab: Some((PopTab::File(path.clone()), Some(from))),
+        from_files: false,
+    };
+    let torn = drag(&main, id);
+    d.act(move |s, cx| {
+        s.native_drag = Some(torn);
+        s.native_drag_ended(false, (200., 200.), cx);
+    });
+    d.settle();
+    assert_eq!(windows(&mut d), 3);
+    assert_eq!(d.read(|s| s.popout_with(&PopTab::File(main.clone()))), d.read(|s| Some(s.popouts[1].id)));
+    let other = d.read(|s| s.popouts[1].id);
+
+    // Taken by Finder or an app: a copy went there, and the tab stays.
+    let taken = drag(&util, id);
+    d.act(move |s, cx| {
+        s.native_drag = Some(taken);
+        s.native_drag_ended(true, (0., 0.), cx);
+    });
+    d.settle();
+    assert_eq!(d.read(|s| s.popout_with(&PopTab::File(util.clone()))), Some(id));
+
+    // Its window's only tab, let go over nothing again: it stays put.
+    let alone = drag(&main, other);
+    d.act(move |s, cx| {
+        s.native_drag = Some(alone);
+        s.native_drag_ended(false, (0., 0.), cx);
+    });
+    d.settle();
+    assert_eq!(windows(&mut d), 3);
+
+    // Let go on the main window's tab strip: back in a tab, and its window closes.
+    let back = vec![main.clone()];
+    d.act(move |s, cx| s.drop_on_strip(&back, cx));
+    d.settle();
+    assert_eq!(windows(&mut d), 2);
+    assert!(d.read(|s| s.tabs.iter().any(|t| t.kind == TabKind::File(main.clone()))));
+    let tab = d.read(|s| s.tabs.iter().position(|t| t.kind == TabKind::File(main.clone()))).unwrap();
+    d.act(move |s, cx| s.close(tab, cx));
+
+    // Closing tabs one by one: the window goes with the last, and the files with it.
+    for _ in 0..3 {
+        let here = d.read(|s| s.popouts[0].window.unwrap());
+        d.act(move |s, cx| s.close_popout_tab(id, 0, here, cx));
+        d.settle();
+    }
+    assert_eq!(windows(&mut d), 1);
+    assert!(d.read(|s| s.popouts.is_empty() && !s.files.contains_key(&util) && !s.files.contains_key(&main)));
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// A row of the Files page dragged the way macOS drags files comes back to
+/// the page as a drop from Finder would; let go on a folder there, it moves
+/// rather than copies. A drop from Finder itself still copies.
+#[gpui::test]
+fn files_dragged_within_the_page_move(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let (file, into) = (project.join("src/util.rs"), project.join("docs"));
+    std::fs::create_dir_all(&into).unwrap();
+    let ws = d.ws.clone();
+    let dragged = vec![file.clone()];
+    let (paths, dir) = (dragged.clone(), into.clone());
+    d.cx.update(|window, cx| {
+        ws.update(cx, |s, cx| {
+            s.native_drag = Some(super::detached::NativeDrag { paths: dragged, tab: None, from_files: true });
+            s.drop_files(paths, dir, window, cx);
+        })
+    });
+    d.settle();
+    assert!(!file.exists() && into.join("util.rs").exists(), "moved, not copied");
+
+    // From elsewhere: copied in, the original left where it was.
+    let outside = project.parent().unwrap().join("notes.txt");
+    std::fs::write(&outside, "hi").unwrap();
+    let (paths, dir) = (vec![outside.clone()], into.clone());
+    d.cx.update(|window, cx| {
+        ws.update(cx, |s, cx| {
+            s.native_drag = None;
+            s.drop_files(paths, dir, window, cx);
+        })
+    });
+    d.settle();
+    assert!(outside.exists() && into.join("notes.txt").exists(), "copied");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// ⌘ ⇧ N opens a window on a new thread, which ⌘ N in the main window
+/// doesn't take over; what's typed there goes to that thread.
+#[gpui::test]
+fn new_window_holds_a_new_thread(cx: &mut TestAppContext) {
+    use super::detached::PopTab;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let ws = d.ws.clone();
+    d.cx.update(|window, cx| ws.update(cx, |s, cx| s.new_window(&crate::NewWindow, window, cx)));
+    d.settle();
+    assert_eq!(d.cx.update(|_, cx| cx.windows().len()), 2);
+    let Some(PopTab::Thread(row)) = d.read(|s| s.popouts[0].tabs.first().cloned()) else { panic!("a thread tab") };
+    assert!(d.read(|s| s.current_thread().and_then(|t| t.stored) != Some(row)), "the main window's chat stays where it was");
+    d.cx.update(|window, cx| ws.update(cx, |s, cx| s.new_thread(&crate::NewThread, window, cx)));
+    assert!(d.read(|s| s.current_thread().and_then(|t| t.stored) != Some(row)), "a blank thread in a window isn't taken for ⌘ N");
+
+    // Typed in its window, sent to its thread.
+    let input = d.read(|s| s.popouts[0].inputs.get(&row).cloned()).expect("its composer");
+    d.cx.update(|window, cx| {
+        input.update(cx, |i, cx| i.set_value("hello there", window, cx));
+        ws.update(cx, |s, cx| s.submit_thread_input(row, input.clone(), window, cx));
+    });
+    d.settle();
+    let sent = d.read(|s| {
+        let (p, i) = s.thread_by_row_anywhere(row).unwrap();
+        s.projects[p].threads[i].blocks.iter().any(|b| matches!(b, crate::model::Block::User(m) if m.text.as_ref() == "hello there"))
+    });
+    assert!(sent, "the message went to the window's thread");
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
@@ -4697,3 +4873,44 @@ fn a_message_from_another_thread_resumes_paused_hand_offs(cx: &mut TestAppContex
     assert_eq!(task_of(&mut d, paused).status, TaskStatus::Running);
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
+
+/// Markdown and SVG files can show as source, drawn, or both side by side,
+/// picked from the file's header; other files have no such choice.
+#[gpui::test]
+fn draws_markdown_and_svg_beside_their_source(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let notes = project.join("NOTES.md");
+    std::fs::write(&notes, "# Notes\n\nSome *words*.\n").unwrap();
+    let logo = project.join("logo.svg");
+    std::fs::write(&logo, r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40" fill="red"/></svg>"#).unwrap();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let main_rs = project.join("src/main.rs");
+    d.act(|s, cx| s.open(TabKind::File(main_rs.clone()), cx));
+    d.settle();
+    assert!(d.cx.debug_bounds("preview-split").is_none(), "Rust has nothing to draw");
+
+    for file in [notes, logo] {
+        d.act(|s, cx| s.open(TabKind::File(file.clone()), cx));
+        d.settle();
+        assert_eq!(d.read(|s| s.previews.get(&file).copied()), None, "source first");
+
+        let split = d.cx.debug_bounds("preview-split").expect("the header offers a split");
+        d.cx.simulate_click(split.center(), Modifiers::none());
+        d.settle();
+        let (editor, drawn) = (d.cx.debug_bounds("file-editor").unwrap(), d.cx.debug_bounds("file-rendered").unwrap());
+        assert!(editor.right() <= drawn.left(), "source left of the drawing: {editor:?} {drawn:?}");
+
+        let rendered = d.cx.debug_bounds("preview-rendered").unwrap();
+        d.cx.simulate_click(rendered.center(), Modifiers::none());
+        d.settle();
+        let mode = d.read(|s| s.previews.get(&file).copied());
+        assert_eq!(mode, Some(super::editing::Preview::Rendered));
+        // A gone element's bounds linger, so judge by the drawing taking the whole pane.
+        let whole = d.cx.debug_bounds("file-rendered").unwrap();
+        assert_eq!(whole.left(), editor.left(), "{file:?} shows only drawn");
+        assert!(whole.size.width > editor.size.width + drawn.size.width);
+    }
+}
+

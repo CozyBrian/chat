@@ -1117,6 +1117,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-web-kit",
  "qrcode",
+ "resvg",
  "rusqlite",
  "serde",
  "serde_json",

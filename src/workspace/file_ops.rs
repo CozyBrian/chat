@@ -5,9 +5,8 @@
 //! servers take up the new path. What's open on a trashed file closes.
 use super::ui::*;
 use super::*;
-use gpui_component::IconName;
 
-/// A row of the Files page being dragged to another folder.
+/// A row of the Files page being dragged: to another folder, a window, Finder, or any app.
 #[derive(Clone)]
 pub(super) struct DraggedFile {
     pub path: PathBuf,
@@ -15,30 +14,6 @@ pub(super) struct DraggedFile {
     pub dir: bool,
 }
 
-impl Render for DraggedFile {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = palette(cx);
-        row()
-            .h(px(26.))
-            .px_2()
-            .gap(px(6.))
-            .rounded(px(6.))
-            .bg(rgb(colors.popover))
-            .border_1()
-            .border_color(rgb(colors.popover_border))
-            .shadow_md()
-            .opacity(0.9)
-            .text_size(px(crate::theme::scaled_ui(13.)))
-            .text_color(rgb(colors.text))
-            .child(if self.dir {
-                icon(IconName::Folder).text_color(rgb(colors.muted))
-            } else {
-                let (glyph, tint) = super::file_kind::file_kind(&self.path);
-                icon(gpui_component::Icon::empty().path(glyph)).text_color(rgb(tint.color(colors)))
-            })
-            .child(self.name.clone())
-    }
-}
 
 /// To the Trash; tests delete outright rather than fill the real one.
 fn trash(path: &Path) -> Result<(), String> {
@@ -80,14 +55,12 @@ impl Workspace {
         }
         // Dropped before anything closes: closing would save them, and write the file back.
         self.edits.retain(|p, _| !p.starts_with(path));
-        let windows: Vec<PathBuf> = self.detached.keys().filter(|p| p.starts_with(path)).cloned().collect();
-        for file in windows {
-            if let Some(Some(window)) = self.detached.remove(&file) {
-                cx.defer(move |cx| {
-                    let _ = window.update(cx, |_, window, _| window.remove_window());
-                });
-            }
-            self.forget_file(&file, cx);
+        let held: Vec<(usize, PathBuf)> = self.popouts.iter().flat_map(|w| w.tabs.iter().filter_map(|t| match t {
+            super::detached::PopTab::File(p) if p.starts_with(path) => Some((w.id, p.clone())),
+            _ => None,
+        })).collect();
+        for (window, file) in held {
+            self.take_from_popout(window, &super::detached::PopTab::File(file), true, cx);
         }
         for i in (0..self.tabs.len()).rev() {
             if matches!(&self.tabs[i].kind, TabKind::File(p) if p.starts_with(path)) {
@@ -257,7 +230,10 @@ impl Workspace {
         }
         let point = window.mouse_position();
         // Files in windows of their own come back to tabs, which can follow.
-        let windows: Vec<PathBuf> = self.detached.keys().filter(|p| p.starts_with(&source)).cloned().collect();
+        let windows: Vec<PathBuf> = self.popouts.iter().flat_map(|w| &w.tabs).filter_map(|t| match t {
+            super::detached::PopTab::File(p) if p.starts_with(&source) => Some(p.clone()),
+            _ => None,
+        }).collect();
         let showing = self.tabs.get(self.active).map(|t| t.id);
         for path in windows {
             self.attach(path, cx);

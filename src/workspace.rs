@@ -83,6 +83,7 @@ actions!(
         ToggleThreads,
         ToggleSide,
         NewThread,
+        NewWindow,
         AddProject,
         CloseTab,
         NextTab,
@@ -296,6 +297,8 @@ pub struct Workspace {
     avatars: history::Avatars,
     /// File views show who last changed the cursor's line.
     show_blame: bool,
+    /// How each Markdown or SVG file shows: its source, drawn, or both.
+    previews: HashMap<PathBuf, editing::Preview>,
     /// Lines a link jumped to, lit briefly so the eye finds them.
     flash: Option<Flash>,
     /// The project's shells, by the folder each started in.
@@ -389,6 +392,9 @@ pub struct Workspace {
     /// of it is being installed, and whether one is installed and waiting on
     /// running turns to restart into.
     own_repo: Option<PathBuf>,
+    /// How far that repository has moved past this build, and whether that's being worked out.
+    update: self_update::Update,
+    update_checking: bool,
     installing: bool,
     restart_pending: bool,
     prefs_open: bool,
@@ -567,9 +573,11 @@ pub struct Workspace {
     edits: HashMap<PathBuf, editing::Edit>,
     /// The file line under the pointer, whose gutter shows its `+`.
     code_hover: Option<(PathBuf, usize)>,
-    /// Files open in windows of their own, out of the tab strip; `None`
-    /// while the window is still opening.
-    detached: HashMap<PathBuf, Option<AnyWindowHandle>>,
+    /// Windows of their own, out of the main one, each with tabs of files and threads.
+    popouts: Vec<detached::Popout>,
+    next_popout: usize,
+    /// Files on the pointer in a drag macOS runs, out to anywhere.
+    native_drag: Option<detached::NativeDrag>,
     /// The window the open popover belongs to, and the one the pointer was
     /// last in: overlays draw there, as a detached file shares this state.
     popup_window: Option<AnyWindowHandle>,
@@ -603,6 +611,7 @@ impl Workspace {
         })
         .detach();
         cx.observe(&composer, |_, _, cx| cx.notify()).detach();
+        detached::listen_for_drag_ends(cx);
         let thread_find = cx.new(|cx| InputState::new(window, cx).placeholder("Find in thread"));
         cx.subscribe(&thread_find, |s, _, e: &gpui_component::input::InputEvent, cx| {
             if let gpui_component::input::InputEvent::Change = e {
@@ -686,6 +695,7 @@ impl Workspace {
             history_search,
             avatars: Default::default(),
             show_blame: true,
+            previews: HashMap::new(),
             flash: None,
             terminals: HashMap::new(),
             browsers: HashMap::new(),
@@ -739,6 +749,8 @@ impl Workspace {
             dismissed: None,
             anchors: Rc::default(),
             own_repo: None,
+            update: Default::default(),
+            update_checking: false,
             installing: false,
             restart_pending: false,
             prefs_open: false,
@@ -838,7 +850,9 @@ impl Workspace {
             store,
             remote: remote::RemoteState::new(),
             main_window: None,
-            detached: HashMap::new(),
+            popouts: Vec::new(),
+            next_popout: 0,
+            native_drag: None,
             edits: HashMap::new(),
             code_hover: None,
             popup_window: None,
@@ -1154,7 +1168,8 @@ impl Workspace {
     /// so its models are there to pick from before the first message.
     fn start_thread(&mut self, cx: &mut Context<Self>) {
         // An untouched thread is already what a new one would be.
-        if let Some(blank) = self.current_project().threads.iter().position(|t| t.is_blank()) {
+        let windowed: Vec<i64> = self.popout_threads().map(|(row, _)| row).collect();
+        if let Some(blank) = self.current_project().threads.iter().position(|t| t.is_blank() && t.stored.is_none_or(|r| !windowed.contains(&r))) {
             return self.select_thread(blank, cx);
         }
         self.next_thread += 1;
@@ -1559,7 +1574,10 @@ impl Workspace {
     }
     fn on_event(&mut self, id: usize, event: Event, cx: &mut Context<Self>) {
         self.remote_changed(id);
-        let seen = self.window_active && self.current_thread().is_some_and(|t| t.id == id);
+        let row = self.thread_at(id).and_then(|(p, i)| self.projects[p].threads[i].stored);
+        // Showing in a window with focus: the main one's chat, or a thread's own.
+        let seen = self.window_active && self.current_thread().is_some_and(|t| t.id == id)
+            || row.is_some_and(|row| self.popout_threads().any(|(r, read)| read && r == row));
         let current = self.current_thread().is_some_and(|t| t.id == id);
         let Some(thread) = self.projects.iter_mut().flat_map(|p| &mut p.threads).find(|t| t.id == id) else {
             return;
@@ -1842,7 +1860,7 @@ impl Workspace {
         }
         if let TabKind::File(path) = &kind {
             // Already in a window of its own: bring that forward instead.
-            if self.detached.contains_key(path) {
+            if self.in_popout(path) {
                 return self.open_detached(path.clone(), cx);
             }
             self.load_file(path.clone(), cx);
@@ -1902,7 +1920,7 @@ impl Workspace {
     /// and let its server forget it.
     fn forget_file(&mut self, path: &Path, cx: &mut Context<Self>) {
         let shown = |p: &PathBuf| p == path;
-        if self.detached.contains_key(path) {
+        if self.in_popout(path) {
             return;
         }
         if !self.tabs.iter().any(|t| matches!(&t.kind, TabKind::File(p) if shown(p))) {
@@ -1998,7 +2016,7 @@ impl Workspace {
             return;
         }
         if let TabKind::File(path) = &self.tabs[index].kind
-            && !self.detached.contains_key(path)
+            && !self.in_popout(path)
             && self.needs_asking(path)
             && let Some(main) = self.main_window
         {
@@ -2110,6 +2128,13 @@ impl Workspace {
     /// Copy what was dropped from Finder into `dir`, off the main thread, then
     /// show it: the folder opens and the listings are read again.
     pub(super) fn drop_files(&mut self, paths: Vec<PathBuf>, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        // Dragged from the Files page and let go on it: moved, not copied.
+        if self.moving_files(&paths) {
+            for path in paths {
+                self.move_file(path, dir.clone(), window, cx);
+            }
+            return;
+        }
         if paths.is_empty() || !dir.is_dir() {
             return;
         }
@@ -2512,6 +2537,7 @@ impl Render for Workspace {
             .text_size(px(crate::theme::ui_size()))
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::new_thread))
+            .on_action(cx.listener(Self::new_window))
             .on_action(cx.listener(Self::add_project))
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::add_to_chat))

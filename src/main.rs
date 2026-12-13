@@ -16,6 +16,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-b", ToggleThreads, None),
         KeyBinding::new("cmd-alt-b", ToggleSide, None),
         KeyBinding::new("cmd-n", NewThread, None),
+        KeyBinding::new("cmd-shift-n", NewWindow, None),
         KeyBinding::new("cmd-o", AddProject, None),
         KeyBinding::new("cmd-w", CloseTab, None),
         KeyBinding::new("cmd-s", Save, None),
@@ -136,6 +137,7 @@ fn main() {
                 name: "File".into(),
                 items: vec![
                     MenuItem::action("New Thread", NewThread),
+                    MenuItem::action("New Window", NewWindow),
                     MenuItem::action("Add Project…", AddProject),
                     MenuItem::action("Open Terminal", OpenTerminal),
                     MenuItem::action("Open Browser", OpenBrowser),

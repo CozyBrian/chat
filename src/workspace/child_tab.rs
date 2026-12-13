@@ -169,6 +169,11 @@ impl Workspace {
     /// Send what's typed in a child tab to that child, from the person.
     pub(super) fn submit_child(&mut self, row: i64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(input) = self.child_inputs.get(&row).cloned() else { return };
+        self.submit_thread_input(row, input, window, cx);
+    }
+
+    /// Send what's typed in `input` to the thread saved as `row`, from the person.
+    pub(super) fn submit_thread_input(&mut self, row: i64, input: Entity<InputState>, window: &mut Window, cx: &mut Context<Self>) {
         let text = input.read(cx).value().trim().to_string();
         let Some((p, i)) = self.thread_by_row_anywhere(row).filter(|_| !text.is_empty()) else { return };
         let steer = self.settings.follow_up_mode == FollowUpMode::Steer;
@@ -185,12 +190,18 @@ impl Workspace {
     /// A child thread in its tab: its title and state, its transcript, and a
     /// composer that writes to it.
     pub(super) fn child_view(&self, child_row: i64, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        self.thread_pane(child_row, &self.child_scroll, self.child_inputs.get(&child_row), window, cx)
+    }
+
+    /// A thread's title and state, its transcript in `scroll`, and `input`
+    /// to write to it: in a tab beside the chat, or a window of its own.
+    pub(super) fn thread_pane(&self, child_row: i64, scroll: &ScrollHandle, input: Option<&Entity<InputState>>, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
         let Some((p, i)) = self.thread_by_row_anywhere(child_row) else {
             return empty(colors, Glyph::Subagent, "Thread not found", "It was deleted.").into_any_element();
         };
         let child = &self.projects[p].threads[i];
-        let available = self.child_scroll.bounds().size.width;
+        let available = scroll.bounds().size.width;
         let mut list = col().px_5().pt_4().pb_5().gap(px(6.)).map(|s| if available > px(0.) { s.w(available.min(px(COLUMN))) } else { s.w_full().max_w(px(COLUMN)) });
         let agent = self.settings.agents.get(child.agent).map_or("", |a| a.name.as_str());
         list = list.child(
@@ -204,7 +215,7 @@ impl Workspace {
         if child.state == ThreadState::Running {
             list = list.child(row().h(px(28.)).gap_2().text_size(px(crate::theme::scaled_ui(12.5))).text_color(rgb(colors.muted)).child(spinner(colors)).child("Working…"));
         }
-        let composer = self.child_inputs.get(&child_row).map(|input| {
+        let composer = input.map(|input| {
             row()
                 .debug_selector(|| "child-composer".into())
                 .flex_shrink_0()
@@ -222,7 +233,7 @@ impl Workspace {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .track_scroll(&self.child_scroll)
+                    .track_scroll(scroll)
                     .child(list.mx_auto()),
             )
             .children(composer)

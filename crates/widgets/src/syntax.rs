@@ -106,7 +106,8 @@ pub fn language(name: &str) -> Option<&'static str> {
         "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "c++" => "cpp",
         "cs" | "csharp" => "csharp",
         "css" | "scss" => "css",
-        "html" | "htm" => "html",
+        // No grammars of their own here; HTML's reads their tags well enough.
+        "html" | "htm" | "svg" | "xml" | "astro" => "html",
         "json" | "jsonc" | "json5" => "json",
         "yaml" | "yml" => "yaml",
         "toml" => "toml",

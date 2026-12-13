@@ -94,4 +94,80 @@ mod tests {
         client.shutdown();
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    /// Install a default server into a scratch folder, start it at `dir` with
+    /// `file` open, and hand back its client.
+    fn installed_server(name: &str, dir: &std::path::Path, file: &std::path::Path, language: &'static str) -> std::sync::Arc<Client> {
+        let spec = ServerSpec::defaults().into_iter().find(|s| s.name == name).unwrap();
+        let path = std::env::var("PATH").ok();
+        let done = install::install(&spec, path.as_deref(), false);
+        let bin = done.result.unwrap_or_else(|e| panic!("{name}: {e}\n{}", done.output.join("\n")));
+        let mut spec = spec;
+        spec.options = install::options(&spec, dir);
+        let (client, _incoming) = Client::spawn(bin.to_str().unwrap(), &spec.args, dir, path.as_deref()).unwrap();
+        let mut server = Server::new(spec.clone(), dir.to_path_buf(), Status::Starting, Some(client.clone()));
+        let result = block_on(client.call::<Initialize>(initialize_params(&spec, dir))).unwrap();
+        server.ready(result);
+        server.open(file, language, std::fs::read_to_string(file).unwrap());
+        // Kept open for the requests that follow.
+        std::mem::forget(server);
+        client
+    }
+
+    /// Markdown (marksman), SVG (lemminx) and Astro, each installed as a user
+    /// would get it and asked something real.
+    #[test]
+    #[ignore = "downloads language servers"]
+    fn installs_and_drives_markdown_svg_and_astro() {
+        let base = std::env::temp_dir().join(format!("chat-lsp-more-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("site");
+        std::fs::create_dir_all(dir.join("src/pages")).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        // SAFETY: the only test that sets it, and it's run on its own.
+        unsafe { std::env::set_var("CHAT_CONFIG_DIR", base.join("config")) };
+        let at = |file: &std::path::Path, line, col| TextDocumentPositionParams {
+            text_document: TextDocumentIdentifier { uri: uri(file).unwrap() },
+            position: Position::new(line, col),
+        };
+
+        // Markdown: a link to a heading goes to it.
+        let notes = dir.join("NOTES.md");
+        std::fs::write(&notes, "# Intro\n\nSee [the intro](#intro).\n").unwrap();
+        let md = installed_server("marksman", &dir, &notes, "markdown");
+        let params = GotoDefinitionParams { text_document_position_params: at(&notes, 2, 8), work_done_progress_params: Default::default(), partial_result_params: Default::default() };
+        let found = block_on(md.call::<GotoDefinition>(params)).unwrap().expect("marksman finds the heading");
+        let line = match found {
+            GotoDefinitionResponse::Scalar(l) => l.range.start.line,
+            GotoDefinitionResponse::Array(ls) => ls[0].range.start.line,
+            GotoDefinitionResponse::Link(ls) => ls[0].target_selection_range.start.line,
+        };
+        assert_eq!(line, 0);
+        md.shutdown();
+
+        // SVG: its elements are the document's outline.
+        let logo = dir.join("logo.svg");
+        std::fs::write(&logo, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\">\n  <rect width=\"10\" height=\"10\"/>\n</svg>\n").unwrap();
+        let svg = installed_server("lemminx", &dir, &logo, "svg");
+        let symbols = block_on(svg.request("textDocument/documentSymbol", serde_json::json!({ "textDocument": { "uri": uri(&logo).unwrap() } }))).unwrap();
+        let text = symbols.to_string();
+        assert!(text.contains("\"svg\"") && text.contains("\"rect\""), "{text}");
+        svg.shutdown();
+
+        // Astro: the frontmatter's TypeScript is understood in the template.
+        let page = dir.join("src/pages/index.astro");
+        std::fs::write(&page, "---\nconst greeting: string = \"hi\";\n---\n<h1>{greeting}</h1>\n").unwrap();
+        let astro = installed_server("astro-ls", &dir, &page, "astro");
+        let hover = (0..40).find_map(|_| {
+            let got = block_on(astro.call::<HoverRequest>(HoverParams { text_document_position_params: at(&page, 3, 7), work_done_progress_params: Default::default() })).ok().flatten();
+            if got.is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            got
+        });
+        let hover = serde_json::to_string(&hover.expect("astro hovers the frontmatter's const").contents).unwrap();
+        assert!(hover.contains("greeting") && hover.contains("string"), "{hover}");
+        astro.shutdown();
+        std::fs::remove_dir_all(&base).ok();
+    }
 }
