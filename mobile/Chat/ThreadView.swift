@@ -98,6 +98,11 @@ struct ThreadView: View {
         .barTint()
         .inspector(isPresented: $panelOpen) {
             ContextPanel(thread: thread, changes: store.changes)
+                // A hairline where the panel meets the page, which is only a
+                // shade lighter than the panel.
+                .overlay(alignment: .leading) {
+                    Rectangle().fill(Theme.border).frame(width: 1).ignoresSafeArea()
+                }
                 .inspectorColumnWidth(min: 280, ideal: 340, max: 460)
         }
     }
@@ -131,7 +136,7 @@ struct ThreadView: View {
             // Edge to edge, as the page is a card that slides; the keyboard still
             // pushes it up, since only the container's insets are ignored.
             .ignoresSafeArea(.container, edges: .vertical)
-            .background(Color(.systemGroupedBackground))
+            .background(Theme.well)
         }
     }
 

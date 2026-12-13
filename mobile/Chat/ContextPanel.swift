@@ -41,7 +41,7 @@ struct ContextPanel: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .background(Color(.systemGroupedBackground))
+        .background(Theme.well)
     }
 
     // MARK: Context
@@ -131,7 +131,7 @@ struct ContextPanel: View {
             .foregroundStyle(Theme.muted)
         }
         .padding(14)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
     }
 
     @ViewBuilder
@@ -224,7 +224,7 @@ struct ContextPanel: View {
             .padding(.bottom, 6)
             .padding(.leading, 4)
             VStack(alignment: .leading, spacing: 0) { content() }
-                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+                .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
         }
     }
 

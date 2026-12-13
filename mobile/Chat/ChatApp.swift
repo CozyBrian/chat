@@ -103,7 +103,13 @@ private struct SplitRoot: View {
                     ThreadsView(project: project, selection: $threadId).id(project.key)
                 } else {
                     ContentUnavailableView("No project", systemImage: "folder", description: Text("Choose one from the list."))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Theme.well)
                 }
+            }
+            // A hairline where the list meets the thread, a shade lighter.
+            .overlay(alignment: .trailing) {
+                Rectangle().fill(Theme.border).frame(width: 1).ignoresSafeArea()
             }
             .navigationSplitViewColumnWidth(min: 280, ideal: 340, max: 420)
         } detail: {
@@ -116,6 +122,8 @@ private struct SplitRoot: View {
             } else {
                 ContentUnavailableView("No thread", systemImage: "bubble.left.and.bubble.right",
                                        description: Text(project == nil ? "Choose a project, then a thread." : "Choose a thread, or start one with the pencil."))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Theme.background)
             }
         }
         .onAppear {

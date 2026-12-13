@@ -15,6 +15,17 @@ enum Theme {
     static let amber = dynamic(0xa86a00, 0xe5c07b)
     static let orange = dynamic(0xd9620f, 0xf0883e)
     static let red = dynamic(0xc2414b, 0xe06c75)
+    /// Behind lists and side panels: a step below the page rather than the
+    /// system's pure black, so the columns read as one dark grey family.
+    static let well = dynamic(0xf2f2f5, 0x1d2025)
+    /// A card or grouped row sitting on the well.
+    static let card = dynamic(0xffffff, 0x2b2e35)
+    /// The open row in a sidebar column.
+    static let selection = dynamic(0xe3e3e8, 0x30343c)
+    /// The iPad's projects sidebar: the Mac's chrome, a step lighter than the
+    /// threads list beside it so the two columns don't run together.
+    static let sidebar = dynamic(0xe9e9ed, 0x2b2e35)
+    static let sidebarSelection = dynamic(0xd8d8de, 0x3a3e47)
     static let blueTint = dynamic(0xe7effc, 0x2a3647)
     static let greenTint = dynamic(0xe8f3e9, 0x2c3a2e)
     static let amberTint = dynamic(0xfbf3e3, 0x3b3427)
@@ -38,6 +49,13 @@ enum Theme {
 
     private static func uiColor(_ hex: UInt32) -> UIColor {
         UIColor(red: CGFloat((hex >> 16) & 0xff) / 255, green: CGFloat((hex >> 8) & 0xff) / 255, blue: CGFloat(hex & 0xff) / 255, alpha: 1)
+    }
+}
+
+extension View {
+    /// Swaps a list's or panel's system background for the well.
+    func wellBackground() -> some View {
+        scrollContentBackground(.hidden).background(Theme.well)
     }
 }
 
