@@ -5,6 +5,7 @@ pub mod bubble;
 pub mod composer;
 pub mod file_kind;
 pub mod md;
+pub mod mermaid;
 pub mod mention;
 pub mod menu;
 pub mod retro_mac;

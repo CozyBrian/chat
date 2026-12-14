@@ -57,14 +57,8 @@ pub(super) enum Drawable {
 }
 
 /// An SVG drawn as a PNG at twice its size, for sharpness, with the size it
-/// shows at. GPUI decodes SVG images itself, but leaves their red and blue
-/// swapped, so the file is drawn here instead.
-#[derive(Clone)]
-struct SvgPicture {
-    image: std::sync::Arc<Image>,
-    width: f32,
-    height: f32,
-}
+/// shows at.
+type SvgPicture = chat_widgets::mermaid::Picture;
 
 thread_local! {
     /// The last drawing of each SVG, by a hash of the text it was drawn from:
@@ -86,28 +80,7 @@ fn svg_picture(path: &Path, text: &str) -> Option<SvgPicture> {
 }
 
 fn draw_svg(path: &Path, text: &str) -> Option<SvgPicture> {
-    use resvg::{tiny_skia, usvg};
-    static FONTS: std::sync::LazyLock<std::sync::Arc<usvg::fontdb::Database>> = std::sync::LazyLock::new(|| {
-        let mut db = usvg::fontdb::Database::new();
-        db.load_system_fonts();
-        std::sync::Arc::new(db)
-    });
-    const SCALE: f32 = 2.;
-    let options = usvg::Options { resources_dir: path.parent().map(Path::to_path_buf), fontdb: FONTS.clone(), ..Default::default() };
-    let tree = usvg::Tree::from_str(text, &options).ok()?;
-    let size = tree.size();
-    let (w, h) = ((size.width() * SCALE).ceil() as u32, (size.height() * SCALE).ceil() as u32);
-    let mut pixmap = tiny_skia::Pixmap::new(w.clamp(1, 8192), h.clamp(1, 8192))?;
-    resvg::render(&tree, tiny_skia::Transform::from_scale(SCALE, SCALE), &mut pixmap.as_mut());
-    let rgba: Vec<u8> = pixmap.pixels().iter().flat_map(|p| {
-        let c = p.demultiply();
-        [c.red(), c.green(), c.blue(), c.alpha()]
-    }).collect();
-    let mut png = Vec::new();
-    image::RgbaImage::from_raw(pixmap.width(), pixmap.height(), rgba)?
-        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-        .ok()?;
-    Some(SvgPicture { image: std::sync::Arc::new(Image::from_bytes(ImageFormat::Png, png)), width: size.width(), height: size.height() })
+    chat_widgets::mermaid::svg_picture(text, path.parent())
 }
 
 pub(super) fn drawable(path: &Path) -> Option<Drawable> {

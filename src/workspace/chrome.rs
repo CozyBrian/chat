@@ -35,6 +35,21 @@ pub(super) fn rail_button(
     tip: Option<&'static str>,
     cap: Cap,
 ) -> Stateful<Div> {
+    tinted_rail_button(colors, colors.blue, id, glyph, lit, count, tip, cap)
+}
+
+/// A rail button lit, and its count drawn, in `accent` rather than blue.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn tinted_rail_button(
+    colors: Palette,
+    accent: u32,
+    id: &'static str,
+    glyph: impl Into<Icon>,
+    lit: bool,
+    count: usize,
+    tip: Option<&'static str>,
+    cap: Cap,
+) -> Stateful<Div> {
     div()
         .id(id)
         .relative()
@@ -45,9 +60,9 @@ pub(super) fn rail_button(
         .when(cap == Cap::Top, |s| s.rounded_t_full())
         .when(cap == Cap::Bottom, |s| s.rounded_b_full())
         .when(lit, |s| s.bg(rgb(colors.selected)))
-        .text_color(rgb(if lit { colors.blue } else { colors.muted }))
+        .text_color(rgb(if lit { accent } else { colors.muted }))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(colors.popover_hover)).text_color(rgb(if lit { colors.blue } else { colors.text })))
+        .hover(|s| s.bg(rgb(colors.popover_hover)).text_color(rgb(if lit { accent } else { colors.text })))
         .child(glyph.into().size(px(15.)))
         .when(count > 0, |b| {
             b.child(
@@ -62,7 +77,7 @@ pub(super) fn rail_button(
                     .items_center()
                     .justify_center()
                     .rounded_full()
-                    .bg(rgb(colors.blue))
+                    .bg(rgb(accent))
                     .text_color(rgb(colors.primary_text))
                     .text_size(px(8.))
                     .font_weight(FontWeight::BOLD)

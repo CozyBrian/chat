@@ -762,6 +762,74 @@ fn mark_copied(id: ElementId, cx: &mut App) {
     .detach();
 }
 
+/// The corner button that copies a code block's text, shown while it's hovered.
+fn copy_button(code: String, copy_id: ElementId, copied: bool, colors: Palette) -> impl IntoElement {
+    div()
+        .id(copy_id.clone())
+        .absolute()
+        .top(px(6.))
+        .right(px(6.))
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .px(px(6.))
+        .py(px(2.))
+        .rounded(px(4.))
+        .text_size(px(crate::theme::scaled_ui(11.)))
+        .text_color(rgb(if copied { colors.green } else { colors.muted }))
+        .bg(rgb(colors.background))
+        .border_1()
+        .border_color(rgb(colors.border))
+        .cursor_pointer()
+        // Stays visible while it says the copy worked, hovered or not.
+        .when(!copied, |d| d.opacity(0.).group_hover("code", |d| d.opacity(1.)))
+        .when(copied, |d| d.child(super::ui::icon(gpui_component::IconName::Check).size(px(11.)).text_color(rgb(colors.green))))
+        .child(if copied { "Copied" } else { "Copy" })
+        .on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+            mark_copied(copy_id.clone(), cx);
+        })
+}
+
+/// A Mermaid diagram, framed like a code block, at its own size or narrower;
+/// copying still gives its source.
+fn mermaid_block(picture: super::mermaid::Picture, code: String, copy_id: ElementId, copied: bool, cx: &Ctx) -> AnyElement {
+    let colors = cx.colors;
+    let aspect = picture.height / picture.width.max(1.);
+    div()
+        .relative()
+        .w_full()
+        .group("code")
+        .child(
+            div()
+                .id(cx.id("mermaid"))
+                .debug_selector(|| "mermaid-diagram".into())
+                .w_full()
+                .flex()
+                .justify_center()
+                .p(px(12.))
+                .rounded(px(6.))
+                .bg(rgb(colors.panel))
+                .border_1()
+                .border_color(rgb(colors.row_border))
+                .child(
+                    // Never wider than the drawing, shrinking with the page and keeping its shape.
+                    div().w_full().max_w(px(picture.width)).child(
+                        img(picture.image)
+                            .w_full()
+                            .h_auto()
+                            .map(|mut d| {
+                                d.style().aspect_ratio = Some(1. / aspect);
+                                d
+                            })
+                            .object_fit(ObjectFit::Contain),
+                    ),
+                ),
+        )
+        .child(copy_button(code, copy_id, copied, colors))
+        .into_any_element()
+}
+
 fn blocks(nodes: &[Node], cx: &Ctx) -> Vec<AnyElement> {
     nodes.iter().filter_map(|n| block(n, cx)).collect()
 }
@@ -823,6 +891,14 @@ fn block(node: &Node, cx: &Ctx) -> Option<AnyElement> {
             let copied = recently_copied(&copy_id);
             // Fenced blocks that name a language get its colours.
             let streaming = cx.open_fence_end.is_some_and(|end| c.position.as_ref().is_some_and(|p| p.end.offset >= end));
+            // Mermaid fences draw as their diagram once whole; one that
+            // doesn't parse stays as code.
+            if !streaming
+                && c.lang.as_deref().is_some_and(super::mermaid::is_mermaid)
+                && let Some(picture) = super::mermaid::diagram(&c.value, &colors)
+            {
+                return Some(mermaid_block(picture, code, copy_id, copied, cx));
+            }
             let styles = c.lang.as_deref().and_then(|lang| {
                 if streaming {
                     super::syntax::streaming(&format!("{}/{lang}", cx.id), lang, &c.value)
@@ -863,35 +939,7 @@ fn block(node: &Node, cx: &Ctx) -> Option<AnyElement> {
                             div().whitespace_nowrap().min_h(px(4.)).child(cx.selectable(layout, line, styled.into_any_element()))
                         }))),
                 )
-                .child(
-                    div()
-                        .id(copy_id.clone())
-                        .absolute()
-                        .top(px(6.))
-                        .right(px(6.))
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded(px(4.))
-                        .text_size(px(crate::theme::scaled_ui(11.)))
-                        .text_color(rgb(if copied { colors.green } else { colors.muted }))
-                        .bg(rgb(colors.background))
-                        .border_1()
-                        .border_color(rgb(colors.border))
-                        .cursor_pointer()
-                        // Stays visible while it says the copy worked, hovered or not.
-                        .when(!copied, |d| d.opacity(0.).group_hover("code", |d| d.opacity(1.)))
-                        .when(copied, |d| {
-                            d.child(super::ui::icon(gpui_component::IconName::Check).size(px(11.)).text_color(rgb(colors.green)))
-                        })
-                        .child(if copied { "Copied" } else { "Copy" })
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
-                            mark_copied(copy_id.clone(), cx);
-                        }),
-                )
+                .child(copy_button(code, copy_id, copied, colors))
                 .into_any_element()
         }
         Node::Blockquote(b) => col()

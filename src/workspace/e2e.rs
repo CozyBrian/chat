@@ -4875,13 +4875,14 @@ fn a_message_from_another_thread_resumes_paused_hand_offs(cx: &mut TestAppContex
 }
 
 /// Markdown and SVG files can show as source, drawn, or both side by side,
-/// picked from the file's header; other files have no such choice.
+/// picked from the file's header; other files have no such choice. Mermaid
+/// fences in Markdown draw as their diagrams.
 #[gpui::test]
 fn draws_markdown_and_svg_beside_their_source(cx: &mut TestAppContext) {
     let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
     let (project, config) = fixture();
     let notes = project.join("NOTES.md");
-    std::fs::write(&notes, "# Notes\n\nSome *words*.\n").unwrap();
+    std::fs::write(&notes, "# Notes\n\nSome *words*.\n\n```mermaid\nflowchart LR\n  A --> B\n```\n").unwrap();
     let logo = project.join("logo.svg");
     std::fs::write(&logo, r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40" fill="red"/></svg>"#).unwrap();
     let mut d = boot(cx, &config);
@@ -4911,6 +4912,10 @@ fn draws_markdown_and_svg_beside_their_source(cx: &mut TestAppContext) {
         let whole = d.cx.debug_bounds("file-rendered").unwrap();
         assert_eq!(whole.left(), editor.left(), "{file:?} shows only drawn");
         assert!(whole.size.width > editor.size.width + drawn.size.width);
+        if file.extension().is_some_and(|e| e == "md") {
+            let diagram = d.cx.debug_bounds("mermaid-diagram").expect("the fence draws as a diagram");
+            assert!(diagram.size.height > px(30.), "{diagram:?}");
+        }
     }
 }
 
