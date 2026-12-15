@@ -1856,17 +1856,9 @@ impl Workspace {
                             .h(px(22.))
                             .w(px(28.))
                             .justify_center()
-                            .child(if writing {
-                                div()
-                                    .child(glyph)
-                                    .with_animation(
-                                        "write-commit-pulse",
-                                        Animation::new(std::time::Duration::from_millis(900)).repeat().with_easing(pulsating_between(0.4, 1.)),
-                                        |s, t| s.opacity(t),
-                                    )
-                                    .into_any_element()
-                            } else {
-                                glyph.into_any_element()
+                            .child(match writing.then(|| self.pulse_phase(std::time::Duration::from_millis(900))).flatten() {
+                                Some(t) => div().child(glyph).opacity(pulsating_between(0.4, 1.)(t)).into_any_element(),
+                                None => glyph.into_any_element(),
                             })
                             .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(write_tip).build(window, cx))
                             .map(|s| if can_write { press(s).on_click(cx.listener(|s, _, _, cx| s.write_commit_message(cx))) } else { s.opacity(0.5) });

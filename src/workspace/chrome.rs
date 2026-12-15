@@ -260,28 +260,27 @@ fn face(name: &str, hue: u32, size: f32, fill: f32, hover: Option<f32>) -> Div {
 /// it goes, once every 2.4s. The halo is painted rather than laid out, so it
 /// grows by fractions of a pixel instead of stepping a whole one at a time, and
 /// it fades over the whole beat, so there's no still gap before the next one.
-fn pulse(id: impl Into<ElementId>, color: u32, core: Div) -> Div {
+/// `t` is how far through the beat it is; with none, the window is in the
+/// background and `core` sits still.
+fn pulse(t: Option<f32>, color: u32, core: Div) -> Div {
     const REACH: f32 = 4.;
-    let halo = div().absolute().top(px(-REACH)).left(px(-REACH)).right(px(-REACH)).bottom(px(-REACH)).with_animation(
-        id,
-        Animation::new(Duration::from_millis(2400)).repeat(),
-        move |halo, t| {
-            let inset = REACH * (1. - t).powi(3);
-            let alpha = 0.5 * (1. - t).powf(1.5);
-            halo.child(
-                canvas(
-                    |_, _, _| {},
-                    move |b, _, window, _| {
-                        let ring = Bounds::new(
-                            point(b.left() + px(inset), b.top() + px(inset)),
-                            size(b.size.width - px(2. * inset), b.size.height - px(2. * inset)),
-                        );
-                        window.paint_quad(fill(ring, Hsla::from(rgb(color)).opacity(alpha)).corner_radii(ring.size.height / 2.));
-                    },
-                )
-                .size_full(),
-            )
-        },
+    let Some(t) = t else {
+        return div().relative().child(core);
+    };
+    let inset = REACH * (1. - t).powi(3);
+    let alpha = 0.5 * (1. - t).powf(1.5);
+    let halo = div().absolute().top(px(-REACH)).left(px(-REACH)).right(px(-REACH)).bottom(px(-REACH)).child(
+        canvas(
+            |_, _, _| {},
+            move |b, _, window, _| {
+                let ring = Bounds::new(
+                    point(b.left() + px(inset), b.top() + px(inset)),
+                    size(b.size.width - px(2. * inset), b.size.height - px(2. * inset)),
+                );
+                window.paint_quad(fill(ring, Hsla::from(rgb(color)).opacity(alpha)).corner_radii(ring.size.height / 2.));
+            },
+        )
+        .size_full(),
     );
     div().relative().child(halo).child(core)
 }
@@ -838,10 +837,10 @@ impl Workspace {
                             };
                             let dot = |bg: u32| div().size(px(8.)).rounded_full().bg(rgb(bg)).mt(px(1.)).mr(px(1.));
                             match (unread > 0, running, review) {
-                                (true, true, _) => s.child(at(pulse(("project-pulse", i), colors.orange, count(colors.orange)))),
+                                (true, true, _) => s.child(at(pulse(self.pulse_phase(Duration::from_millis(2400)), colors.orange, count(colors.orange)))),
                                 (true, false, _) => s.child(at(count(colors.blue))),
                                 // A plain dot: the halo needs no ring to stand apart.
-                                (false, true, _) => s.child(at(pulse(("project-pulse", i), colors.orange, div().size(px(8.)).rounded_full().bg(rgb(colors.orange)))).mt(px(1.)).mr(px(1.))),
+                                (false, true, _) => s.child(at(pulse(self.pulse_phase(Duration::from_millis(2400)), colors.orange, div().size(px(8.)).rounded_full().bg(rgb(colors.orange)))).mt(px(1.)).mr(px(1.))),
                                 (false, false, true) => s.child(at(dot(colors.blue))),
                                 _ => s,
                             }

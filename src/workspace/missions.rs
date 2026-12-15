@@ -222,11 +222,9 @@ impl Workspace {
                 .size(px(6.))
                 .rounded_full()
                 .bg(rgb(if due { colors.red } else { colors.orange }));
-            if due {
-                dot.with_animation("mission-due", Animation::new(Duration::from_millis(1600)).repeat().with_easing(pulsating_between(0.35, 1.)), |d, t| d.opacity(t))
-                    .into_any_element()
-            } else {
-                dot.into_any_element()
+            match due.then(|| self.pulse_phase(Duration::from_millis(1600))).flatten() {
+                Some(t) => dot.opacity(pulsating_between(0.35, 1.)(t)).into_any_element(),
+                None => dot.into_any_element(),
             }
         });
         let button = div()
