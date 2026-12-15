@@ -4956,3 +4956,37 @@ fn pulses_only_while_the_window_is_in_front(cx: &mut TestAppContext) {
     d.act(|s, _| s.projects[s.project].threads[0].state = super::ThreadState::Idle);
     assert!(second(&mut d, true) <= 1, "frames once the agent is done");
 }
+
+/// The commit button breathes while a message is being written. It's drawn in
+/// the side panel, built before the rest of the window, so its beat must count
+/// as much as the rail's.
+#[gpui::test]
+fn commit_button_breathes_while_writing(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    std::fs::write(project.join("change.txt"), "x").unwrap();
+    let mut d = boot(cx, &config);
+    d.settle();
+    d.act(|s, cx| {
+        s.side_open = true;
+        s.side = super::Side::Changes;
+        s.refresh_git(cx);
+    });
+    d.wait("the repository's state", 10, |d| d.read(|s| s.git_snapshot().is_some()));
+    let writing = project.clone();
+    d.act(move |s, cx| {
+        s.window_active = true;
+        s.commit_writing = Some((writing, gpui::Task::ready(())));
+        cx.notify();
+    });
+    let frames = Rc::new(std::cell::Cell::new(0));
+    let ws = d.ws.clone();
+    let counted = frames.clone();
+    let _watch = d.cx.update(|_, cx| cx.observe(&ws, move |_, _| counted.set(counted.get() + 1)));
+    for _ in 0..100 {
+        d.cx.executor().advance_clock(Duration::from_millis(10));
+        d.cx.run_until_parked();
+    }
+    assert!((20..=40).contains(&frames.get()), "{} frames in a second while writing", frames.get());
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}

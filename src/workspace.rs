@@ -2478,6 +2478,7 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_component::resizable::{h_resizable, resizable_panel};
+        self.pulsing.set(false);
         self.main_window.get_or_insert(window.window_handle());
         if self.main_window == Some(window.window_handle()) {
             self.sync_browsers(cx);
@@ -2578,7 +2579,6 @@ impl Render for Workspace {
         } else {
             body
         };
-        self.pulsing.set(false);
         let root = ui::col()
             .relative()
             .size_full()
