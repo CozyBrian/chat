@@ -478,15 +478,13 @@ impl Workspace {
                 .map(own_axis)
                 .bg(rgb(colors.panel))
                 .child(
-                    div().max_w(px(820.)).mx_auto().px_6().py_5().child(chat_widgets::md::render(
+                    div().max_w(px(820.)).mx_auto().px_6().py_5().child(chat_widgets::md::render_file(
                         format!("file-md-{}", path.display()).into(),
                         &file.text,
-                        chat_widgets::md::Breaks::Soft,
+                        path.parent().unwrap_or(Path::new("/")),
                         colors,
                         mono(),
                         px(crate::theme::mono_size()),
-                        None,
-                        None,
                     )),
                 )
                 .into_any_element(),

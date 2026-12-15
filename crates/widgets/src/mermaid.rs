@@ -64,6 +64,28 @@ fn draw(source: &str, colors: &Palette) -> Option<Picture> {
     svg_picture(&svg, None)
 }
 
+thread_local! {
+    /// SVG files drawn for Markdown pages, by path, with the modification
+    /// time they were drawn at so an edited file draws again.
+    static FILES: RefCell<HashMap<std::path::PathBuf, (Option<std::time::SystemTime>, Option<Picture>)>> = RefCell::default();
+}
+
+/// The SVG file at `path`, drawn; `None` when it can't be read or drawn.
+pub fn svg_file(path: &Path) -> Option<Picture> {
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    if let Some(hit) = FILES.with_borrow(|c| c.get(path).filter(|(m, _)| *m == modified).map(|(_, p)| p.clone())) {
+        return hit;
+    }
+    let picture = std::fs::read_to_string(path).ok().and_then(|text| svg_picture(&text, path.parent()));
+    FILES.with_borrow_mut(|c| {
+        if c.len() >= KEPT {
+            c.clear();
+        }
+        c.insert(path.to_path_buf(), (modified, picture.clone()));
+    });
+    picture
+}
+
 /// An SVG document drawn to a PNG at twice its size. GPUI decodes SVG images
 /// itself, but leaves their red and blue swapped, so it's drawn here instead.
 pub fn svg_picture(svg: &str, resources_dir: Option<&Path>) -> Option<Picture> {

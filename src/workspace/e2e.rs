@@ -4874,6 +4874,43 @@ fn a_message_from_another_thread_resumes_paused_hand_offs(cx: &mut TestAppContex
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
+/// A README's images lay out as on GitHub: an `<img width>` at that width,
+/// centred when its block asks, and a big screenshot across the page.
+#[gpui::test]
+fn lays_out_readme_images_like_github(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    std::fs::create_dir_all(project.join("assets")).unwrap();
+    image::RgbaImage::from_pixel(256, 256, image::Rgba([200, 40, 40, 255])).save(project.join("assets/icon.png")).unwrap();
+    image::RgbaImage::from_pixel(1600, 900, image::Rgba([40, 120, 200, 255])).save(project.join("assets/shot.png")).unwrap();
+    let readme = project.join("README.md");
+    std::fs::write(
+        &readme,
+        "<p align=\"center\">\n  <img src=\"assets/icon.png\" width=\"128\" alt=\"icon\">\n</p>\n\n# App\n\n![shot](assets/shot.png)\n",
+    )
+    .unwrap();
+    let mut d = boot(cx, &config);
+    d.settle();
+    d.act(|s, cx| s.open(TabKind::File(readme.clone()), cx));
+    d.settle();
+    d.act(|s, cx| {
+        s.previews.insert(readme.clone(), super::editing::Preview::Rendered);
+        cx.notify();
+    });
+    d.settle();
+    let page = d.cx.debug_bounds("file-rendered").expect("drawn");
+    let icon = d.cx.debug_bounds("md-image assets/icon.png").expect("the icon draws");
+    let shot = d.cx.debug_bounds("md-image assets/shot.png").expect("the screenshot draws");
+    assert_eq!(icon.size.width, px(128.), "the width the tag asks for: {icon:?}");
+    assert_eq!(icon.size.height, px(128.), "keeping its shape: {icon:?}");
+    let off_centre = (icon.center().x - page.center().x).abs();
+    assert!(off_centre < px(2.), "centred: {icon:?} in {page:?}");
+    assert!(shot.size.width > px(600.) && shot.size.width < page.size.width, "as wide as the page allows: {shot:?} in {page:?}");
+    let shape = f32::from(shot.size.height) / f32::from(shot.size.width);
+    assert!((shape - 0.5625).abs() < 0.01, "its own shape: {shot:?}");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
 /// Markdown and SVG files can show as source, drawn, or both side by side,
 /// picked from the file's header; other files have no such choice. Mermaid
 /// fences in Markdown draw as their diagrams.
@@ -4882,7 +4919,9 @@ fn draws_markdown_and_svg_beside_their_source(cx: &mut TestAppContext) {
     let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
     let (project, config) = fixture();
     let notes = project.join("NOTES.md");
-    std::fs::write(&notes, "# Notes\n\nSome *words*.\n\n```mermaid\nflowchart LR\n  A --> B\n```\n").unwrap();
+    std::fs::write(&notes, "# Notes\n\nSome *words*.\n\n![shot](docs/shot.png)\n\n```mermaid\nflowchart LR\n  A --> B\n```\n").unwrap();
+    std::fs::create_dir_all(project.join("docs")).unwrap();
+    image::RgbaImage::from_pixel(40, 20, image::Rgba([40, 120, 200, 255])).save(project.join("docs/shot.png")).unwrap();
     let logo = project.join("logo.svg");
     std::fs::write(&logo, r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40" fill="red"/></svg>"#).unwrap();
     let mut d = boot(cx, &config);
@@ -4915,6 +4954,12 @@ fn draws_markdown_and_svg_beside_their_source(cx: &mut TestAppContext) {
         if file.extension().is_some_and(|e| e == "md") {
             let diagram = d.cx.debug_bounds("mermaid-diagram").expect("the fence draws as a diagram");
             assert!(diagram.size.height > px(30.), "{diagram:?}");
+            let drawn = d.cx.debug_bounds("mermaid-picture").expect("the diagram's picture");
+            let want = chat_widgets::mermaid::diagram("flowchart LR\n  A --> B", &chat_widgets::theme::Palette::for_tests(true)).unwrap();
+            let (shape, want) = (drawn.size.height / drawn.size.width, want.height / want.width);
+            assert!((shape - want).abs() < 0.02, "the diagram keeps its shape: {drawn:?}, {want}");
+            let shot = d.cx.debug_bounds("md-image docs/shot.png").expect("a relative image draws");
+            assert!(shot.size.width > px(10.), "{shot:?}");
         }
     }
 }
