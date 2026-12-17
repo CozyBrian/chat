@@ -83,7 +83,7 @@ impl Workspace {
 
     /// The project already on the rail with these folders: the same main one,
     /// and the same others in any order.
-    fn same_project(&self, folders: &[PathBuf]) -> Option<usize> {
+    pub(super) fn same_project(&self, folders: &[PathBuf]) -> Option<usize> {
         let sorted = |others: &[PathBuf]| {
             let mut others = others.to_vec();
             others.sort();
@@ -120,7 +120,7 @@ impl Workspace {
     /// Select the project with exactly these folders, or put a new one on the
     /// rail based in the first. `typed_name` is used when it differs from the
     /// first folder's own name.
-    fn add_or_select_project(&mut self, mut folders: Vec<PathBuf>, typed_name: &str, cx: &mut Context<Self>) {
+    fn add_or_select_project(&mut self, folders: Vec<PathBuf>, typed_name: &str, cx: &mut Context<Self>) {
         if folders.is_empty() {
             return;
         }
@@ -128,6 +128,13 @@ impl Workspace {
             self.select_project(existing, cx);
             return;
         }
+        let index = self.add_project_folders(folders, typed_name, cx);
+        self.select_project(index, cx);
+        self.refresh_git(cx);
+    }
+
+    /// Add a project and load any threads it had before it was removed.
+    pub(super) fn add_project_folders(&mut self, mut folders: Vec<PathBuf>, typed_name: &str, cx: &mut Context<Self>) -> usize {
         let path = folders.remove(0);
         let name = (!typed_name.is_empty() && typed_name != crate::model::folder_name(&path)).then(|| typed_name.to_string());
         // Threads are filed under the main folder: one another project is
@@ -140,10 +147,9 @@ impl Workspace {
             project.threads = store.load(&project, &self.settings.agents, self.settings.agent, &mut self.next_thread);
         }
         self.projects.push(project);
-        self.select_project(self.projects.len() - 1, cx);
         self.save_projects();
-        self.refresh_git(cx);
         self.find_own_repo(cx);
+        self.projects.len() - 1
     }
 
     pub(super) fn close_new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {

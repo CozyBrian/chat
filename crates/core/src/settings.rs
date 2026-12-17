@@ -5,6 +5,9 @@ pub use crate::agent::AgentSpec;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 
+mod color_theme;
+pub use color_theme::{Appearance, AppearanceMode, ColorTheme};
+
 /// What sending another message does while the agent is still working.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -130,6 +133,17 @@ pub struct Settings {
     /// The agent new threads start with in projects that never picked one:
     /// the last one picked anywhere.
     pub agent: usize,
+    #[serde(flatten)]
+    pub appearance: Appearance,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    color_theme: Option<ColorTheme>,
+    pub monospace_ui: bool,
+    /// Glass is opt-out on macOS; the two particle effects are opt-in.
+    pub glass: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snow: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shooting_stars: Option<bool>,
     /// Interface and code fonts by family name; unset means the default.
     pub ui_font: Option<String>,
     pub mono_font: Option<String>,
@@ -154,6 +168,8 @@ pub struct Settings {
     pub tab_width: Option<usize>,
     /// Whether code views draw indent guides; unset means they do.
     pub indent_guides: Option<bool>,
+    /// Single clicks in the Files sidebar reuse a preview tab. Enabled by default.
+    pub preview_tabs: Option<bool>,
     /// When edited files are saved.
     pub save_mode: SaveMode,
     /// How long typing pauses before an edit is saved, with `AfterDelay`.
@@ -257,6 +273,7 @@ impl Settings {
         if settings.agents.is_empty() {
             settings.agents = AgentSpec::defaults();
         }
+        settings.migrate_appearance();
         settings.agent = settings.agent.min(settings.agents.len() - 1);
         settings.ui_font_size = settings.ui_font_size.filter(|size| size.is_finite() && (11.0..=16.0).contains(size));
         settings.mono_font_size = settings.mono_font_size.filter(|size| size.is_finite() && (10.0..=16.0).contains(size));
@@ -265,6 +282,18 @@ impl Settings {
         settings.tab_width = settings.tab_width.filter(|width| (1..=8).contains(width));
         settings.commit_box_height = settings.commit_box_height.filter(|h| h.is_finite() && *h >= COMMIT_BOX_MIN);
         settings
+    }
+    fn migrate_appearance(&mut self) {
+        let Some(old) = self.color_theme.take() else { return };
+        if self.appearance == Appearance::default() {
+            self.appearance = Appearance {
+                light_theme_preset: ColorTheme::ChatLight,
+                theme_preset: ColorTheme::ChatDark,
+                ..Appearance::default()
+            };
+            // A concrete legacy palette always pinned its light or dark mode.
+            self.appearance.select(old, !old.is_dark());
+        }
     }
     pub fn save(&self) -> anyhow::Result<()> {
         let dir = dir().ok_or_else(|| anyhow::anyhow!("no home directory"))?;
@@ -283,6 +312,25 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_color_theme_keeps_its_mode_and_palette() {
+        for (old, mode, light, dark) in [
+            ("system", AppearanceMode::System, ColorTheme::ChatLight, ColorTheme::ChatDark),
+            ("git_hub_dark", AppearanceMode::Dark, ColorTheme::ChatLight, ColorTheme::GitHubDark),
+            ("paper", AppearanceMode::Light, ColorTheme::Paper, ColorTheme::ChatDark),
+        ] {
+            let mut settings: Settings = serde_json::from_value(serde_json::json!({ "color_theme": old })).unwrap();
+            settings.migrate_appearance();
+            assert_eq!(settings.appearance, Appearance {
+                appearance_mode: mode, light_theme_preset: light, theme_preset: dark,
+            });
+            let serialized = serde_json::to_value(&settings).unwrap();
+            assert!(serialized.get("color_theme").is_none());
+            let restored: Settings = serde_json::from_value(serialized).unwrap();
+            assert_eq!(restored.appearance, settings.appearance);
+        }
+    }
 
     #[test]
     fn old_settings_default_to_steer_mode() {

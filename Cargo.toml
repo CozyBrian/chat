@@ -61,7 +61,15 @@ edition.workspace = true
 rust-version.workspace = true
 description = "A native GPUI agent IDE: projects, threads, and a tabbed workspace around the chat"
 
+[features]
+hot-reload = [
+    "dep:dioxus-cli-config", "dep:dioxus-devtools", "chat-widgets/hot-reload",
+    "dep:libloading", "dep:memmap2", "dep:object",
+]
+
 [dependencies]
+dioxus-cli-config = { version = "=0.7.10", optional = true }
+dioxus-devtools = { version = "=0.7.10", optional = true }
 chat-core.workspace = true
 chat-widgets.workspace = true
 gpui.workspace = true
@@ -84,6 +92,9 @@ qrcode.workspace = true
 wry.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+libloading = { version = "0.8", optional = true }
+memmap2 = { version = "0.9", optional = true }
+object = { version = "0.39", default-features = false, features = ["read_core", "macho", "std"], optional = true }
 objc.workspace = true
 objc2.workspace = true
 block2.workspace = true

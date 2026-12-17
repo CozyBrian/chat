@@ -506,11 +506,14 @@ pub struct Thread {
     pub cost: Option<(f64, String)>,
     /// The slash commands the agent offers: name and description.
     pub commands: Vec<(String, String)>,
+    pub integrations: crate::agent::Integrations,
     /// Why the connection is down, when it wasn't closed on purpose. Kept apart
     /// from the transcript: it is about the session, not the conversation.
     pub problem: Option<String>,
     /// The agent's id for this thread's session, to reopen it after a restart.
     pub session_id: Option<String>,
+    /// A Claude Code session created outside Chat. Reopening must keep its id.
+    pub linked_session: bool,
     /// Setting choices (id, value) to put back once a reopened session is ready,
     /// so a thread keeps the model it was switched to.
     pub picks: Vec<(String, String)>,
@@ -540,6 +543,7 @@ pub struct Thread {
     pub queued: VecDeque<QueuedMessage>,
     /// What the running turn has spent so far, as the agent reports it.
     turn_spent: Option<TurnUsage>,
+    pub(crate) spent_tokens: Tokens,
     turn_cost: f64,
     /// Finished turns not yet saved to the stats.
     pub finished: Vec<TurnRecord>,
@@ -594,8 +598,10 @@ impl Thread {
             usage: None,
             cost: None,
             commands: Vec::new(),
+            integrations: Default::default(),
             problem: None,
             session_id: None,
+            linked_session: false,
             picks: Vec::new(),
             worktrees: Default::default(),
             defaults: Vec::new(),
@@ -609,6 +615,7 @@ impl Thread {
             pending_steer: None,
             queued: VecDeque::new(),
             turn_spent: None,
+            spent_tokens: Tokens::default(),
             turn_cost: 0.,
             finished: Vec::new(),
             parent: None,
@@ -627,7 +634,7 @@ impl Thread {
     /// Nothing said in it yet: a new thread. One saved but not read back
     /// has blocks, they just aren't here.
     pub fn is_blank(&self) -> bool {
-        !self.unloaded && self.blocks.is_empty()
+        !self.linked_session && !self.unloaded && self.blocks.is_empty()
     }
     pub fn notice(&mut self, text: impl Into<String>) {
         self.blocks.push(Block::Notice(text.into()));
@@ -656,6 +663,26 @@ impl Thread {
         self.state.busy() || self.pending_steer.is_some()
     }
 
+    pub fn reported_tokens(&self) -> Tokens {
+        let mut tokens = self.spent_tokens;
+        if let Some(usage) = &self.turn_spent {
+            tokens.add(&usage.tokens);
+        }
+        tokens
+    }
+
+    /// Successful skill calls in this thread, including those replayed from
+    /// Claude Code or restored from Chat's saved transcript.
+    pub fn loaded_skills(&self) -> std::collections::BTreeSet<&str> {
+        let start = self.blocks.iter().rposition(|block| matches!(block, Block::Handoff { .. })).map_or(0, |i| i + 1);
+        tools(&self.blocks[start..]).into_iter()
+            .filter(|tool| tool.status == Status::Done)
+            .filter_map(|tool| tool.title.strip_prefix("Load skill: "))
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .collect()
+    }
+
     /// Move a started thread to another agent. Its session holds the
     /// conversation and doesn't travel, so the new agent starts a fresh one
     /// and is sent a digest of the turns so far with the next message.
@@ -666,6 +693,7 @@ impl Thread {
         self.agent = agent;
         // The old session and its choices mean nothing to the new agent.
         self.session_id = None;
+        self.linked_session = false;
         self.settings.clear();
         self.defaults.clear();
         self.commands.clear();
@@ -816,6 +844,7 @@ impl Thread {
     fn record_turn(&mut self, stop: &'static str, at: i64) {
         let Some(started_at) = self.turn_began else { return };
         let spent = self.turn_spent.take().unwrap_or_default();
+        self.spent_tokens.add(&spent.tokens);
         let start = self.turn_start.min(self.blocks.len());
         let mut record = TurnRecord::default();
         tally(&self.blocks[start..], &mut record);
@@ -849,6 +878,26 @@ impl Thread {
 
     pub fn apply(&mut self, event: Event) {
         match event {
+            Event::Replay(replay) => {
+                let mut user_id = None;
+                for update in replay {
+                    match update {
+                        crate::agent::ReplayUpdate::User { message_id, text } => {
+                            if message_id.is_some() && message_id == user_id
+                                && let Some(Block::User(message)) = self.blocks.last_mut()
+                            {
+                                message.text = format!("{}{}", message.text, text).into();
+                            } else {
+                                self.turn_start = self.blocks.len();
+                                self.blocks.push(Block::User(Message { text: text.into(), at: None, from: Sender::Person }));
+                            }
+                            user_id = message_id;
+                        }
+                        crate::agent::ReplayUpdate::Activity(event) => self.apply(event),
+                    }
+                }
+                self.turn_start = self.blocks.len();
+            }
             Event::Ready { settings, session, history, supports_steering, .. } => {
                 self.ready = true;
                 self.supports_steering = supports_steering;
@@ -901,6 +950,7 @@ impl Thread {
             // Limits are the account's, not the thread's: the workspace keeps them.
             Event::RateLimit(_) => {}
             Event::Commands(commands) => self.commands = commands,
+            Event::Integrations(integrations) => self.integrations = integrations,
             Event::Title(title) => {
                 if !title.trim().is_empty() {
                     self.title = title.into();
@@ -1770,4 +1820,3 @@ mod tests {
         assert!(matches!(t.blocks.last(), Some(Block::SignIn { .. })) && t.problem.is_none());
     }
 }
-

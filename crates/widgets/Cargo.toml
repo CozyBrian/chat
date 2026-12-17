@@ -6,6 +6,7 @@ rust-version.workspace = true
 description = "Chat's self-contained interface pieces: theme, menus, syntax, selection, terminal"
 
 [dependencies]
+subsecond = { version = "=0.7.10", optional = true }
 chat-core.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true
@@ -25,7 +26,11 @@ tree-sitter = "0.25"
 tree-sitter-prisma-io = "1.6.0"
 tree-sitter-language = "0.1"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc.workspace = true
+
 [features]
+hot-reload = ["dep:subsecond"]
 # Helpers the app's end-to-end tests drive the widgets with.
 test-support = []
 

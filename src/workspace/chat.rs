@@ -93,9 +93,7 @@ impl Workspace {
                         .hover(|s| s.bg(rgb(colors.hover)))
                         .child("Review changes")
                         .on_click(cx.listener(|s, _, _, cx| {
-                            s.side = Side::Changes;
-                            s.side_open = true;
-                            cx.notify();
+                            s.open_side(Side::Changes, cx);
                         })),
                 ),
         )
@@ -131,13 +129,17 @@ impl Workspace {
         self.selection.borrow_mut().forget_layout();
         self.mark_quotes(thread.id, colors, cx);
         let transcript = if thread.blocks.is_empty() && thread.problem.is_none() {
-            col()
+            div()
+                .relative()
                 .flex_1()
                 .size_full()
-                .items_center()
-                .justify_center()
-                .p_6()
-                .child(super::retro_mac::RetroMac::new(colors, self.composer.read(cx).value().replace(super::composer::doc::OBJ, "")))
+                .when(!self.prefs_open && !self.launcher.open && self.popup.is_none(), |s| {
+                    s.child(super::ink_field::InkField::new(colors, thread.id))
+                })
+                .child(
+                    col().size_full().items_center().justify_center().p_6()
+                        .child(super::retro_mac::RetroMac::new(colors, self.composer.read(cx).value().replace(super::composer::doc::OBJ, ""))),
+                )
                 .into_any_element()
         } else {
             // Only the rows in view are laid out, however long the thread.
@@ -206,6 +208,7 @@ impl Workspace {
                 .into_any_element()
         };
         col()
+            .relative()
             .group(CHAT_DROP)
             .size_full()
             .debug_selector(|| "chat".into())
@@ -239,6 +242,10 @@ impl Workspace {
             }))
             .children(self.child_requests(colors, thread, cx))
             .child(div().flex_shrink_0().w_full().child(self.composer_view(colors, thread, window, cx)))
+            .when(self.settings.shooting_stars == Some(true), |s| s.child(super::stars::ShootingStarsField::new(colors)))
+            .when(self.settings.snow == Some(true), |s| s.child(super::snow::SnowField::new(
+                colors, self.anchors.clone(), self.snow_typing_pulse, self.snow_typing_u,
+            )))
             .into_any_element()
     }
 

@@ -9,7 +9,7 @@
 //! thread. What was said each way is also kept in a full-text index, for
 //! searching threads by what's in them.
 use crate::{
-    agent::{LimitStatus, RateLimit, Step},
+    agent::{LimitStatus, RateLimit, Step, Tokens},
     missions::{self, Mission},
     model::{Block, Project, Thread, ThreadState, TurnRecord},
     settings::{self, AgentSpec},
@@ -191,11 +191,13 @@ impl Store {
                 thread.state = row.state;
                 thread.unread = row.unread;
                 thread.session_id = row.session;
+                thread.linked_session = row.linked_session;
                 thread.picks = row.picks;
                 thread.worktrees = row.worktrees;
                 thread.plan = row.plan;
                 thread.usage = row.usage;
                 thread.cost = row.cost;
+                thread.spent_tokens = row.tokens;
                 thread.turn_began = row.turn_began;
                 thread.created_at = row.created_at;
                 thread.active_at = row.active_at;
@@ -215,13 +217,17 @@ impl Store {
 
     fn read_threads(&self, project: &str) -> rusqlite::Result<Vec<ThreadRow>> {
         let mut query = self.read.prepare_cached(
-            "SELECT t.id, title, agent, state, unread, session, picks, worktrees, plan, usage, cost,
-                    turn_began, created_at, active_at, saved_at, parent, root, hidden, last_mode, queued
+            "SELECT t.id, title, t.agent, state, unread, session, picks, worktrees, plan, usage, t.cost,
+                    turn_began, created_at, active_at, saved_at, parent, root, hidden, last_mode, queued,
+                    coalesce(sum(u.input), 0), coalesce(sum(u.output), 0),
+                    coalesce(sum(u.cache_read), 0), coalesce(sum(u.cache_write), 0), linked_session
              FROM threads t JOIN projects p ON p.id = t.project
-             WHERE p.path = ?1 ORDER BY t.position",
+             LEFT JOIN turns u ON u.thread = t.id
+             WHERE p.path = ?1 GROUP BY t.id ORDER BY t.position",
         )?;
         let rows = query.query_map([project], |r| {
             let json = |i: usize| r.get::<_, Option<String>>(i);
+            let count = |i| r.get::<_, i64>(i).map(|n| n.max(0) as u64);
             Ok(ThreadRow {
                 id: r.get(0)?,
                 title: r.get(1)?,
@@ -243,6 +249,8 @@ impl Store {
                 hidden: r.get(17)?,
                 last_mode: r.get(18)?,
                 queued: parse(json(19)?).unwrap_or_default(),
+                tokens: Tokens { input: count(20)?, output: count(21)?, cache_read: count(22)?, cache_write: count(23)? },
+                linked_session: r.get(24)?,
             })
         })?;
         rows.collect()
@@ -319,6 +327,7 @@ impl Store {
                                 parent: t.parent,
                                 root: t.root,
                                 hidden: t.hidden,
+                                linked_session: t.linked_session,
                                 last_mode: t.last_mode.clone(),
                                 queued: json(&t.queued),
                             }),
@@ -495,6 +504,8 @@ struct ThreadRow {
     hidden: bool,
     last_mode: Option<String>,
     queued: Vec<crate::model::QueuedMessage>,
+    tokens: Tokens,
+    linked_session: bool,
 }
 
 /// Everything one save writes. Plain data, so it can cross to the thread that
@@ -550,6 +561,7 @@ struct LinkPlan {
     parent: Option<i64>,
     root: Option<i64>,
     hidden: bool,
+    linked_session: bool,
     last_mode: Option<String>,
     queued: String,
 }
@@ -729,8 +741,8 @@ fn write_thread(tx: &rusqlite::Transaction, project: i64, t: &ThreadPlan, saved_
     ])?;
     // Apart from the rest: old threads are imported before these columns exist.
     if let Some(l) = &t.links {
-        tx.prepare_cached("UPDATE threads SET parent = ?2, root = ?3, hidden = ?4, last_mode = ?5, queued = ?6 WHERE id = ?1")?
-            .execute(params![t.id, l.parent, l.root, l.hidden, l.last_mode, l.queued])?;
+        tx.prepare_cached("UPDATE threads SET parent = ?2, root = ?3, hidden = ?4, last_mode = ?5, queued = ?6, linked_session = ?7 WHERE id = ?1")?
+            .execute(params![t.id, l.parent, l.root, l.hidden, l.last_mode, l.queued, l.linked_session])?;
     }
     let Some(blocks) = &t.blocks else { return Ok(()) };
     for block in &blocks.writes {
@@ -1047,6 +1059,8 @@ mod tests {
         assert_eq!(h.turns.len(), 1);
         let t = &h.turns[0];
         assert_eq!((t.thread, t.project.as_str(), t.tokens, t.cost), (projects[0].threads[0].stored, "", tokens, 0.5));
+        let reopened = store.load(&projects[0], &agents, 0, &mut 0);
+        assert_eq!(reopened[0].reported_tokens(), tokens);
         assert_eq!(t.models, vec![("claude-opus-5-5".to_string(), tokens)]);
         assert_eq!(t.tools, vec![("Edit".to_string(), 3, 1)]);
         assert_eq!((t.adds, t.dels, t.files, t.allowed, t.denied), (12, 4, 2, 2, 1));

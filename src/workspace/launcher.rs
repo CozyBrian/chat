@@ -5,6 +5,7 @@
 //! current file's, through its language servers.
 use super::{ui::*, *};
 use crate::lsp::Client;
+use crate::settings::ColorTheme;
 use futures::FutureExt;
 use lsp_types::{
     DocumentSymbolParams, DocumentSymbolResponse, OneOf, Range as LspRange, SymbolKind, TextDocumentIdentifier, WorkspaceSymbolParams,
@@ -38,7 +39,11 @@ pub(super) struct Launcher {
     pub selected: usize,
     pub scroll: ScrollHandle,
     pub symbols: Symbols,
+    themes: Option<ThemeFilter>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThemeFilter { All, Light, Dark }
 
 /// Symbols the servers found for what's typed after `#` or `@`.
 #[derive(Default)]
@@ -211,22 +216,28 @@ fn from_document(server: u64, path: &Path, found: Option<DocumentSymbolResponse>
 impl Launcher {
     pub fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search tabs, threads and commands, # for symbols, @ in this file…"));
-        cx.subscribe(&input, |s, _, e: &gpui_component::input::InputEvent, cx| {
+        cx.subscribe_in(&input, window, |s, _, e: &gpui_component::input::InputEvent, window, cx| {
             if let gpui_component::input::InputEvent::Change = e {
-                s.launcher.selected = 0;
-                s.launcher.scroll.scroll_to_item(0);
-                s.refresh_symbols(cx);
-                s.rank_symbols(cx);
+                if s.launcher.themes.is_some() {
+                    s.select_current_theme_row(window, cx);
+                } else {
+                    s.launcher.selected = 0;
+                    s.launcher.scroll.scroll_to_item(0);
+                    s.refresh_symbols(cx);
+                    s.rank_symbols(cx);
+                }
                 cx.notify();
             }
         })
         .detach();
-        Self { input, open: false, selected: 0, scroll: ScrollHandle::new(), symbols: Symbols::default() }
+        Self { input, open: false, selected: 0, scroll: ScrollHandle::new(), symbols: Symbols::default(), themes: None }
     }
 }
 
 enum Target {
     Command(Box<dyn Action>),
+    ThemePicker,
+    Theme(ColorTheme),
     /// A tab of the current project, by its id.
     Tab(usize),
     /// A thread by its project's index and its own id.
@@ -249,6 +260,7 @@ struct Item {
 fn commands() -> Vec<(&'static str, Icon, Box<dyn Action>)> {
     vec![
         ("New Thread", Glyph::Compose.into(), Box::new(NewThread)),
+        ("Open Claude Code Session…", Glyph::Claude.into(), Box::new(OpenClaudeSessions)),
         ("Open Terminal", Glyph::Terminal.into(), Box::new(OpenTerminal)),
         ("Open Browser", Glyph::Globe.into(), Box::new(OpenBrowser)),
         ("Go to File", IconName::Search.into(), Box::new(FindInFiles)),
@@ -259,6 +271,7 @@ fn commands() -> Vec<(&'static str, Icon, Box<dyn Action>)> {
         ("Show Context", Glyph::Gauge.into(), Box::new(ShowContext)),
         ("Show Changes", Glyph::FileDiff.into(), Box::new(ShowChanges)),
         ("Show Files", Glyph::Files.into(), Box::new(ShowFiles)),
+        ("Show Integrations", Glyph::Plug.into(), Box::new(ShowIntegrations)),
         ("Toggle Threads Sidebar", IconName::PanelLeft.into(), Box::new(ToggleThreads)),
         ("Toggle Side Panel", IconName::PanelRight.into(), Box::new(ToggleSide)),
         ("Next Tab", IconName::ChevronRight.into(), Box::new(NextTab)),
@@ -319,6 +332,9 @@ impl Workspace {
         if !self.launcher.open {
             self.open_launcher(window, cx);
         }
+        if self.launcher.themes.take().is_some() {
+            self.apply_appearance(window, cx);
+        }
         self.launcher.input.update(cx, |s, cx| {
             s.set_value(prefix.to_string(), window, cx);
             s.focus(window, cx);
@@ -329,18 +345,81 @@ impl Workspace {
     }
 
     pub(super) fn close_launcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.launcher.themes.take().is_some() {
+            self.apply_appearance(window, cx);
+        }
         self.launcher.symbols = Symbols::default();
         self.launcher.open = false;
         self.give_back_focus(window, cx);
         cx.notify();
     }
 
+    pub(super) fn open_theme_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.launcher.open {
+            self.open_launcher(window, cx);
+        }
+        self.launcher.themes = Some(ThemeFilter::All);
+        self.launcher.input.update(cx, |input, cx| {
+            if !input.value().is_empty() {
+                input.set_value("", window, cx);
+            }
+            input.focus(window, cx);
+        });
+        self.select_current_theme_row(window, cx);
+        cx.notify();
+    }
+
+    fn select_current_theme_row(&mut self, window: &Window, cx: &App) {
+        let appearance = self.settings.appearance;
+        let dark = crate::theme::resolved_dark(appearance.appearance_mode, window.appearance());
+        let current = appearance.palette(dark);
+        self.launcher.selected = if self.launcher.input.read(cx).value().trim().is_empty() {
+            self.launcher_items(cx).iter().position(|item| {
+                matches!(item.target, Target::Theme(theme) if theme == current)
+            }).unwrap_or(0)
+        } else {
+            0
+        };
+        self.launcher.scroll.scroll_to_item(self.launcher.selected);
+    }
+
+    fn theme_items(&self, filter: ThemeFilter, query: &[char]) -> Vec<Item> {
+        let mut items = Vec::new();
+        for (kind, section, glyph, themes) in [
+            (ThemeFilter::Light, "Light Themes", IconName::Sun, ColorTheme::LIGHT),
+            (ThemeFilter::Dark, "Dark Themes", IconName::Moon, ColorTheme::DARK),
+        ] {
+            if filter != ThemeFilter::All && filter != kind {
+                continue;
+            }
+            let selected = self.settings.appearance.palette(kind == ThemeFilter::Dark);
+            let mut group: Vec<_> = themes.iter().filter_map(|&theme| {
+                let rank = score(query, theme.label())?;
+                Some((rank, Item {
+                    icon: glyph.clone().into(),
+                    name: theme.label().into(),
+                    detail: if selected == theme { "Saved palette".into() } else { String::new() },
+                    target: Target::Theme(theme),
+                    section,
+                }))
+            }).collect();
+            if !query.is_empty() {
+                group.sort_by(|a, b| b.0.cmp(&a.0));
+            }
+            items.extend(group.into_iter().map(|(_, item)| item));
+        }
+        items
+    }
+
     /// Everything the panel offers for what's typed, best first.
     fn launcher_items(&self, cx: &App) -> Vec<Item> {
+        let query: Vec<char> = self.launcher.input.read(cx).value().to_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
+        if let Some(filter) = self.launcher.themes {
+            return self.theme_items(filter, &query);
+        }
         if self.symbol_mode(cx) {
             return Vec::new();
         }
-        let query: Vec<char> = self.launcher.input.read(cx).value().to_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
         let many_projects = self.projects.len() > 1;
         let mut items = Vec::new();
         for t in self.tabs.iter().enumerate().filter(|(i, t)| *i != self.active && t.kind != TabKind::Chat).map(|(_, t)| t) {
@@ -366,6 +445,10 @@ impl Workspace {
         for (name, icon, action) in commands() {
             items.push(Item { icon, name: name.into(), detail: String::new(), target: Target::Command(action), section: "Commands" });
         }
+        items.push(Item {
+            icon: IconName::Palette.into(), name: "Change Color Theme…".into(), detail: String::new(),
+            target: Target::ThemePicker, section: "Commands",
+        });
         if !query.is_empty() {
             for (i, project) in self.projects.iter().enumerate().filter(|(i, _)| *i != self.project) {
                 items.push(Item {
@@ -384,7 +467,7 @@ impl Workspace {
         items
     }
 
-    pub(super) fn launcher_step(&mut self, step: isize, cx: &mut Context<Self>) {
+    pub(super) fn launcher_step(&mut self, step: isize, window: &Window, cx: &mut Context<Self>) {
         let symbols = self.symbol_mode(cx);
         let n = if symbols { self.launcher.symbols.shown.len() } else { self.launcher_items(cx).len() };
         if n == 0 {
@@ -395,6 +478,11 @@ impl Workspace {
             self.launcher.symbols.scroll.scroll_to_item(self.launcher.selected, ScrollStrategy::Top);
         } else {
             self.launcher.scroll.scroll_to_item(self.launcher.selected);
+            if self.launcher.themes.is_some()
+                && let Some(Item { target: Target::Theme(theme), .. }) = self.launcher_items(cx).get(self.launcher.selected)
+            {
+                self.preview_theme(*theme, window, cx);
+            }
         }
         cx.notify();
     }
@@ -412,11 +500,22 @@ impl Workspace {
             }
             items.swap_remove(index).target
         };
+        if matches!(target, Target::ThemePicker) {
+            self.open_theme_picker(window, cx);
+            return;
+        }
+        if let Target::Theme(theme) = target {
+            self.launcher.themes = None;
+            self.close_launcher(window, cx);
+            self.select_theme(theme, window, cx);
+            return;
+        }
         // What's picked decides where focus goes; what had it may not be
         // showing any more.
         self.return_focus = Some(self.focus.clone());
         self.close_launcher(window, cx);
         match target {
+            Target::ThemePicker | Target::Theme(_) => unreachable!(),
             Target::Command(action) => window.dispatch_action(action, cx),
             Target::Tab(id) => {
                 if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
@@ -454,6 +553,11 @@ impl Workspace {
             });
             let shortcut = match &item.target {
                 Target::Command(action) => Kbd::binding_for_action(action.as_ref(), None, window),
+                Target::ThemePicker => Some(Kbd::new(Keystroke::parse("cmd-t").expect("valid shortcut"))),
+                _ => None,
+            };
+            let theme = match item.target {
+                Target::Theme(theme) => Some(theme),
                 _ => None,
             };
             let detail = (!item.detail.is_empty()).then(|| (SharedString::from(item.detail.clone()), Hsla::from(rgb(colors.quiet))));
@@ -470,6 +574,13 @@ impl Workspace {
                 .child(icon(item.icon.clone()).text_color(rgb(colors.muted)))
                 .child(line_with_detail(item.name.clone(), detail, 18.).flex_1().min_w_0())
                 .when_some(shortcut, |s, kbd| s.child(kbd))
+                .when_some(theme, |s, theme| s.on_hover(cx.listener(move |s, hovered: &bool, window, cx| {
+                    if *hovered && s.launcher.selected != i {
+                        s.launcher.selected = i;
+                        s.preview_theme(theme, window, cx);
+                        cx.notify();
+                    }
+                })))
                 .on_click(cx.listener(move |s, _, window, cx| s.launcher_pick(Some(i), window, cx)));
             list = list.child(col().children(heading).child(row));
         }
@@ -531,6 +642,25 @@ impl Workspace {
                                     .prefix(icon(IconName::Search).text_color(rgb(colors.muted))),
                             ),
                     )
+                    .when_some(self.launcher.themes, |s, current| s.child(
+                        row().px_3().py_1().gap_1().children([
+                            (ThemeFilter::All, "All"),
+                            (ThemeFilter::Light, "Light"),
+                            (ThemeFilter::Dark, "Dark"),
+                        ].into_iter().map(|(filter, name)| {
+                            label(colors, name).id(("theme-filter", filter as usize)).px_2().py_1().rounded(px(5.))
+                                .debug_selector(move || format!("theme-filter:{name}"))
+                                .cursor_pointer()
+                                .when(filter == current, |s| s.bg(rgb(colors.selected)).text_color(rgb(colors.text)))
+                                .hover(|s| s.bg(rgb(colors.hover)))
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.launcher.themes = Some(filter);
+                                    s.launcher.selected = 0;
+                                    s.launcher.scroll.scroll_to_item(0);
+                                    cx.notify();
+                                }))
+                        })),
+                    ))
                     .child(list)
                     .children(self.symbol_footer(colors, cx)),
             )
@@ -738,7 +868,7 @@ impl Workspace {
     }
 
     fn symbol_mode(&self, cx: &App) -> bool {
-        !matches!(mode(&self.launcher.input.read(cx).value()), Mode::Everything(_))
+        self.launcher.themes.is_none() && !matches!(mode(&self.launcher.input.read(cx).value()), Mode::Everything(_))
     }
 
     /// Work out which symbols to list, and in what order, for what's typed.

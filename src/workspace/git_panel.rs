@@ -314,8 +314,7 @@ impl Workspace {
         self.git_errors.insert(folder.clone(), super::toast::GitFailure::new(what, output));
         let detail = format!("{conflicts} file{} to settle, listed under Changes", if conflicts == 1 { "" } else { "s" });
         self.show_toast(format!("{what} stopped on conflicts"), Some(detail.into()), Some(super::toast::ToastAction::GitOutput(folder)), cx);
-        self.side_open = true;
-        self.side = Side::Changes;
+        self.open_side(Side::Changes, cx);
         self.git_changes_scroll.set_offset(point(px(0.), px(0.)));
     }
 

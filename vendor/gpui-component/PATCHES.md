@@ -70,6 +70,11 @@ devicePixelRatio, and AppKit maps clicks through the scale. `place` and
 `set_native_visible` go through the host too. objc2, objc2-app-kit and
 objc2-core-foundation are added (macOS, behind `webview`) for it.
 
+`Host::place` leaves the views alone when they're already where it's asked to
+put them. `prepaint` asks on every frame the app draws, and each change of
+geometry is main-thread work in AppKit and WebKit that the page's scrolling
+and typing wait behind.
+
 ## `src/lib.rs`
 
 `actions` is public, so the chat composer (its own text element) can handle

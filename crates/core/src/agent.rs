@@ -3,14 +3,14 @@
 //! only the plain commands and events below, so another transport could feed
 //! the same model.
 use agent_client_protocol::{
-    AcpAgent, AcpAgentConfig, Agent, Client, ErrorCode, LineDirection, UntypedMessage,
+    AcpAgent, AcpAgentConfig, Agent, Client, ErrorCode, JsonRpcMessage, JsonRpcNotification, LineDirection, UntypedMessage,
     schema::ProtocolVersion,
     v1::{
         ConnectionTo,
         schema::{
             CancelNotification, ClientCapabilities, ContentBlock, CreateElicitationRequest, CreateElicitationResponse,
             ElicitationAcceptAction, ElicitationAction, ElicitationCapabilities, ElicitationContentValue,
-            ElicitationFormCapabilities, ElicitationMode, ElicitationPropertySchema, MultiSelectItems, McpServer, McpServerStdio, Implementation, InitializeRequest, LoadSessionRequest, NewSessionRequest,
+            ElicitationFormCapabilities, ElicitationMode, ElicitationPropertySchema, MultiSelectItems, McpServer, McpServerStdio, Implementation, InitializeRequest, ListSessionsRequest, LoadSessionRequest, NewSessionRequest,
             PermissionOptionKind, PlanEntryStatus, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
             RequestPermissionResponse, ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
             SessionConfigOptionCategory, SessionConfigSelectOptions, SessionModeState, SessionNotification,
@@ -25,7 +25,7 @@ use futures::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     ffi::OsStr,
     future::Future,
     path::{Path, PathBuf},
@@ -98,7 +98,7 @@ impl AgentSpec {
         }
     }
 
-    pub(crate) fn uses_claude_adapter(&self) -> bool {
+    pub fn uses_claude_adapter(&self) -> bool {
         Path::new(&self.command).file_name() == Some(OsStr::new("claude-agent-acp"))
             || self.args.iter().any(|arg| {
                 arg == CLAUDE_ACP_PACKAGE
@@ -496,6 +496,8 @@ pub enum Event {
     /// The session is open and can take prompts. `session` is the agent's id
     /// for it, which reopens it later.
     Ready { agent: String, session: String, history: History, settings: Vec<Setting>, supports_steering: bool },
+    /// Older messages replayed by `session/load`, committed only after it succeeds.
+    Replay(Vec<ReplayUpdate>),
     Text(String),
     Thought(String),
     Tool { id: String, patch: ToolPatch },
@@ -512,6 +514,8 @@ pub enum Event {
     TurnUsage(TurnUsage),
     /// The slash commands the agent offers: name and description.
     Commands(Vec<(String, String)>),
+    /// The live inventory Claude Code reports when it initializes a turn.
+    Integrations(Integrations),
     Title(String),
     /// The agent wants a decision before it goes on.
     Permission { id: u64, tool: String, title: String, answers: Vec<Answer> },
@@ -523,6 +527,110 @@ pub enum Event {
     SteerEnded(Result<SteerOutcome, String>),
     /// The connection is gone, with the reason if it wasn't asked for.
     Closed(Option<Failure>),
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct McpStatus {
+    pub name: String,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Integrations {
+    #[serde(rename = "mcp_servers")]
+    pub servers: Option<Vec<McpStatus>>,
+    pub skills: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ClaudeSdkMessage {
+    message: serde_json::Value,
+}
+
+impl JsonRpcMessage for ClaudeSdkMessage {
+    fn matches_method(method: &str) -> bool {
+        method == "_claude/sdkMessage"
+    }
+
+    fn method(&self) -> &'static str {
+        "_claude/sdkMessage"
+    }
+
+    fn to_untyped_message(&self) -> Result<UntypedMessage, agent_client_protocol::Error> {
+        UntypedMessage::new(self.method(), self)
+    }
+
+    fn parse_message(method: &str, params: &serde_json::Value) -> Result<Self, agent_client_protocol::Error> {
+        if !Self::matches_method(method) {
+            return Err(agent_client_protocol::Error::method_not_found());
+        }
+        agent_client_protocol::util::json_cast(params)
+    }
+}
+
+impl JsonRpcNotification for ClaudeSdkMessage {}
+
+#[derive(Debug, PartialEq)]
+pub enum ReplayUpdate {
+    User { message_id: Option<String>, text: String },
+    Activity(Event),
+}
+
+#[derive(Clone, Debug)]
+pub struct SavedSession {
+    pub id: String,
+    pub cwd: PathBuf,
+    pub folders: Vec<PathBuf>,
+    pub title: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+/// List saved sessions via the adapter, without starting or resuming any of them.
+pub async fn list_sessions(spec: AgentSpec) -> Result<Vec<SavedSession>, String> {
+    let config = launch_config(&spec).await.map_err(|e| e.to_string())?;
+    Client.v1().name("chat-session-list")
+        .connect_with(AcpAgent::new(config), async move |connection: ConnectionTo<Agent>| {
+            let ready = connection.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task().await?;
+            if ready.agent_capabilities.session_capabilities.list.is_none() {
+                return Err(agent_client_protocol::Error::new(ErrorCode::METHOD_NOT_FOUND, "This Claude Code adapter doesn't support session listing."));
+            }
+            let mut sessions = Vec::new();
+            let mut ids = HashSet::new();
+            let mut cursors = HashSet::new();
+            let mut cursor = None;
+            loop {
+                let page = connection.send_request(ListSessionsRequest::new().cursor(cursor))
+                    .block_task().await?;
+                for session in page.sessions {
+                    let id = session.session_id.to_string();
+                    if session.cwd.is_absolute() && ids.insert(id.clone()) {
+                        sessions.push(SavedSession {
+                            id, cwd: session.cwd, folders: session.additional_directories,
+                            title: session.title, updated_at: session.updated_at,
+                        });
+                    }
+                }
+                cursor = page.next_cursor;
+                match &cursor {
+                    None => return Ok(sessions),
+                    Some(next) if !cursors.insert(next.clone()) => {
+                        return Err(agent_client_protocol::Error::new(ErrorCode::INTERNAL_ERROR, "The adapter repeated a session list page."));
+                    }
+                    _ => {}
+                }
+            }
+        }).await.map_err(|e| e.to_string())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Reopen {
+    /// A Chat-created session may start fresh if the older one is gone.
+    Normal,
+    /// Linked Claude Code sessions must reopen by the original id.
+    Linked,
+    /// Open a Claude Code session we haven't seen and collect its replay.
+    Import,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -574,6 +682,20 @@ pub fn connect(
     tool: Option<Vec<String>>,
     thread: Option<String>,
 ) -> (UnboundedSender<Command>, UnboundedReceiver<Event>, impl Future<Output = ()> + Send + 'static) {
+    connect_with(spec, cwd, extra, previous, picks, tool, thread, Reopen::Normal)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn connect_with(
+    spec: AgentSpec,
+    cwd: PathBuf,
+    extra: Vec<PathBuf>,
+    previous: Option<String>,
+    picks: Vec<(String, String)>,
+    tool: Option<Vec<String>>,
+    thread: Option<String>,
+    reopen: Reopen,
+) -> (UnboundedSender<Command>, UnboundedReceiver<Event>, impl Future<Output = ()> + Send + 'static) {
     let (command_tx, command_rx) = unbounded();
     let (event_tx, event_rx) = unbounded();
     // Shared so a retry picks up whatever was queued for the first attempt;
@@ -581,7 +703,7 @@ pub fn connect(
     let commands = Arc::new(futures::lock::Mutex::new(command_rx));
     let run = async move {
         let attempt = |stderr: Arc<Mutex<String>>| {
-            run(spec.clone(), cwd.clone(), extra.clone(), previous.clone(), picks.clone(), tool.clone(), thread.clone(), commands.clone(), event_tx.clone(), stderr)
+            run(spec.clone(), cwd.clone(), extra.clone(), previous.clone(), picks.clone(), tool.clone(), thread.clone(), reopen, commands.clone(), event_tx.clone(), stderr)
         };
         let stderr = Arc::new(Mutex::new(String::new()));
         let mut result = attempt(stderr.clone()).await;
@@ -684,8 +806,26 @@ fn session_meta(spec: &AgentSpec) -> Option<serde_json::Map<String, serde_json::
         // With the thread tools' rules, which other agents get from the tool server's instructions.
         let prompt = format!("{SESSION_PROMPT}\n\n{}", crate::thread_tool::INSTRUCTIONS);
         meta.insert("systemPrompt".into(), serde_json::json!({ "append": prompt }));
+        // Only forward the SDK's initialization frame, which contains MCP
+        // connection statuses and available skill names.
+        meta.insert("claudeCode".into(), serde_json::json!({
+            "emitRawSDKMessages": [{ "type": "system", "subtype": "init" }],
+        }));
         meta
     })
+}
+
+async fn launch_config(spec: &AgentSpec) -> Result<AcpAgentConfig, agent_client_protocol::Error> {
+    // Found here rather than at spawn, so a missing command is named along with
+    // where it was looked for instead of surfacing as a bare "os error 2".
+    let (command, path) = find_command(&spec.command)
+        .await
+        .map_err(|message| agent_client_protocol::Error::new(ErrorCode::INTERNAL_ERROR, message))?;
+    let mut config = AcpAgentConfig::new(command).args(spec.args.iter().cloned());
+    if let Some(path) = path {
+        config = config.env("PATH", path);
+    }
+    Ok(config)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -697,19 +837,12 @@ async fn run(
     picks: Vec<(String, String)>,
     tool: Option<Vec<String>>,
     thread: Option<String>,
+    reopen: Reopen,
     commands: Arc<futures::lock::Mutex<UnboundedReceiver<Command>>>,
     events: UnboundedSender<Event>,
     stderr: Arc<Mutex<String>>,
 ) -> Result<(), agent_client_protocol::Error> {
-    // Found here rather than at spawn, so a missing command is named along with
-    // where it was looked for instead of surfacing as a bare "os error 2".
-    let (command, path) = find_command(&spec.command)
-        .await
-        .map_err(|message| agent_client_protocol::Error::new(ErrorCode::INTERNAL_ERROR, message))?;
-    let mut config = AcpAgentConfig::new(command).args(spec.args.iter().cloned());
-    if let Some(path) = path {
-        config = config.env("PATH", path);
-    }
+    let mut config = launch_config(&spec).await?;
     if let Some(thread) = thread {
         config = config.env(THREAD_ENV, thread);
     }
@@ -755,16 +888,36 @@ async fn run(
     let asking = Arc::new(Mutex::new(HashMap::new()));
     let next_id = Arc::new(AtomicU64::new(0));
     // Loading a session replays it as updates; the transcript is already on
-    // screen, so those are dropped until the load answers.
+    // screen on reconnect. For an import, keep them until the load succeeds.
     let replaying = Arc::new(AtomicBool::new(false));
+    let replay = Arc::new(Mutex::new(Vec::new()));
     Client
         .v1()
         .name("chat")
         .on_receive_notification(
             {
-                let (events, replaying) = (events.clone(), replaying.clone());
+                let events = events.clone();
+                let claude = spec.uses_claude_adapter();
+                async move |notification: ClaudeSdkMessage, _cx| {
+                    let message = notification.message;
+                    if claude && message["type"] == "system" && message["subtype"] == "init"
+                        && let Ok(integrations) = serde_json::from_value(message)
+                    {
+                        let _ = events.unbounded_send(Event::Integrations(integrations));
+                    }
+                    Ok(())
+                }
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_notification(
+            {
+                let (events, replaying, replay) = (events.clone(), replaying.clone(), replay.clone());
                 async move |notification: SessionNotification, _cx| {
                     if replaying.load(Ordering::SeqCst) {
+                        if reopen == Reopen::Import && let Some(update) = replay_update(notification.update) {
+                            replay.lock().unwrap().push(update);
+                        }
                         return Ok(());
                     }
                     if let Some(event) = translate(notification.update) {
@@ -842,22 +995,25 @@ async fn run(
             // Reopen the earlier session where the agent can: resume reattaches
             // quietly, load replays it.
             let reopened = match previous.clone() {
-                Some(id) if capabilities.session_capabilities.resume.is_some() => connection
-                    .send_request(ResumeSessionRequest::new(id.clone(), cwd.clone()).additional_directories(extra.clone()).mcp_servers(servers.clone()).meta(meta.clone()))
-                    .block_task()
-                    .await
-                    .ok()
-                    .map(|r| (id, r.config_options, r.modes)),
+                Some(id) if reopen != Reopen::Import && capabilities.session_capabilities.resume.is_some() => {
+                    let resumed = connection
+                        .send_request(ResumeSessionRequest::new(id.clone(), cwd.clone()).additional_directories(extra.clone()).mcp_servers(servers.clone()).meta(meta.clone()))
+                        .block_task().await;
+                    optional_reopen(resumed, reopen)?.map(|r| (id, r.config_options, r.modes))
+                }
                 Some(id) if capabilities.load_session => {
                     replaying.store(true, Ordering::SeqCst);
                     let loaded = connection.send_request(LoadSessionRequest::new(id.clone(), cwd.clone()).additional_directories(extra.clone()).mcp_servers(servers.clone()).meta(meta.clone())).block_task().await;
                     replaying.store(false, Ordering::SeqCst);
-                    loaded.ok().map(|r| (id, r.config_options, r.modes))
+                    optional_reopen(loaded, reopen)?.map(|r| (id, r.config_options, r.modes))
                 }
                 _ => None,
             };
             let (session_id, options, modes, history) = match reopened {
                 Some((id, options, modes)) => (id.into(), options, modes, History::Kept),
+                None if reopen != Reopen::Normal => {
+                    return Err(agent_client_protocol::Error::new(ErrorCode::METHOD_NOT_FOUND, "The adapter cannot reopen this Claude Code session."));
+                }
                 None => {
                     let session = connection.send_request(NewSessionRequest::new(cwd).additional_directories(extra).mcp_servers(servers).meta(meta)).block_task().await?;
                     let history = if previous.is_some() { History::Lost } else { History::New };
@@ -898,6 +1054,10 @@ async fn run(
                     }
                     Some(_) => {}
                 }
+            }
+            if reopen == Reopen::Import {
+                let replay = std::mem::take(&mut *replay.lock().unwrap());
+                let _ = events.unbounded_send(Event::Replay(replay));
             }
             let _ = events.unbounded_send(Event::Ready {
                 agent: ready.agent_info.map(|i| i.title.unwrap_or(i.name)).unwrap_or_else(|| spec.name.clone()),
@@ -1413,6 +1573,29 @@ fn claude_meta<'a>(meta: Option<&'a Meta>, key: &str) -> Option<&'a serde_json::
 /// The tool call of the subagent that sent an update, when one did.
 fn parent(meta: Option<&Meta>) -> Option<String> {
     claude_meta(meta, "parentToolUseId")?.as_str().map(str::to_string)
+}
+
+fn optional_reopen<T>(result: Result<T, agent_client_protocol::Error>, reopen: Reopen) -> Result<Option<T>, agent_client_protocol::Error> {
+    match result {
+        Ok(response) => Ok(Some(response)),
+        Err(_) if reopen == Reopen::Normal => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn replay_update(update: SessionUpdate) -> Option<ReplayUpdate> {
+    if let SessionUpdate::UserMessageChunk(chunk) = update {
+        return Some(ReplayUpdate::User {
+            message_id: chunk.message_id.map(|id| id.to_string()),
+            text: text(chunk.content)?,
+        });
+    }
+    match translate(update)? {
+        event @ (Event::Text(_) | Event::Thought(_) | Event::Tool { .. } | Event::Sub { .. } | Event::Plan(_)) => {
+            Some(ReplayUpdate::Activity(event))
+        }
+        _ => None,
+    }
 }
 
 fn translate(update: SessionUpdate) -> Option<Event> {

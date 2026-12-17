@@ -145,7 +145,7 @@ impl Workspace {
         let id = self.new_browser(url, roots, root, window, cx);
         let showing = project == self.project && self.current_thread().is_some_and(|t| t.id == thread);
         let tabs = self.project_tabs(project).expect("checked above");
-        tabs.push(Tab { id, kind: TabKind::Browser(id), pinned: false });
+        tabs.push(Tab { id, kind: TabKind::Browser(id), pinned: false, preview: false });
         let at = tabs.len() - 1;
         if showing {
             self.active = at;

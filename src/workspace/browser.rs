@@ -393,9 +393,12 @@ impl BrowserView {
         let events = cx.spawn_in(window, async move |this, cx| {
             use futures::StreamExt;
             while let Some(event) = events.next().await {
+                // Drawn again only for what shows: a page can log a great deal, and
+                // each redraw of the window holds up the page's own scrolling.
                 let alive = this.update_in(cx, |s, window, cx| {
-                    s.handle(event, window, cx);
-                    cx.notify();
+                    if s.handle(event, window, cx) {
+                        cx.notify();
+                    }
                 });
                 if alive.is_err() {
                     break;
@@ -457,9 +460,15 @@ impl BrowserView {
         }
     }
 
-    fn handle(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+    /// Take in what the page reports: whether anything the app draws changed.
+    fn handle(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) -> bool {
         match event {
-            Event::Title(title) => self.title = title,
+            Event::Title(title) => {
+                if self.title == title {
+                    return false;
+                }
+                self.title = title;
+            }
             Event::Started(url) => {
                 self.loading = true;
                 self.allowed.forget_served();
@@ -483,13 +492,10 @@ impl BrowserView {
             Event::Page(PageMessage::AnnotateOff) => self.annotating = false,
             Event::Page(PageMessage::AnnotateOn) => self.annotating = true,
             // The view is asked where it is: a page's word for it isn't taken.
-            Event::Page(PageMessage::Moved) => {
-                if let Ok(url) = self.webview.read(cx).raw().url()
-                    && url != self.url
-                {
-                    self.set_url(url, window, cx);
-                }
-            }
+            Event::Page(PageMessage::Moved) => match self.webview.read(cx).raw().url() {
+                Ok(url) if url != self.url => self.set_url(url, window, cx),
+                _ => return false,
+            },
             // Saved to canvas.json; the board reads it again when the watcher sees it.
             Event::Page(PageMessage::CanvasEdit { change }) => {
                 if let Some(dir) = self.canvas_dir()
@@ -498,19 +504,24 @@ impl BrowserView {
                     let why = serde_json::to_string(&why).unwrap_or_default();
                     self.eval(&format!("console.error({why})"), cx);
                 }
+                return false;
             }
+            // Kept for the agent, and nothing on screen shows them.
             Event::Page(PageMessage::Result { id, ok, value }) => {
                 if let Some(result) = self.results.remove(&id) {
                     let _ = result.send((ok, value));
                 }
+                return false;
             }
             Event::Page(PageMessage::Console { level, text }) => {
                 if self.console.len() == CONSOLE_LINES {
                     self.console.pop_front();
                 }
                 self.console.push_back(ConsoleLine { level, text });
+                return false;
             }
         }
+        true
     }
 
     fn set_url(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -923,6 +934,12 @@ fn bare_button(id: &'static str, name: impl Into<Icon>) -> Button {
 
 impl Render for BrowserView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::hot_reload::render(|| self.render_browser(cx))
+    }
+}
+
+impl BrowserView {
+    fn render_browser(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let colors = palette(cx);
         // Pages the app makes look like the app, light or dark as it is.
         let theme = super::canvas_view::theme_css(&colors, &crate::theme::ui_font(), &crate::theme::mono(), crate::theme::ui_size());
@@ -1174,7 +1191,7 @@ impl Workspace {
         let project = self.current_project();
         let (roots, root) = (project.roots(), project.path.clone());
         let id = self.new_browser(&url, roots, root, window, cx);
-        self.tabs.push(Tab { id, kind: TabKind::Browser(id), pinned: false });
+        self.tabs.push(Tab { id, kind: TabKind::Browser(id), pinned: false, preview: false });
         self.active = self.tabs.len() - 1;
         if url == "about:blank"
             && let Some(Ok(b)) = self.browsers.get(&id)
@@ -1281,7 +1298,7 @@ impl Workspace {
     /// Show the page whose tab is active and hide the rest; all of them while
     /// a menu or card of the app's own is open, as those would be drawn under it.
     pub(super) fn sync_browsers(&self, cx: &mut Context<Self>) {
-        let covered = self.popup.is_some() || self.renaming.is_some() || self.creating.is_some() || self.dashboard.is_some();
+        let covered = self.popup.is_some() || self.renaming.is_some() || self.creating.is_some() || self.dashboard.is_some() || self.run_log.covers();
         let active = match self.tabs.get(self.active).map(|t| &t.kind) {
             Some(TabKind::Browser(id)) if !covered => Some(*id),
             _ => None,

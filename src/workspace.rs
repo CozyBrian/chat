@@ -6,11 +6,18 @@ mod browser;
 mod browser_agent;
 mod canvas_view;
 mod dev_servers;
+mod project_servers;
 mod served;
 mod chat;
+mod claude_sessions;
+mod ink_field;
+mod appearance;
+mod snow;
+mod stars;
 mod comments;
 mod confetti;
 mod composer_view;
+mod context_details;
 mod commands;
 use chat_widgets::composer;
 mod dashboard;
@@ -51,7 +58,7 @@ mod threads;
 mod transcript;
 mod usage;
 mod working;
-use chat_widgets::bubble;
+use chat_widgets::surface_motion::Motion;
 pub use terminal::init_terminal_keys;
 mod ui;
 #[cfg(test)]
@@ -92,9 +99,13 @@ actions!(
         ShowContext,
         ShowChanges,
         ShowFiles,
+        ShowIntegrations,
+        ShowServers,
         OpenTerminal,
         OpenBrowser,
         OpenPreferences,
+        OpenClaudeSessions,
+        OpenThemePicker,
         AddToChat,
         GoToDefinition,
         FindReferences,
@@ -171,6 +182,8 @@ pub struct Tab {
     pub kind: TabKind,
     /// Held at the start of the strip beside the chat, and not closed with the rest.
     pub pinned: bool,
+    /// A temporary file tab that the Files sidebar can replace.
+    pub preview: bool,
 }
 impl Tab {
     /// The chat always stays; a pinned tab stays until it's unpinned.
@@ -185,14 +198,18 @@ pub enum Side {
     Context,
     Changes,
     Files,
+    Integrations,
+    Servers,
 }
 impl Side {
-    pub const ALL: [Side; 3] = [Side::Context, Side::Changes, Side::Files];
+    pub const ALL: [Side; 5] = [Side::Context, Side::Changes, Side::Files, Side::Integrations, Side::Servers];
     pub fn title(self) -> &'static str {
         match self {
             Side::Context => "Context",
             Side::Changes => "Changes",
             Side::Files => "Files",
+            Side::Integrations => "Integrations",
+            Side::Servers => "Servers",
         }
     }
 }
@@ -264,7 +281,9 @@ pub struct Workspace {
     tab_in_view: std::cell::Cell<Option<usize>>,
     side: Side,
     threads_open: bool,
+    threads_motion: Motion,
     side_open: bool,
+    side_motion: Motion,
     /// Folders open in the Files page.
     expanded: HashSet<PathBuf>,
     /// Folder listings, read when a folder is opened and again whenever git
@@ -309,6 +328,10 @@ pub struct Workspace {
     /// Each project's prototyping canvases, by its folder, re-read as agents make them.
     prototypes: HashMap<Option<PathBuf>, Vec<browser::CanvasEntry>>,
     /// Dev servers each thread's agent started, by thread id, read while the Context panel shows.
+    project_servers: HashMap<ProjectId, project_servers::ProjectServers>,
+    watching_project_servers: bool,
+    /// A server's log in a window of its own over the app.
+    run_log: project_servers::LogWindow,
     thread_servers: HashMap<usize, Vec<dev_servers::DevServer>>,
     /// The browser tab each thread's agent works in, by thread id.
     agent_browsers: HashMap<usize, usize>,
@@ -368,7 +391,7 @@ pub struct Workspace {
     /// view sat when it began. New output waits to pin until it lifts.
     holding_transcript: Option<Pixels>,
     thread_panels: Entity<ResizableState>,
-    side_panels: Entity<ResizableState>,
+    side_width: Pixels,
     popup: Option<Entity<Menu>>,
     popup_position: Point<Pixels>,
     /// The popover's corner that sits at `popup_position`: menus low in the window open upward.
@@ -376,13 +399,9 @@ pub struct Workspace {
     popup_anchor: Option<&'static str>,
     /// The editor the code menu was opened over, which gets focus back when it closes.
     menu_editor: Option<Entity<gpui_component::input::InputState>>,
-    /// When the popover opened, and the point on its trigger its drop grows from.
-    popup_opened: Instant,
-    popup_from: Point<Pixels>,
-    /// Where the open popover settled, for its drop to close from.
-    popup_settled: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
-    /// A popover's drop running back into its trigger.
-    popup_closing: Option<bubble::Closing>,
+    popup_motion: Motion,
+    /// The outgoing menu, retained only for its fade.
+    popup_closing: Option<Entity<Menu>>,
     /// The trigger whose menu a mouse-down just closed, so its click doesn't reopen it.
     dismissed: Option<(&'static str, Instant)>,
     /// Where each popover trigger was last painted.
@@ -398,8 +417,11 @@ pub struct Workspace {
     installing: bool,
     restart_pending: bool,
     prefs_open: bool,
-    prefs_window: Option<AnyWindowHandle>,
+    prefs_motion: Motion,
+    prefs_return_focus: Option<FocusHandle>,
     prefs_focus: FocusHandle,
+    snow_typing_pulse: u64,
+    snow_typing_u: Option<f32>,
     /// The settings page showing, the search across them, and the page's scroll.
     prefs_section: preferences::Section,
     prefs_search: Entity<InputState>,
@@ -407,7 +429,9 @@ pub struct Workspace {
     /// Installed font families, listed once when a font menu first opens.
     font_names: Rc<std::cell::OnceCell<Vec<String>>>,
     /// Instruction files found for each project (by folder; `None` for chats).
-    instructions: HashMap<Option<PathBuf>, Vec<(PathBuf, &'static str)>>,
+    instructions: HashMap<Option<PathBuf>, Vec<context_details::Instruction>>,
+    context_note: Option<Task<()>>,
+    claude_session_open: Option<Task<()>>,
     /// Tool calls opened to show their full command and output, by thread and block.
     open_tools: HashSet<(usize, usize)>,
     /// Finished turns whose folded activity is shown, by thread and the turn's closing block.
@@ -550,6 +574,8 @@ pub struct Workspace {
     /// and whether that's been toggled yet (so a closed fold doesn't animate
     /// shut when the window first opens).
     fold_open: bool,
+    rail_preview: Option<(crate::model::ProjectId, Bounds<Pixels>)>,
+    rail_preview_leave: Option<Task<()>>,
     fold_toggled: bool,
     /// Where files dragged from Finder over the Files page would land.
     file_drop: Option<FileDrop>,
@@ -611,6 +637,16 @@ impl Workspace {
         })
         .detach();
         cx.observe(&composer, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&composer, |s, input, event: &gpui_component::input::InputEvent, cx| {
+            if s.settings.snow == Some(true) && matches!(event, gpui_component::input::InputEvent::Change) {
+                let input = input.read(cx);
+                let column = input.value().get(..input.cursor())
+                    .and_then(|before| before.rsplit('\n').next())
+                    .map_or(0, |line| line.chars().count());
+                s.snow_typing_pulse = s.snow_typing_pulse.wrapping_add(1);
+                s.snow_typing_u = Some(0.08 + (column as f32 / 64.).min(0.84));
+            }
+        }).detach();
         detached::listen_for_drag_ends(cx);
         let thread_find = cx.new(|cx| InputState::new(window, cx).placeholder("Find in thread"));
         cx.subscribe(&thread_find, |s, _, e: &gpui_component::input::InputEvent, cx| {
@@ -674,12 +710,14 @@ impl Workspace {
             projects,
             thread: 0,
             next_thread,
-            tabs: vec![Tab { id: 0, kind: TabKind::Chat, pinned: false }],
+            tabs: vec![Tab { id: 0, kind: TabKind::Chat, pinned: false, preview: false }],
             active: 0,
             next_tab: 1,
             side: Side::Context,
             threads_open: true,
+            threads_motion: Motion::opening(0),
             side_open: true,
+            side_motion: Motion::opening(0),
             expanded: HashSet::new(),
             listings: HashMap::new(),
             listings_revision: 0,
@@ -701,6 +739,9 @@ impl Workspace {
             browsers: HashMap::new(),
             agent_browsers: HashMap::new(),
             prototypes: HashMap::new(),
+            project_servers: HashMap::new(),
+            watching_project_servers: false,
+            run_log: project_servers::LogWindow::new(cx),
             thread_servers: HashMap::new(),
             views: HashMap::new(),
             thread_search,
@@ -736,15 +777,13 @@ impl Workspace {
             follow: true,
             holding_transcript: None,
             thread_panels: cx.new(|_| ResizableState::default()),
-            side_panels: cx.new(|_| ResizableState::default()),
+            side_width: px(300.),
             popup: None,
             popup_position: Point::default(),
             popup_corner: Corner::TopLeft,
             popup_anchor: None,
             menu_editor: None,
-            popup_opened: Instant::now(),
-            popup_from: Point::default(),
-            popup_settled: Rc::default(),
+            popup_motion: Motion::opening(0),
             popup_closing: None,
             dismissed: None,
             anchors: Rc::default(),
@@ -754,13 +793,18 @@ impl Workspace {
             installing: false,
             restart_pending: false,
             prefs_open: false,
-            prefs_window: None,
+            prefs_motion: Motion::opening(0).closing(0),
+            prefs_return_focus: None,
             prefs_focus: cx.focus_handle(),
+            snow_typing_pulse: 0,
+            snow_typing_u: None,
             prefs_section: Default::default(),
             prefs_search,
             prefs_page_scroll: ScrollHandle::new(),
             font_names: Rc::default(),
             instructions: HashMap::new(),
+            context_note: None,
+            claude_session_open: None,
             open_tools: HashSet::new(),
             open_summaries: HashSet::new(),
             thought_selection: HashMap::new(),
@@ -837,6 +881,8 @@ impl Workspace {
             sideways: Rc::default(),
             drop_slot: None,
             fold_open: false,
+            rail_preview: None,
+            rail_preview_leave: None,
             fold_toggled: false,
             file_drop: None,
             file_drop_probe: Rc::default(),
@@ -877,12 +923,14 @@ impl Workspace {
             s.lsp_shutdown();
             async {}
         }));
+        workspace.apply_appearance(window, cx);
         crate::theme::set_fonts(
             workspace.settings.ui_font.as_deref(),
             workspace.settings.mono_font.as_deref(),
             workspace.settings.ui_font_size,
             workspace.settings.mono_font_size,
             workspace.settings.mono_font_weight,
+            workspace.settings.monospace_ui,
             cx,
         );
         crate::theme::set_editor_font(workspace.settings.editor_font.as_deref(), workspace.settings.editor_font_size, cx);
@@ -954,6 +1002,7 @@ impl Workspace {
     // ── Projects and threads ────────────────────────────────────────────────
 
     fn select_project(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.dismiss_rail_preview(cx);
         self.close_dashboard(cx);
         if self.project == index {
             return;
@@ -988,7 +1037,7 @@ impl Workspace {
                 self.active = view.active.min(self.tabs.len().saturating_sub(1));
             }
             None => {
-                self.tabs = vec![Tab { id: self.next_tab, kind: TabKind::Chat, pinned: false }];
+                self.tabs = vec![Tab { id: self.next_tab, kind: TabKind::Chat, pinned: false, preview: false }];
                 self.next_tab += 1;
                 self.active = 0;
             }
@@ -1182,6 +1231,89 @@ impl Workspace {
         self.start_thread(cx);
         self.composer.update(cx, |s, cx| s.focus(window, cx));
     }
+
+    fn confirm_delete_thread(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((p, i)) = self.thread_at(id) else { return };
+        let thread = &self.projects[p].threads[i];
+        let message = format!("Delete “{}”?", thread.title);
+        let detail = "Chat will stop any running agents in this thread and permanently delete the conversation and its hand-offs. Project files stay on disk.";
+        let answer = window.prompt(PromptLevel::Warning, &message, Some(detail), &["Delete", "Cancel"], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update(cx, |s, cx| s.delete_thread(id, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn delete_thread(&mut self, id: usize, cx: &mut Context<Self>) {
+        // Both the project and the thread list can change while the prompt is up.
+        let Some((p, i)) = self.thread_at(id) else { return };
+        let selected = self.current_thread().map(|t| t.id);
+        let project = &mut self.projects[p];
+        let root = project.threads[i].stored;
+        let mut ids = HashSet::new();
+        let mut rows = HashSet::new();
+        // Nested hand-offs all point to the same root. Dropping a session stops its agent.
+        project.threads.retain(|t| {
+            let handoff = t.hidden && root.is_some() && t.root == root;
+            if t.id == id || handoff {
+                ids.insert(t.id);
+                rows.extend(t.stored);
+                crate::notify::withdraw(t.id);
+                return false;
+            }
+            true
+        });
+
+        let close_tabs = |tabs: &mut Vec<Tab>, active: &mut usize| {
+            for i in (0..tabs.len()).rev() {
+                if matches!(tabs[i].kind, TabKind::Thread(row) if rows.contains(&row)) {
+                    tabs.remove(i);
+                    if *active >= i {
+                        *active = active.saturating_sub(1);
+                    }
+                }
+            }
+        };
+        if p == self.project {
+            close_tabs(&mut self.tabs, &mut self.active);
+            if let Some(at) = project.threads.iter().position(|t| Some(t.id) == selected) {
+                // Keep the open tab and composer intact when another thread was deleted.
+                self.thread = at;
+            } else if project.threads.is_empty() {
+                self.start_thread(cx);
+            } else {
+                self.select_thread(self.first_listed(), cx);
+            }
+        } else if let Some(view) = self.views.get_mut(&project.id) {
+            close_tabs(&mut view.tabs, &mut view.active);
+            view.thread = view.thread.filter(|id| !ids.contains(id));
+        }
+        for &row in &rows {
+            let tab = detached::PopTab::Thread(row);
+            if let Some(window) = self.popout_with(&tab) {
+                self.take_from_popout(window, &tab, false, cx);
+            }
+            self.child_inputs.remove(&row);
+        }
+        self.tasks.retain(|t| !rows.contains(&t.parent) && !rows.contains(&t.child));
+        self.live.retain(|id| !ids.contains(id));
+        self.drafts.retain(|id, _| !ids.contains(id));
+        self.git_picks.retain(|(thread, _), _| thread.is_none_or(|t| !ids.contains(&t)));
+        self.agent_browsers.retain(|id, _| !ids.contains(id));
+        self.quote_marks.retain(|m| !ids.contains(&m.thread));
+        self.ask_inputs.retain(|(id, _, _), _| !ids.contains(id));
+        self.ask_errors.retain(|(id, _), _| !ids.contains(id));
+        if let Some(results) = &mut self.thread_hits {
+            results.hits.retain(|hit| !ids.contains(&hit.thread));
+        }
+        if let Err(e) = self.try_save_now() {
+            self.show_toast("Couldn't save the deletion", Some(format!("The thread may reappear after restart. {e}").into()), None, cx);
+        }
+        cx.notify();
+    }
+
     /// Write the rail back to settings: paths, names and folders.
     fn save_projects(&mut self) {
         self.settings.projects = self.projects.iter().filter_map(Project::entry).collect();
@@ -1265,7 +1397,7 @@ impl Workspace {
         let message = format!("Remove “{}”?", project.name);
         // The prompt doesn't block the rail, which may change while it's up.
         let id = project.id;
-        let detail = "Its folders stay on disk, and its threads are kept: add the folder again to get them back. Agents and terminals running in it are stopped.";
+        let detail = "Its folders stay on disk, and its threads are kept: add the folder again to get them back. Its agents, terminals, and managed servers are stopped.";
         let answer = window.prompt(PromptLevel::Warning, &message, Some(detail), &["Remove", "Cancel"], cx);
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
@@ -1299,6 +1431,7 @@ impl Workspace {
         self.git_picks.retain(|(thread, _), _| thread.is_none_or(|t| !ids.contains(&t)));
         let gone = project_id;
         self.views.remove(&gone);
+        self.project_servers.remove(&gone);
         self.project_inputs.remove(&gone);
         if self.project > index {
             self.project -= 1;
@@ -1376,12 +1509,19 @@ impl Workspace {
         let Some(spec) = self.settings.agents.get(t.agent).cloned() else {
             return;
         };
+        if t.linked_session && !spec.uses_claude_adapter() {
+            t.problem = Some("Configure the Claude Code adapter to reopen this linked session.".into());
+            t.state = ThreadState::Failed;
+            cx.notify();
+            return;
+        }
         let id = t.id;
         // Capture the latest choices before clearing the controls for reconnect.
         t.picks = t.current_picks();
         let tool = crate::worktree_tool::socket().map(|s| crate::worktree_tool::args(s, t.id, &roots));
         let tag = side::thread_tag(t.id);
-        let (commands, mut events, run) = agent::connect(spec, cwd, extra, t.session_id.clone(), t.picks.clone(), tool, Some(tag));
+        let reopen = if t.linked_session { agent::Reopen::Linked } else { agent::Reopen::Normal };
+        let (commands, mut events, run) = agent::connect_with(spec, cwd, extra, t.session_id.clone(), t.picks.clone(), tool, Some(tag), reopen);
         let driver = cx.background_executor().spawn(run);
         let listener = cx.spawn(async move |this, cx| {
             while let Some(event) = events.next().await {
@@ -1391,6 +1531,7 @@ impl Workspace {
             }
         });
         t.ready = false;
+        t.integrations = Default::default();
         t.supports_steering = false;
         t.problem = None;
         if t.state == ThreadState::Failed && t.is_blank() {
@@ -1551,11 +1692,13 @@ impl Workspace {
         }
     }
     fn save_now(&mut self) {
-        if let Some((writer, plan)) = self.save_plan()
-            && let Err(e) = store::write(&writer, &plan)
-        {
+        if let Err(e) = self.try_save_now() {
             eprintln!("chat: couldn't save threads: {e}");
         }
+    }
+    fn try_save_now(&mut self) -> rusqlite::Result<()> {
+        let Some((writer, plan)) = self.save_plan() else { return Ok(()) };
+        store::write(&writer, &plan)
     }
     /// Let go of the blocks of saved threads nobody's looking at: not on
     /// show, not the one a project goes back to, with no agent running. Only
@@ -1697,6 +1840,7 @@ impl Workspace {
             // reconnecting would try to resume that session and carry over its
             // model (Claude's "default", which Codex then runs with).
             thread.session_id = None;
+            thread.linked_session = false;
             thread.settings.clear();
             thread.picks = picks;
         } else {
@@ -1854,6 +1998,10 @@ impl Workspace {
 
     /// Focus the tab showing `kind`, opening one beside the chat if needed.
     fn open(&mut self, kind: TabKind, cx: &mut Context<Self>) {
+        self.open_tab(kind, false, cx);
+    }
+
+    fn open_tab(&mut self, kind: TabKind, preview: bool, cx: &mut Context<Self>) {
         if let TabKind::Terminal(cwd) = &kind && !self.terminals.contains_key(cwd) {
             let view = terminal::TerminalView::new(cwd.clone(), cx).map_err(|e| SharedString::from(e.to_string()));
             self.terminals.insert(cwd.clone(), view);
@@ -1877,18 +2025,32 @@ impl Workspace {
             self.load_git_diff(path.clone(), *staged, cx);
         }
         self.active = match self.tabs.iter().position(|t| t.kind == kind) {
-            Some(i) => i,
+            Some(i) => {
+                if !preview {
+                    self.tabs[i].preview = false;
+                }
+                i
+            }
             // A terminal starts pinned, at the end of the fixed run after the chat.
             None if matches!(kind, TabKind::Terminal(_)) => {
                 let at = self.tabs.iter().take_while(|t| t.fixed()).count();
-                self.tabs.insert(at, Tab { id: self.next_tab, kind, pinned: true });
+                self.tabs.insert(at, Tab { id: self.next_tab, kind, pinned: true, preview: false });
                 self.next_tab += 1;
                 at
             }
             None => {
-                self.tabs.push(Tab { id: self.next_tab, kind, pinned: false });
+                let tab = Tab { id: self.next_tab, kind, pinned: false, preview };
                 self.next_tab += 1;
-                self.tabs.len() - 1
+                if preview && let Some(i) = self.tabs.iter().position(|tab| tab.preview) {
+                    let replaced = std::mem::replace(&mut self.tabs[i], tab);
+                    if let TabKind::File(path) = replaced.kind {
+                        self.forget_file(&path, cx);
+                    }
+                    i
+                } else {
+                    self.tabs.push(tab);
+                    self.tabs.len() - 1
+                }
             }
         };
         self.refresh_git(cx);
@@ -1920,10 +2082,13 @@ impl Workspace {
     /// and let its server forget it.
     fn forget_file(&mut self, path: &Path, cx: &mut Context<Self>) {
         let shown = |p: &PathBuf| p == path;
+        let tabs = || self.tabs.iter().chain(self.views.values().flat_map(|view| &view.tabs));
         if self.in_popout(path) {
             return;
         }
-        if !self.tabs.iter().any(|t| matches!(&t.kind, TabKind::File(p) if shown(p))) {
+        let file_open = tabs().any(|t| matches!(&t.kind, TabKind::File(p) if shown(p)));
+        let diff_open = tabs().any(|t| matches!(&t.kind, TabKind::Diff(p) | TabKind::GitDiff(p, _) if shown(p)));
+        if !file_open {
             // Saved first: saving reads the file back in.
             self.let_go_of_edit(path, cx);
             self.edits.remove(path);
@@ -1932,7 +2097,7 @@ impl Workspace {
             self.file_git.remove(path);
             self.hunks_open.remove(path);
         }
-        if !self.tabs.iter().any(|t| matches!(&t.kind, TabKind::File(p) | TabKind::Diff(p) | TabKind::GitDiff(p, _) if shown(p))) {
+        if !file_open && !diff_open {
             self.lsp_close(path, cx);
         }
     }
@@ -2042,6 +2207,17 @@ impl Workspace {
         }
         cx.notify();
     }
+    fn close_active_tab(&mut self, cx: &mut Context<Self>) {
+        if self.tabs[self.active].fixed() {
+            let Some(next) = (self.active + 1..self.tabs.len()).find(|&i| !self.tabs[i].fixed()) else {
+                return;
+            };
+            self.active = next;
+            cx.notify();
+        }
+        self.close(self.active, cx);
+        self.focus_terminal(cx);
+    }
     /// Close every tab but the one at `index` (and those that stay put), and show it.
     pub(super) fn close_others(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(keep) = self.tabs.get(index).map(|t| t.id) else { return };
@@ -2065,6 +2241,7 @@ impl Workspace {
         let active = self.tabs.get(self.active).map(|t| t.id);
         let mut tab = self.tabs.remove(index);
         tab.pinned = !tab.pinned;
+        tab.preview = false;
         // Pinning joins the end of the fixed run; unpinning leads the rest.
         let at = self.tabs.iter().take_while(|t| t.fixed()).count();
         self.tabs.insert(at, tab);
@@ -2081,10 +2258,28 @@ impl Workspace {
     }
     fn show_side(&mut self, side: Side, cx: &mut Context<Self>) {
         // Picking the page that's already showing folds the panel away.
-        self.side_open = !(self.side_open && self.side == side);
+        self.set_side_open(!(self.side_open && self.side == side), cx);
         self.side = side;
+        if self.side_open && side == Side::Context {
+            let root = self.current_project().path.clone();
+            self.instructions.remove(&root);
+        }
         cx.notify();
     }
+    fn set_side_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.side_open != open {
+            self.side_open = open;
+            self.side_motion = self.side_motion.toward(open, if open { 210 } else { 170 });
+            cx.notify();
+        }
+    }
+
+    fn open_side(&mut self, side: Side, cx: &mut Context<Self>) {
+        self.side = side;
+        self.set_side_open(true, cx);
+        cx.notify();
+    }
+
     fn toggle_folder(&mut self, path: &Path, cx: &mut Context<Self>) {
         if !self.expanded.remove(path) {
             self.expanded.insert(path.to_path_buf());
@@ -2227,28 +2422,20 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.popup_window = Some(window.window_handle());
-        let menu = cx.new(|cx| Menu::new(build, search, px(width), window, cx).without_chrome());
+        let menu = cx.new(|cx| Menu::new(build, search, px(width), window, cx));
         menu.update(cx, |m, cx| m.focus(window, cx));
         cx.subscribe_in(&menu, window, |s, menu, _: &DismissEvent, window, cx| {
-            // Only the menu still showing runs back into its trigger.
-            let showing = s.popup.as_ref() == Some(menu);
-            s.popup = None;
-            if let Some(bounds) = s.popup_settled.take().filter(|_| showing) {
-                s.popup_closing = Some(bubble::Closing {
-                    from: s.popup_from,
-                    bounds,
-                    at: Instant::now(),
-                    look: Self::bubble_look(cx),
-                    window: window.window_handle(),
-                });
+            if s.popup.as_ref() != Some(menu) {
+                return;
             }
+            s.fade_popover(cx);
             s.dismissed = s.popup_anchor.take().map(|a| (a, Instant::now()));
             // Back to where the menu was opened from.
             if let Some(editor) = s.menu_editor.take() {
                 // A file's code: the caret stays in it.
                 editor.update(cx, |i, cx| i.focus(window, cx));
-            } else if s.prefs_window == Some(window.window_handle()) {
-                s.prefs_focus.focus(window);
+            } else if s.prefs_open {
+                s.prefs_search.update(cx, |input, cx| input.focus(window, cx));
             } else if s.main_window.is_some_and(|main| main != window.window_handle()) {
                 // A detached file's window: back to its code.
                 s.focus.focus(window);
@@ -2279,27 +2466,19 @@ impl Workspace {
                 Corner::BottomRight => b.top_right() - point(px(0.), px(4.)),
             })
             .unwrap_or(fallback);
-        // The drop grows from the trigger's edge that faces the menu.
-        self.popup_from = self
-            .anchors
-            .borrow()
-            .get(anchor)
-            .filter(|_| painted_here)
-            .map(|b| match corner {
-                Corner::TopLeft | Corner::TopRight => point(b.center().x, b.bottom() - px(4.)),
-                Corner::BottomLeft | Corner::BottomRight => point(b.center().x, b.top() + px(4.)),
-            })
-            .unwrap_or(fallback);
-        self.popup_opened = Instant::now();
-        self.popup_settled.set(None);
+        self.popup_motion = Motion::opening(140);
         self.popup_closing = None;
         self.popup = Some(menu);
         cx.notify();
     }
 
-    fn bubble_look(cx: &App) -> bubble::Look {
-        let colors = palette(cx);
-        bubble::Look { surface: rgb(colors.popover).into(), border: rgb(colors.popover_border).into(), dark: colors.dark }
+    fn fade_popover(&mut self, cx: &mut Context<Self>) {
+        if let Some(menu) = self.popup.take() {
+            menu.update(cx, |menu, cx| menu.deactivate(cx));
+            self.popup_motion = self.popup_motion.closing(100);
+            self.popup_closing = Some(menu);
+            cx.notify();
+        }
     }
 }
 
@@ -2308,10 +2487,14 @@ impl Workspace {
 fn instruction_files(root: Option<&Path>) -> Vec<(PathBuf, &'static str)> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let project = root.into_iter().flat_map(|r| {
-        ["AGENTS.md", "CLAUDE.md", "CLAUDE.local.md", ".claude/CLAUDE.md"].map(|name| (r.join(name), "project"))
+        ["AGENTS.md", "CLAUDE.md", "CLAUDE.local.md", ".claude/CLAUDE.md", "GEMINI.md"].map(|name| (r.join(name), "project"))
     });
     let global = home.into_iter().flat_map(|h| {
-        [(h.join(".claude/CLAUDE.md"), "global · Claude"), (h.join(".codex/AGENTS.md"), "global · Codex")]
+        [
+            (h.join(".claude/CLAUDE.md"), "global · Claude"),
+            (h.join(".codex/AGENTS.md"), "global · Codex"),
+            (h.join(".gemini/GEMINI.md"), "global · Gemini"),
+        ]
     });
     project.chain(global).filter(|(path, _)| path.is_file()).collect()
 }
@@ -2427,6 +2610,13 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.watch_project_servers(cx);
+        crate::hot_reload::render(|| self.render_workspace(window, cx))
+    }
+}
+
+impl Workspace {
+    fn render_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         use gpui_component::resizable::{h_resizable, resizable_panel};
         self.main_window.get_or_insert(window.window_handle());
         if self.main_window == Some(window.window_handle()) {
@@ -2484,7 +2674,12 @@ impl Render for Workspace {
         // Instruction files are looked for once per project.
         let root = self.current_project().path.clone();
         if !self.instructions.contains_key(&root) {
-            self.instructions.insert(root.clone(), instruction_files(root.as_deref()));
+            self.instructions.insert(
+                root.clone(),
+                instruction_files(root.as_deref()).into_iter()
+                    .map(|(path, scope)| context_details::Instruction::from_path(path, scope))
+                    .collect(),
+            );
         }
         // The Files page lists the project root as soon as it is first shown.
         if let Some(root) = self.current_project().path.clone()
@@ -2496,24 +2691,25 @@ impl Render for Workspace {
         let center = ui::col()
             .size_full()
             .min_w_0()
+            .when(colors.glass(), |s| s.bg(colors.glass_pane_bg()))
             .child(self.tabs_view(window, cx))
             .child(div().flex_1().min_h_0().child(self.content(window, cx)));
-        let body = if self.side_open {
-            h_resizable("side-panels")
-                .with_state(&self.side_panels)
-                .child(resizable_panel().size_range(px(420.)..Pixels::MAX).child(center))
-                .child(
-                    resizable_panel()
-                        .size(px(300.))
-                        .size_range(px(240.)..px(480.))
-                        .child(self.side_view(cx)),
-                )
-                .into_any_element()
-        } else {
-            center.into_any_element()
-        };
+        let body = self.with_right_sidebar(center, window, cx);
+        let threads_visible = self.threads_motion.frame(window);
         let main = if self.dashboard_open() {
             self.dashboard_view(cx)
+        } else if !self.threads_motion.finished() {
+            let width = self.thread_panels.read(cx).sizes().first().copied().unwrap_or(px(260.));
+            let visible_width = width * threads_visible;
+            // Clip a full-width sidebar so its rows slide without reflowing.
+            ui::row()
+                .size_full()
+                .child(div().relative().w(visible_width).h_full().flex_none().overflow_hidden().child(
+                    div().absolute().left(visible_width - width).top_0().w(width).h_full()
+                        .child(self.threads_view(cx)),
+                ))
+                .child(div().flex_1().min_w_0().h_full().child(body))
+                .into_any_element()
         } else if self.threads_open {
             h_resizable("thread-panels")
                 .with_state(&self.thread_panels)
@@ -2531,25 +2727,28 @@ impl Render for Workspace {
         ui::col()
             .relative()
             .size_full()
-            .bg(rgb(colors.background))
+            .bg(if colors.glass() { colors.glass_window_bg().into() } else { colors.surface_bg() })
             .text_color(rgb(colors.text))
             .font_family(crate::theme::ui_font())
             .text_size(px(crate::theme::ui_size()))
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::new_thread))
+            .on_action(cx.listener(|s, _: &OpenClaudeSessions, window, cx| s.open_claude_sessions(window, cx)))
             .on_action(cx.listener(Self::new_window))
             .on_action(cx.listener(Self::add_project))
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::add_to_chat))
-            .on_action(cx.listener(|s, _: &ToggleThreads, _, cx| {
-                s.threads_open = !s.threads_open;
-                cx.notify();
+            .on_action(cx.listener(|s, _: &ToggleThreads, window, cx| s.toggle_threads(window, cx)))
+            .on_action(cx.listener(|s, _: &ToggleSide, _, cx| s.set_side_open(!s.side_open, cx)))
+            .on_action(cx.listener(|s, _: &CloseTab, window, cx| {
+                if s.run_log.is_open() {
+                    s.close_run_log(window, cx);
+                } else if s.prefs_open {
+                    s.close_prefs(window, cx);
+                } else {
+                    s.close_active_tab(cx);
+                }
             }))
-            .on_action(cx.listener(|s, _: &ToggleSide, _, cx| {
-                s.side_open = !s.side_open;
-                cx.notify();
-            }))
-            .on_action(cx.listener(|s, _: &CloseTab, _, cx| s.close(s.active, cx)))
             .on_action(cx.listener(|s, _: &Save, _, cx| {
                 if let Some(TabKind::File(path)) = s.tabs.get(s.active).map(|t| t.kind.clone()) {
                     s.save_edit(&path, cx);
@@ -2560,6 +2759,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|s, _: &ShowContext, _, cx| s.show_side(Side::Context, cx)))
             .on_action(cx.listener(|s, _: &ShowChanges, _, cx| s.show_side(Side::Changes, cx)))
             .on_action(cx.listener(|s, _: &ShowFiles, _, cx| s.show_side(Side::Files, cx)))
+            .on_action(cx.listener(|s, _: &ShowIntegrations, _, cx| s.show_side(Side::Integrations, cx)))
+            .on_action(cx.listener(|s, _: &ShowServers, _, cx| s.show_side(Side::Servers, cx)))
             .on_action(cx.listener(|s, _: &OpenTerminal, window, cx| s.open_terminal(window, cx)))
             .on_action(cx.listener(|s, _: &OpenBrowser, window, cx| {
                 s.open_browser(None, window, cx);
@@ -2588,11 +2789,18 @@ impl Render for Workspace {
             .on_action(cx.listener(|s, _: &FoundDown, _, cx| s.file_find_step(1, cx)))
             .on_action(cx.listener(|s, _: &SearchProject, window, cx| s.open_project_search(window, cx)))
             .on_action(cx.listener(|s, _: &OpenLauncher, window, cx| s.open_launcher(window, cx)))
+            .on_action(cx.listener(|s, _: &OpenThemePicker, window, cx| s.open_theme_picker(window, cx)))
             .on_action(cx.listener(|s, _: &CloseLauncher, window, cx| s.close_launcher(window, cx)))
-            .on_action(cx.listener(|s, _: &LauncherUp, _, cx| s.launcher_step(-1, cx)))
-            .on_action(cx.listener(|s, _: &LauncherDown, _, cx| s.launcher_step(1, cx)))
+            .on_action(cx.listener(|s, _: &LauncherUp, window, cx| s.launcher_step(-1, window, cx)))
+            .on_action(cx.listener(|s, _: &LauncherDown, window, cx| s.launcher_step(1, window, cx)))
             .on_action(cx.listener(|s, _: &LauncherPick, window, cx| s.launcher_pick(None, window, cx)))
-            .on_action(cx.listener(|s, _: &GoToSymbol, window, cx| s.open_launcher_with("#", window, cx)))
+            .on_action(cx.listener(|s, _: &GoToSymbol, window, cx| {
+                if s.launcher.open {
+                    s.open_theme_picker(window, cx);
+                } else {
+                    s.open_launcher_with("#", window, cx);
+                }
+            }))
             .on_action(cx.listener(|s, _: &GoToSymbolInFile, window, cx| s.open_launcher_with("@", window, cx)))
             .on_mouse_move(cx.listener(|s, _: &MouseMoveEvent, window, _| s.pointer_window = Some(window.window_handle())))
             // Letting go of ⌘ takes the link away from the word under the pointer.
@@ -2642,6 +2850,10 @@ impl Render for Workspace {
                     return;
                 }
                 if key != "escape" {
+                    return;
+                }
+                if s.rail_preview.is_some() {
+                    s.dismiss_rail_preview(cx);
                     return;
                 }
                 // In an editor, Escape lets go of what's marked, a step at a
@@ -2786,7 +2998,10 @@ impl Render for Workspace {
             .when_some(self.mission_overlay(cx), |root, card| root.child(card))
             .when_some(self.toast_view(cx), |root, toast| root.child(toast))
             .when_some(self.confetti_overlay(), |root, burst| root.child(burst))
-            .children(self.window_overlays(window.window_handle(), cx))
+            .children(self.rail_preview_view(cx))
+            .children(self.preferences_overlay(window, cx))
+            .children(self.run_log_overlay(window, cx))
+            .children(self.window_overlays(window, cx))
     }
 }
 

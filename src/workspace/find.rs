@@ -386,8 +386,7 @@ impl Workspace {
     // ── Files by name ───────────────────────────────────────────────────────
 
     pub(super) fn open_file_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.side_open = true;
-        self.side = Side::Files;
+        self.open_side(Side::Files, cx);
         self.file_find_open = true;
         self.file_find_selected = 0;
         self.remember_focus(window, cx);

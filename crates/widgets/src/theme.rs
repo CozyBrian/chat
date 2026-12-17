@@ -1,8 +1,11 @@
 //! Shared semantic colors, carried over from Gitflow: quiet chrome frames a brighter
 //! content surface, and tints carry state so color is never the only signal.
+use chat_core::settings::{Appearance, AppearanceMode, ColorTheme};
 use gpui::*;
 use gpui_component::{Theme, ThemeMode};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+
+mod presets;
 
 /// The platform's own interface font.
 pub const SYSTEM_UI: &str = ".SystemUIFont";
@@ -18,11 +21,21 @@ thread_local! {
         RefCell::new((SYSTEM_UI.into(), DEFAULT_MONO.into(), UI_SIZE, MONO_SIZE, FontWeight::NORMAL));
     /// The editor's own font and size, for open files and diffs; unset follows the code font.
     static EDITOR: RefCell<(Option<SharedString>, Option<f32>)> = const { RefCell::new((None, None)) };
+    static MONOSPACE_UI: Cell<bool> = const { Cell::new(false) };
+}
+
+#[derive(Clone, Copy)]
+struct Gradient {
+    angle: f32,
+    from: u32,
+    to: u32,
 }
 
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub dark: bool,
+    glass: bool,
+    gradient: Option<Gradient>,
     /// Plain code, in One Dark's or One Light's foreground.
     pub code: u32,
     pub background: u32,
@@ -62,6 +75,9 @@ pub struct Palette {
 }
 impl Global for Palette {}
 
+struct ActiveTheme(Appearance, bool);
+impl Global for ActiveTheme {}
+
 impl Palette {
     /// A palette without the app's settings, for tests of what's drawn with it.
     #[cfg(any(test, feature = "test-support"))]
@@ -72,6 +88,8 @@ impl Palette {
         if dark {
             Self {
                 dark: true,
+                glass: false,
+                gradient: None,
                 code: 0xabb2bf,
                 background: 0x24272d,
                 chrome: 0x2b2e35,
@@ -108,6 +126,8 @@ impl Palette {
         } else {
             Self {
                 dark: false,
+                glass: false,
+                gradient: None,
                 code: 0x383a42,
                 background: 0xfcfcfc,
                 chrome: 0xf3f3f4,
@@ -146,13 +166,41 @@ impl Palette {
     pub fn lane(&self, i: usize) -> u32 {
         self.lanes[i % self.lanes.len()]
     }
+
+    /// The backdrop of a main pane. Controls still use solid semantic colors.
+    pub fn surface_bg(&self) -> Background {
+        match self.gradient {
+            Some(g) => linear_gradient(g.angle, linear_color_stop(rgb(g.from), 0.), linear_color_stop(rgb(g.to), 1.)),
+            None => rgb(self.background).into(),
+        }
+    }
+
+    pub fn glass(&self) -> bool {
+        self.glass
+    }
+
+    pub fn glass_window_bg(&self) -> Hsla {
+        Hsla::from(rgb(self.chrome)).opacity(0.78)
+    }
+
+    pub fn shell_bg(&self) -> Hsla {
+        if self.glass { transparent_black() } else { rgb(self.chrome).into() }
+    }
+
+    pub fn glass_pane_bg(&self) -> Background {
+        let tint = |color| Hsla::from(rgb(color)).opacity(0.5);
+        match self.gradient {
+            Some(g) => linear_gradient(g.angle, linear_color_stop(tint(g.from), 0.), linear_color_stop(tint(g.to), 1.)),
+            None => tint(self.background).into(),
+        }
+    }
 }
 
 pub fn palette(cx: &App) -> Palette {
     *cx.global::<Palette>()
 }
 pub fn ui_font() -> SharedString {
-    TYPOGRAPHY.with_borrow(|t| t.0.clone())
+    TYPOGRAPHY.with_borrow(|t| if MONOSPACE_UI.get() { t.1.clone() } else { t.0.clone() })
 }
 pub fn mono() -> SharedString {
     TYPOGRAPHY.with_borrow(|t| t.1.clone())
@@ -206,10 +254,11 @@ pub fn scaled_mono(size: f32) -> f32 {
 }
 
 /// Switch fonts, their base sizes and the code font's weight; `None` means the default. Every window redraws with them.
-pub fn set_fonts(ui: Option<&str>, mono: Option<&str>, ui_size: Option<f32>, mono_size: Option<f32>, mono_weight: Option<u16>, cx: &mut App) {
+pub fn set_fonts(ui: Option<&str>, mono: Option<&str>, ui_size: Option<f32>, mono_size: Option<f32>, mono_weight: Option<u16>, monospace_ui: bool, cx: &mut App) {
     let (ui, mono) = (SharedString::from(ui.unwrap_or(SYSTEM_UI).to_string()), SharedString::from(mono.unwrap_or(DEFAULT_MONO).to_string()));
     let weight = mono_weight.map_or(FontWeight::NORMAL, |w| FontWeight(w as f32));
     TYPOGRAPHY.with_borrow_mut(|t| *t = (ui, mono, ui_size.unwrap_or(UI_SIZE), mono_size.unwrap_or(MONO_SIZE), weight));
+    MONOSPACE_UI.set(monospace_ui);
     let t = Theme::global_mut(cx);
     t.font_family = ui_font();
     t.mono_font_family = self::mono();
@@ -228,6 +277,7 @@ pub fn set_editor_font(family: Option<&str>, size: Option<f32>, cx: &mut App) {
 /// Read the actual window appearance on startup and whenever macOS changes it.
 pub fn sync(window: &mut Window, cx: &mut App) {
     apply(window.appearance(), cx);
+    sync_backdrop(window, cx);
     window.refresh();
 }
 
@@ -235,15 +285,44 @@ pub fn init(cx: &mut App) {
     apply(cx.window_appearance(), cx);
 }
 
-fn apply(appearance: WindowAppearance, cx: &mut App) {
+pub fn set_appearance(appearance: Appearance, glass: bool, window: &Window, cx: &mut App) {
+    cx.set_global(ActiveTheme(appearance, glass));
+    apply(window.appearance(), cx);
+    sync_backdrop(window, cx);
+    cx.refresh_windows();
+}
+
+fn sync_backdrop(window: &Window, cx: &App) {
+    window.set_background_appearance(if palette(cx).glass() {
+        WindowBackgroundAppearance::Blurred
+    } else {
+        WindowBackgroundAppearance::Opaque
+    });
+}
+
+pub fn preview_palette(theme: ColorTheme) -> Palette {
+    presets::palette(theme, theme.is_dark())
+}
+
+pub fn resolved_dark(mode: AppearanceMode, appearance: WindowAppearance) -> bool {
     // `CHAT_THEME=dark` or `light` pins the appearance, for checking the other one.
-    let appearance = match std::env::var("CHAT_THEME").as_deref() {
-        Ok("dark") => WindowAppearance::Dark,
-        Ok("light") => WindowAppearance::Light,
-        _ => appearance,
-    };
-    Theme::change(appearance, None, cx);
-    let p = Palette::new(ThemeMode::from(appearance).is_dark());
+    match mode {
+        AppearanceMode::Dark => true,
+        AppearanceMode::Light => false,
+        AppearanceMode::System => match std::env::var("CHAT_THEME").as_deref() {
+            Ok("dark") => true,
+            Ok("light") => false,
+            _ => ThemeMode::from(appearance).is_dark(),
+        },
+    }
+}
+
+fn apply(appearance: WindowAppearance, cx: &mut App) {
+    let (selection, glass) = cx.try_global::<ActiveTheme>().map_or((Appearance::default(), false), |active| (active.0, active.1));
+    let dark = resolved_dark(selection.appearance_mode, appearance);
+    let mut p = presets::palette(selection.palette(dark), dark);
+    p.glass = cfg!(target_os = "macos") && dark && glass;
+    Theme::change(if p.dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
     cx.set_global(p);
     let c = |v: u32| -> Hsla { rgb(v).into() };
     let t = Theme::global_mut(cx);
@@ -255,7 +334,9 @@ fn apply(appearance: WindowAppearance, cx: &mut App) {
     t.radius = px(5.);
     t.radius_lg = px(8.);
     t.shadow = false;
-    t.background = c(p.background);
+    // GPUI Component's Root paints this under the workspace. Leave that fill
+    // clear in Glass mode so the window's native blur can show through.
+    t.background = if p.glass { transparent_black() } else { c(p.background) };
     t.foreground = c(p.text);
     t.border = c(p.border);
     t.input = c(p.border);

@@ -5,6 +5,8 @@ use chat_core::{
     settings, stats, store, task, thread_tool, worktree_tool,
 };
 use chat_widgets::{menu, theme};
+mod dialog;
+mod hot_reload;
 mod workspace;
 use gpui::*;
 use gpui_component::{Root, TitleBar};
@@ -27,6 +29,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-1", ShowContext, None),
         KeyBinding::new("cmd-2", ShowChanges, None),
         KeyBinding::new("cmd-3", ShowFiles, None),
+        KeyBinding::new("cmd-4", ShowIntegrations, None),
+        KeyBinding::new("cmd-5", ShowServers, None),
         KeyBinding::new("ctrl-`", OpenTerminal, None),
         KeyBinding::new("cmd-shift-t", OpenTerminal, None),
         KeyBinding::new("cmd-shift-b", OpenBrowser, None),
@@ -83,6 +87,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-enter", SearchReplaceAll, Some("ProjectSearch")),
         // The ⌘ K panel: tabs, threads, projects and commands in one list.
         KeyBinding::new("cmd-k", OpenLauncher, None),
+        KeyBinding::new("cmd-t", OpenThemePicker, Some("Launcher")),
+        KeyBinding::new("cmd-t", OpenThemePicker, Some("Launcher > Input")),
         KeyBinding::new("cmd-t", GoToSymbol, None),
         KeyBinding::new("cmd-r", GoToSymbolInFile, None),
         KeyBinding::new("enter", LauncherPick, Some("Launcher > Input")),
@@ -108,8 +114,11 @@ fn main() {
         let _ = opened.unbounded_send(urls);
     });
     app.run(move |cx| {
+        #[cfg(all(debug_assertions, feature = "hot-reload"))]
+        hot_reload::connect(cx);
         gpui_component::init(cx);
         theme::init(cx);
+        dialog::install(cx);
         cx.bind_keys(key_bindings());
         // After the app's keys: a context-free binding ties with the deepest
         // context, and the later one wins, so the terminal's ⌘ F must come last.
@@ -137,6 +146,7 @@ fn main() {
                 name: "File".into(),
                 items: vec![
                     MenuItem::action("New Thread", NewThread),
+                    MenuItem::action("Open Claude Code Session…", OpenClaudeSessions),
                     MenuItem::action("New Window", NewWindow),
                     MenuItem::action("Add Project…", AddProject),
                     MenuItem::action("Open Terminal", OpenTerminal),
@@ -152,6 +162,8 @@ fn main() {
                     MenuItem::action("Context", ShowContext),
                     MenuItem::action("Changes", ShowChanges),
                     MenuItem::action("Files", ShowFiles),
+                    MenuItem::action("Integrations", ShowIntegrations),
+                    MenuItem::action("Servers", ShowServers),
                     MenuItem::separator(),
                     MenuItem::action("Toggle Threads", ToggleThreads),
                     MenuItem::action("Toggle Side Panel", ToggleSide),

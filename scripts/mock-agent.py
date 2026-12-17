@@ -297,6 +297,7 @@ def finish(rid, session):
 
 def main():
     cwds = {}
+    saved_cwd = sys.argv[2] if len(sys.argv) == 3 and sys.argv[1] == "--saved-sessions" else None
     for line in sys.stdin:
         try:
             message = json.loads(line)
@@ -310,9 +311,23 @@ def main():
                 done.set()
         elif method == "initialize":
             client["forms"] = "form" in ((params.get("clientCapabilities") or {}).get("elicitation") or {})
-            send({"id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}, "authMethods": [],
+            caps = {"loadSession": True}
+            if saved_cwd:
+                caps["sessionCapabilities"] = {"list": {}}
+            send({"id": rid, "result": {"protocolVersion": 1, "agentCapabilities": caps, "authMethods": [],
                                         "_meta": {"steering": {"supported": True}},
                                         "agentInfo": {"name": "mock", "title": "Mock Agent", "version": "0.1.0"}}})
+        elif method == "session/list" and saved_cwd:
+            if params.get("cursor") == "next":
+                send({"id": rid, "result": {"sessions": [
+                    {"sessionId": "external-missing", "title": "Missing Claude session", "cwd": saved_cwd},
+                ]}})
+            else:
+                send({"id": rid, "result": {"sessions": [
+                    {"sessionId": "external", "title": "Existing Claude session", "cwd": saved_cwd},
+                    {"sessionId": "external-nested", "title": "Nested Claude session", "cwd": os.path.join(saved_cwd, "src")},
+                    {"sessionId": "external-unrelated", "title": "Unrelated Claude session", "cwd": saved_cwd + "-other"},
+                ], "nextCursor": "next"}})
         elif method == "session/new":
             session = f"mock-{len(cwds) + 1}"
             cwds[session] = params.get("cwd", ".")
@@ -325,14 +340,35 @@ def main():
             ]})
         elif method == "session/load":
             session = params["sessionId"]
+            if saved_cwd and session == "external-missing":
+                send({"id": rid, "error": {"code": -32602, "message": "The saved session is gone."}})
+                continue
             cwds[session] = params.get("cwd", ".")
             servers[session] = params.get("mcpServers") or []
-            # A real agent replays the conversation; the client should drop it.
-            update(session, {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "REPLAYED"}})
-            update(session, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "REPLAYED"}})
+            if saved_cwd and session == "external":
+                for text in ["Earlier ", "question"]:
+                    update(session, {"sessionUpdate": "user_message_chunk", "messageId": "old-user", "content": {"type": "text", "text": text}})
+                update(session, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Earlier answer"}})
+            else:
+                # Chat already has the transcript when reconnecting.
+                update(session, {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "REPLAYED"}})
+                update(session, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "REPLAYED"}})
             send({"id": rid, "result": {"configOptions": options()}})
         elif method == "session/prompt":
             session = params["sessionId"]
+            if saved_cwd:
+                send({"method": "_claude/sdkMessage", "params": {"sessionId": session, "message": {
+                    "type": "system", "subtype": "init",
+                    "mcp_servers": [{"name": "docs", "status": "connected"}, {"name": "search", "status": "needs-auth"}],
+                    "skills": ["review", "outline"],
+                }}})
+                update(session, {"sessionUpdate": "tool_call", "toolCallId": "skill-1",
+                                 "title": "Load skill: review", "status": "completed"})
+                update(session, {"sessionUpdate": "tool_call", "toolCallId": "skill-2",
+                                 "title": "Load skill: outline", "status": "failed"})
+                update(session, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"Resumed {session}"}})
+                send({"id": rid, "result": {"stopReason": "end_turn"}})
+                continue
             prompt = "".join(b.get("text", "") for b in params.get("prompt", []))
             # What a signed-out agent answers, to see how the thread explains it.
             if "sign in" in prompt.lower():

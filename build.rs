@@ -9,6 +9,14 @@ fn git(args: &[&str]) -> Option<String> {
 }
 
 fn main() {
+    // The hot-patch linker aggregates dependency objects into one archive.
+    // Name GPUI's IOSurface framework explicitly for that link on macOS.
+    if std::env::var_os("CARGO_FEATURE_HOT_RELOAD").is_some()
+        && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
+    {
+        println!("cargo:rustc-link-lib=framework=IOSurface");
+    }
+
     let commit = git(&["rev-parse", "HEAD"]).unwrap_or_default();
     println!("cargo:rustc-env=CHAT_COMMIT={commit}");
 

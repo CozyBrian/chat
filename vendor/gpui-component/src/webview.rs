@@ -79,9 +79,22 @@ impl Host {
             let y = if parent.isFlipped() { y } else { parent.frame().size.height - y - height };
             let scale = self.scale.get().max(0.01);
             let page = CGSize::new(width / scale, height / scale);
-            host.setFrame(CGRect::new(CGPoint::new(x, y), CGSize::new(width, height)));
-            host.setBoundsSize(page);
-            self.webview.webview().setFrame(CGRect::new(CGPoint::new(0., 0.), page));
+            // (chat) Only when it moves: this is asked on every frame the app
+            // draws, and AppKit and WebKit answer each change of geometry
+            // with work on the main thread, which the page's scrolling and
+            // typing wait behind.
+            let frame = CGRect::new(CGPoint::new(x, y), CGSize::new(width, height));
+            if !same_rect(host.frame(), frame) {
+                host.setFrame(frame);
+            }
+            if !same_size(host.bounds().size, page) {
+                host.setBoundsSize(page);
+            }
+            let inner = CGRect::new(CGPoint::new(0., 0.), page);
+            let view = self.webview.webview();
+            if !same_rect(view.frame(), inner) {
+                view.setFrame(inner);
+            }
             return;
         }
         let _ = self.webview.set_bounds(Rect {
@@ -104,6 +117,17 @@ impl Host {
             host.removeFromSuperview();
         }
     }
+}
+
+/// (chat) Whether two sizes are one, to well under a device pixel.
+#[cfg(target_os = "macos")]
+fn same_size(a: objc2_core_foundation::CGSize, b: objc2_core_foundation::CGSize) -> bool {
+    (a.width - b.width).abs() < 1e-3 && (a.height - b.height).abs() < 1e-3
+}
+
+#[cfg(target_os = "macos")]
+fn same_rect(a: objc2_core_foundation::CGRect, b: objc2_core_foundation::CGRect) -> bool {
+    (a.origin.x - b.origin.x).abs() < 1e-3 && (a.origin.y - b.origin.y).abs() < 1e-3 && same_size(a.size, b.size)
 }
 
 impl WebView {

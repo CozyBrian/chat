@@ -850,6 +850,12 @@ impl TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::hot_render(|| self.render_terminal(window, cx))
+    }
+}
+
+impl TerminalView {
+    fn render_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         if self.request_focus {
             self.focus.focus(window);
             self.request_focus = false;

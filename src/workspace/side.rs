@@ -1,4 +1,4 @@
-//! The right panel: agent context, Git changes, and the project's files.
+//! The right panel: agent context, Git changes, project files, integrations, and servers.
 use super::ui::*;
 use super::*;
 use crate::{agent::{Status, Step}, icons::Glyph, model::Touch};
@@ -9,6 +9,8 @@ fn side_glyph(side: Side) -> Icon {
         Side::Context => IconName::Asterisk.into(),
         Side::Changes => Glyph::Branch.into(),
         Side::Files => Glyph::Files.into(),
+        Side::Integrations => Glyph::Plug.into(),
+        Side::Servers => Glyph::Play.into(),
     }
 }
 
@@ -40,6 +42,8 @@ fn weight(status: u8) -> u8 {
 /// Files listed before the rest are summed up as "N more".
 const FILES_SHOWN: usize = 12;
 
+struct RightSidebarEdge;
+
 /// "$0.42", or the amount and currency code for anything but dollars.
 fn money(amount: f64, currency: &str) -> String {
     match currency {
@@ -49,7 +53,7 @@ fn money(amount: f64, currency: &str) -> String {
 }
 
 /// "84.2k" for token counts.
-fn tokens(n: u64) -> String {
+pub(super) fn tokens(n: u64) -> String {
     if n >= 1000 { format!("{:.1}k", n as f64 / 1000.) } else { n.to_string() }
 }
 
@@ -176,6 +180,62 @@ impl Workspace {
         )
     }
 
+    fn integrations_page(&self, cx: &App) -> Div {
+        let colors = palette(cx);
+        let empty = |text| label(colors, text).py_1();
+        let page = col().px_3().py_3().gap_4();
+        let Some(thread) = self.current_thread() else {
+            return page.child(empty("Select a thread to see its integrations."));
+        };
+        if !self.settings.agents.get(thread.agent).is_some_and(|agent| agent.uses_claude_adapter()) {
+            return page.child(empty("Integration reporting is available for Claude Code."));
+        }
+        let section = |title| col().gap_1().child(label(colors, title).font_weight(FontWeight::SEMIBOLD));
+        let entry = |glyph: Icon, name: String, status: &str, color| {
+            row().gap_2().h(px(25.))
+                .child(icon(glyph).text_color(rgb(colors.muted)))
+                .child(div().flex_1().min_w_0().truncate().text_size(px(crate::theme::scaled_ui(12.))).child(name))
+                .child(label(colors, status.to_owned()).text_color(rgb(color)).flex_shrink_0())
+        };
+        let mut servers = section("MCP Servers");
+        // claude.ai's connectors come with the account, not the project: left out.
+        let reported = thread.integrations.servers.as_deref().filter(|_| thread.ready)
+            .map(|all| all.iter().filter(|server| !builtin_server(&server.name)).collect::<Vec<_>>());
+        match reported.as_deref() {
+            None => servers = servers.child(empty(if thread.ready {
+                "Claude Code reports server status when a turn starts."
+            } else {
+                "Connect to Claude Code to see live server status."
+            })),
+            Some([]) => servers = servers.child(empty("No MCP servers reported.")),
+            Some(statuses) => for server in statuses {
+                let (status, color) = match server.status.as_str() {
+                    "connected" => ("Connected", colors.green),
+                    "pending" => ("Connecting", colors.amber),
+                    "needs-auth" => ("Needs sign-in", colors.amber),
+                    "failed" => ("Failed", colors.red),
+                    "disabled" => ("Disabled", colors.muted),
+                    _ => ("Unknown", colors.muted),
+                };
+                servers = servers.child(entry(Glyph::Plug.into(), server.name.clone(), status, color));
+            },
+        }
+        let mut skills = section("Skills");
+        let loaded = thread.loaded_skills();
+        let available: std::collections::BTreeSet<&str> = thread.integrations.skills.as_deref()
+            .filter(|_| thread.ready).unwrap_or_default().iter().map(String::as_str).collect();
+        for name in &loaded {
+            skills = skills.child(entry(IconName::BookOpen.into(), (*name).to_owned(), "Loaded", colors.green));
+        }
+        for name in available.difference(&loaded) {
+            skills = skills.child(entry(IconName::BookOpen.into(), (*name).to_owned(), "Available", colors.muted));
+        }
+        if loaded.is_empty() && available.is_empty() {
+            skills = skills.child(empty("No skills loaded in this thread yet."));
+        }
+        page.child(servers).child(skills)
+    }
+
     fn context_page(&self, cx: &mut Context<Self>) -> Div {
         let colors = palette(cx);
         let Some(thread) = self.current_thread() else {
@@ -244,7 +304,9 @@ impl Workspace {
         }
 
         // Subagents the thread started, newest first; each opens in a tab.
-        let subagents: Vec<_> = crate::model::tools(&thread.blocks).into_iter().filter(|t| t.subagent.is_some()).rev().collect();
+        let tools = crate::model::tools(&thread.blocks);
+        let tool_calls = tools.len();
+        let subagents: Vec<_> = tools.into_iter().filter(|t| t.subagent.is_some()).rev().collect();
         let working = subagents.iter().filter(|t| t.working()).count();
         let shown_tab = match self.tabs.get(self.active).map(|t| &t.kind) {
             Some(TabKind::Subagent(id)) => Some(id.as_str()),
@@ -318,16 +380,21 @@ impl Workspace {
         }
 
         // Instruction files agents conventionally load, found on disk.
-        let found = self.instructions.get(&project.path).cloned().unwrap_or_default();
+        let found = self.instructions.get(&project.path).map(Vec::as_slice).unwrap_or_default();
+        let mut instruction_tokens = 0;
         let mut instructions = col();
-        for (i, (path, scope)) in found.iter().enumerate() {
+        for (i, doc) in found.iter().enumerate() {
+            let path = &doc.path;
+            instruction_tokens += doc.tokens.unwrap_or(0);
             let shown = match project.path.as_deref().and_then(|root| path.strip_prefix(root).ok()) {
                 Some(rel) => rel.to_string_lossy().into_owned(),
                 None => tilde(path),
             };
             let path = path.clone();
+            let detail = row().gap_1().child(label(colors, doc.scope))
+                .when_some(doc.tokens, |s, n| s.child(label(colors, format!("· ~{}", tokens(n)))));
             instructions = instructions.child(
-                item(colors, icon(Glyph::FileText).text_color(rgb(colors.muted)), &shown, label(colors, *scope))
+                item(colors, icon(Glyph::FileText).text_color(rgb(colors.muted)), &shown, detail)
                     .id(("instruction", i))
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(colors.hover)))
@@ -393,12 +460,16 @@ impl Workspace {
             );
         }
         let folders = self.folders_section(cx);
+        let estimate = super::context_details::Estimate::for_thread(thread);
         col()
             .pb_3()
             .children(folders)
             .when(thread.usage.is_some_and(|(_, size)| size > 0), |s| {
                 s.child(col().px_3().pt_3().pb_2().child(meter))
             })
+            .children(estimate.breakdown(colors, instruction_tokens, thread.usage.map(|(used, _)| used)))
+            .children(estimate.activity(colors, thread, tool_calls))
+            .children(estimate.cleanup(self, thread, colors, cx))
             .when(!thread.plan.is_empty(), |s| {
                 let total = thread.plan.len();
                 let done = thread.plan.iter().filter(|(step, _)| *step == Step::Done).count();
@@ -411,7 +482,11 @@ impl Workspace {
             .when(!servers.is_empty(), |s| s.child(section(colors, "Servers", Some(servers.len()))).child(server_rows))
             .when(!prototypes.is_empty(), |s| s.child(section(colors, "Prototypes", Some(prototypes.len()))).child(prototype_rows))
             .when(!files.is_empty(), |s| s.child(section(colors, "Files", Some(files.len()))).child(file_rows))
-            .when(!found.is_empty(), |s| s.child(section(colors, "Instructions", Some(found.len()))).child(instructions))
+            .when(!found.is_empty(), |s| {
+                s.child(section(colors, "Instruction files", Some(found.len())))
+                    .child(label(colors, "Detected on disk; agents may load a subset.").px_3().py_1())
+                    .child(instructions)
+            })
     }
 
     /// The rows under `dir`, walking into every open folder.
@@ -568,12 +643,13 @@ impl Workspace {
                     // Dragged over a folder, files go in; over a file, beside it.
                     .on_drag_move::<ExternalPaths>(over_row(&self.file_drop_probe, &path, dir))
                     .on_drag_move::<super::file_ops::DraggedFile>(over_row(&self.file_drop_probe, &path, dir))
-                    .on_click(cx.listener(move |s, _, _, cx| {
+                    .on_click(cx.listener(move |s, event: &ClickEvent, _, cx| {
                         s.file_selected = Some(path.clone());
                         if dir {
                             s.toggle_folder(&path, cx)
                         } else {
-                            s.open(TabKind::File(path.clone()), cx)
+                            let preview = s.settings.preview_tabs.unwrap_or(true) && event.click_count() == 1;
+                            s.open_tab(TabKind::File(path.clone()), preview, cx);
                         }
                     })),
             );
@@ -606,18 +682,57 @@ impl Workspace {
             }))
     }
 
-    pub(super) fn side_view(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn with_right_sidebar(&self, center: Div, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let visible = self.side_motion.frame(window);
+        let settled = self.side_motion.finished();
+        if settled && !self.side_open {
+            return center.into_any_element();
+        }
+        // The center absorbs changes in workspace width. The right sidebar
+        // changes width only when dragged or while running its own animation.
+        let width = self.side_width;
+        let visible_width = width * visible;
+        ui::row()
+            .size_full()
+            .child(div().flex_1().min_w_0().h_full().child(center))
+            .child(
+                div().id("right-sidebar").debug_selector(|| "right-sidebar".into())
+                    .relative().w(visible_width).h_full().flex_none()
+                    .when(!settled, |s| s.overflow_hidden())
+                    .child(
+                        div().absolute().right(visible_width - width).top_0().w(width).h_full()
+                            .child(self.side_view(window, cx)),
+                    )
+                    .when(settled, |s| {
+                        s.on_drag_move(cx.listener(|s, e: &DragMoveEvent<RightSidebarEdge>, _, cx| {
+                            s.side_width = (e.bounds.right() - e.event.position.x).clamp(px(240.), px(480.));
+                            cx.notify();
+                        }))
+                        .child(
+                            div().id("right-sidebar-edge").debug_selector(|| "right-sidebar-edge".into())
+                                .absolute().left(px(-3.)).top_0().w(px(6.)).h_full()
+                                .cursor_col_resize()
+                                .on_drag(RightSidebarEdge, |_, _, _, cx| cx.new(|_| EmptyView)),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn side_view(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
         let has_changes = self.git_snapshot().is_some_and(|s| !s.entries.is_empty());
-        let mut strip = row().h(px(BAR)).flex_shrink_0().bg(rgb(colors.chrome));
+        let mut strip = row().h(px(BAR)).flex_shrink_0().bg(colors.shell_bg());
         for (i, side) in Side::ALL.into_iter().enumerate() {
             let active = self.side == side;
             let tip = format!("{} · ⌘ {}", side.title(), i + 1);
             strip = strip.child(
                 row()
                     .id(("side-tab", i))
+                    .debug_selector(move || format!("side-tab-{}", side.title()))
                     .relative()
-                    .w(px(40.))
+                    .w(px(32.))
+                    .flex_shrink_0()
                     .h_full()
                     .justify_center()
                     .border_r_1()
@@ -645,11 +760,16 @@ impl Workspace {
         strip = strip.child(
             row()
                 .flex_1()
+                .min_w_0()
                 .h_full()
-                .px_3()
+                .px_2()
                 .border_b_1()
                 .border_color(rgb(colors.border))
-                .child(label(colors, self.side.title()).flex_1())
+                .child(label(colors, self.side.title()).flex_1().truncate())
+                .when(self.side == Side::Servers && self.current_project().path.is_some(), |s| {
+                    s.child(icon_button("refresh-project-servers", Glyph::RotateCcw, "Refresh server commands")
+                        .on_click(cx.listener(|s, _, _, cx| s.refresh_project_servers(cx))))
+                })
                 .when(self.side == Side::Files && !self.current_project().roots().is_empty(), |s| {
                     s.child(
                         icon_button("new-file", IconName::Plus, "New file")
@@ -665,7 +785,7 @@ impl Workspace {
         if self.side == Side::Changes {
             return col()
                 .size_full()
-                .bg(rgb(colors.chrome))
+                .bg(colors.shell_bg())
                 .border_l_1()
                 .border_color(rgb(colors.border))
                 .child(strip)
@@ -682,6 +802,8 @@ impl Workspace {
                 Side::Context => self.context_page(cx),
                 Side::Changes => self.changes_page(cx),
                 Side::Files => self.files_page(cx),
+                Side::Integrations => self.integrations_page(cx),
+                Side::Servers => self.project_servers_view(window, cx),
             };
             div()
                 .relative()
@@ -693,7 +815,7 @@ impl Workspace {
         };
         col()
             .size_full()
-            .bg(rgb(colors.chrome))
+            .bg(colors.shell_bg())
             .border_l_1()
             .border_color(rgb(colors.border))
             .child(strip)
@@ -733,7 +855,7 @@ fn over_page<T: 'static>(probe: &FileProbe, single: &Option<PathBuf>, weak: &Wea
 }
 
 /// Mixes two `0xRRGGBB` colors, `t` of the way from `from` to `to`.
-fn blend(from: u32, to: u32, t: f32) -> u32 {
+pub(super) fn blend(from: u32, to: u32, t: f32) -> u32 {
     let t = t.clamp(0., 1.);
     let channel = |shift: u32| {
         let a = ((from >> shift) & 0xff) as f32;
@@ -741,4 +863,27 @@ fn blend(from: u32, to: u32, t: f32) -> u32 {
         ((a + (b - a) * t).round() as u32) << shift
     };
     channel(16) | channel(8) | channel(0)
+}
+
+/// Whether an MCP server is one of claude.ai's own connectors, which come
+/// with the account rather than the project: "claude.ai Gmail" and the like.
+fn builtin_server(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    ["claude.ai ", "claude_ai_", "claude.ai:"].iter().any(|prefix| name.starts_with(prefix))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::builtin_server;
+
+    #[test]
+    fn claude_ai_connectors_are_builtin() {
+        assert!(builtin_server("claude.ai Gmail"));
+        assert!(builtin_server("claude.ai Claude Docs"));
+        assert!(builtin_server("claude_ai_Meetings"));
+        assert!(!builtin_server("Neon"));
+        assert!(!builtin_server("chat"));
+        assert!(!builtin_server("claude.ai"));
+        assert!(!builtin_server("plugin:paper-desktop:paper"));
+    }
 }

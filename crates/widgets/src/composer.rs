@@ -817,6 +817,12 @@ fn from_utf16(text: &str, units: usize) -> usize {
 
 impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::hot_render(|| self.render_input(window, cx))
+    }
+}
+
+impl Composer {
+    fn render_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let preview = self.preview(window, cx);
         div()
             .id("composer-text")
@@ -1260,4 +1266,3 @@ pub fn comment_card(comment: &crate::mention::Comment, colors: crate::theme::Pal
         )
         .child(comment.text.clone())
 }
-

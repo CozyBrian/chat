@@ -6,6 +6,7 @@
 // Ported whole from Gitflow; not every item option has a caller here yet.
 #![allow(dead_code)]
 use crate::theme::palette;
+use crate::surface_motion::Motion;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::{
@@ -137,9 +138,9 @@ pub struct Menu {
     rows: Rc<std::cell::RefCell<std::collections::HashMap<usize, Bounds<Pixels>>>>,
     /// This menu is another's submenu: its parent decides when it closes.
     nested: bool,
-    /// Draw its own surface, border and shadow; off when something else
-    /// (the opening drop) draws them.
-    chrome: bool,
+    active: bool,
+    sub_motion: Motion,
+    closing_sub: Option<(usize, Entity<Menu>)>,
 }
 impl EventEmitter<DismissEvent> for Menu {}
 impl EventEmitter<Back> for Menu {}
@@ -206,13 +207,26 @@ impl Menu {
             sub_bounds: Rc::default(),
             rows: Rc::default(),
             nested: false,
-            chrome: true,
+            active: true,
+            sub_motion: Motion::opening(0),
+            closing_sub: None,
         }
     }
-    /// Leave the surface, border and shadow to whatever holds the menu.
-    pub fn without_chrome(mut self) -> Self {
-        self.chrome = false;
-        self
+    /// Keep the menu visible for its exit without letting it accept input.
+    pub fn deactivate(&mut self, cx: &mut Context<Self>) {
+        self.active = false;
+        if let Some((_, sub)) = &self.sub {
+            sub.update(cx, |sub, cx| sub.deactivate(cx));
+        }
+        cx.notify();
+    }
+
+    fn close_sub(&mut self, cx: &mut Context<Self>) {
+        if let Some((index, sub)) = self.sub.take() {
+            sub.update(cx, |sub, cx| sub.deactivate(cx));
+            self.sub_motion = self.sub_motion.closing(90);
+            self.closing_sub = Some((index, sub));
+        }
     }
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         match &self.search {
@@ -290,7 +304,7 @@ impl Menu {
             }
             return;
         }
-        self.sub = None;
+        self.close_sub(cx);
         let entries = self.visible(cx);
         let Some(Entry::Item(Item { submenu: Some(build), .. })) = entries.get(index) else {
             cx.notify();
@@ -306,7 +320,7 @@ impl Menu {
         // of it returns here.
         cx.subscribe(&sub, |_, _, _: &DismissEvent, cx| cx.emit(DismissEvent)).detach();
         cx.subscribe_in(&sub, window, |m: &mut Menu, _, _: &Back, window, cx| {
-            m.sub = None;
+            m.close_sub(cx);
             m.focus.focus(window);
             cx.notify();
         })
@@ -317,6 +331,8 @@ impl Menu {
                 m.step(true, cx);
             });
         }
+        self.sub_motion = Motion::opening(125);
+        self.closing_sub = None;
         self.sub = Some((index, sub));
         cx.notify();
     }
@@ -380,6 +396,12 @@ impl Menu {
 
 impl Render for Menu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::hot_render(|| self.render_menu(window, cx))
+    }
+}
+
+impl Menu {
+    fn render_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let colors = palette(cx);
         let entries = self.visible(cx);
         let searching = self
@@ -396,18 +418,23 @@ impl Render for Menu {
             .p(px(4.));
         let empty = entries.is_empty();
         // The open submenu, once its item has been drawn somewhere to open beside.
-        let sub = self
-            .sub
-            .as_ref()
+        if self.sub_motion.finished() {
+            self.closing_sub = None;
+        }
+        let sub = self.sub.as_ref().or(self.closing_sub.as_ref())
             .and_then(|(i, m)| Some((m.clone(), *self.rows.borrow().get(i)?)));
         // The submenu opens to the right of its item, or to the left when it
         // wouldn't fit there: snapping it back inside the window would cover
         // the menu it came from.
         let sub = sub.map(|(menu, at)| {
             let width = menu.read(cx).width;
-            let fits_right = at.right() + px(6.) + width + px(8.) <= window.viewport_size().width;
-            let (corner, x) = if fits_right { (Corner::TopLeft, at.right() + px(6.)) } else { (Corner::TopRight, at.left() - px(6.)) };
-            (menu, corner, point(x, at.top() - px(5.)))
+            // Include the parent menu's inset and leave room for the 4px slide.
+            let gap = px(10.);
+            let fits_right = at.right() + gap + width + px(8.) <= window.viewport_size().width;
+            let (corner, x) = if fits_right { (Corner::TopLeft, at.right() + gap) } else { (Corner::TopRight, at.left() - gap) };
+            let visible = self.sub_motion.frame(window);
+            let slide = if fits_right { -4. } else { 4. };
+            (menu, corner, point(x + px(slide * (1. - visible)), at.top() - px(5.)), visible)
         });
         for (i, entry) in entries.into_iter().enumerate() {
             list = list.child(match entry {
@@ -445,9 +472,9 @@ impl Render for Menu {
                         .rounded(px(6.))
                         .text_size(px(crate::theme::scaled_ui(13.)))
                         .when(item.disabled, |s| s.text_color(rgb(colors.quiet)))
-                        .when(!item.disabled, |s| {
+                        .when(!item.disabled && highlighted, |s| s.bg(rgb(colors.popover_hover)))
+                        .when(!item.disabled && self.active, |s| {
                             s.cursor_pointer()
-                                .when(highlighted, |s| s.bg(rgb(colors.popover_hover)))
                                 .on_mouse_move(cx.listener(move |m, _, window, cx| {
                                     if m.highlighted != Some(i) {
                                         m.highlighted = Some(i);
@@ -543,7 +570,7 @@ impl Render for Menu {
                     }),
             );
         }
-        div()
+        div().when(self.active, |s| s
             .track_focus(&self.focus)
             .key_context("ChatMenu")
             .capture_key_down(cx.listener(Self::key))
@@ -570,7 +597,7 @@ impl Render for Menu {
                     cx.emit(DismissEvent)
                 }
             }))
-            .occlude()
+            .occlude())
             .debug_selector({
                 let nested = self.nested;
                 move || if nested { "submenu".into() } else { "menu".into() }
@@ -578,9 +605,7 @@ impl Render for Menu {
             .w(self.width)
             .flex()
             .flex_col()
-            .when(self.chrome, |s| s.bg(rgb(colors.popover)).border_1().border_color(rgb(colors.popover_border)).rounded(px(10.)).shadow_lg())
-            // The drop draws a 1px border round the menu: keep the contents clear of it.
-            .when(!self.chrome, |s| s.p(px(1.)))
+            .bg(rgb(colors.popover)).border_1().border_color(rgb(colors.popover_border)).rounded(px(10.)).shadow_lg()
             .text_color(rgb(colors.text))
             .font_family(crate::theme::ui_font())
             .when_some(self.search.clone(), |s, search| {
@@ -592,14 +617,14 @@ impl Render for Menu {
                         .items_center()
                         .border_b_1()
                         .border_color(rgb(colors.popover_border))
-                        .child(Input::new(&search).appearance(false).small()),
+                        .child(Input::new(&search).appearance(false).small().disabled(!self.active)),
                 )
             })
             .child(div().rounded(px(10.)).overflow_hidden().child(list))
             // The submenu, beside its item and level with it. Drawn last and
             // outside the list, so nothing covers or clips it; menus are
             // already drawn deferred, so it can't be deferred again.
-            .when_some(sub, |s, (sub, corner, at)| {
+            .when_some(sub, |s, (sub, corner, at, visible)| {
                 let sub_bounds = self.sub_bounds.clone();
                 s.child(
                     anchored()
@@ -607,7 +632,7 @@ impl Render for Menu {
                         .position(at)
                         .snap_to_window_with_margin(px(8.))
                         .child(
-                            div().relative().child(sub).child(
+                            div().relative().opacity(visible).child(sub).child(
                                 canvas(move |bounds, _, _| sub_bounds.set(Some(bounds)), |_, _, _, _| {})
                                     .absolute()
                                     .inset_0(),

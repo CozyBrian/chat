@@ -344,6 +344,7 @@ impl Workspace {
         if let Some(window) = popout.window {
             if self.popup_window == Some(window) {
                 self.popup = None;
+                self.popup_closing = None;
                 self.popup_window = None;
             }
             if self.pointer_window == Some(window) {
@@ -457,7 +458,8 @@ impl Workspace {
 
     /// What floats over the window `here`: the open menu and the language
     /// server's cards, each in the window it was opened from.
-    pub(super) fn window_overlays(&self, here: AnyWindowHandle, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn window_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let here = window.window_handle();
         let mut overlays = Vec::new();
         let pointer = self.pointer_window.or(self.main_window);
         if pointer.is_none_or(|w| w == here)
@@ -470,28 +472,27 @@ impl Workspace {
         {
             overlays.push(overlay);
         }
-        if let Some(menu) = self.popup.clone().filter(|_| self.popup_window.is_none_or(|w| w == here)) {
-            let reveal = super::bubble::reveal(self.popup_opened);
+        if self.popup_motion.finished() {
+            self.popup_closing = None;
+        }
+        let menu = self.popup.as_ref().or(self.popup_closing.as_ref());
+        if let Some(menu) = menu.filter(|_| self.popup_window.is_none_or(|w| w == here)) {
+            let visible = self.popup_motion.frame(window);
+            let direction = match self.popup_corner {
+                Corner::TopLeft | Corner::TopRight => -5.,
+                Corner::BottomLeft | Corner::BottomRight => 5.,
+            };
             overlays.push(
                 deferred(
                     anchored()
                         .anchor(self.popup_corner)
-                        .position(self.popup_position)
+                        .position(self.popup_position + point(px(0.), px(direction * (1. - visible))))
                         .snap_to_window_with_margin(px(8.))
-                        .child(super::bubble::bubble(
-                            div().opacity(reveal).child(menu),
-                            self.popup_from,
-                            self.popup_opened,
-                            Self::bubble_look(cx),
-                            self.popup_settled.clone(),
-                        )),
+                        .child(div().opacity(visible).child(menu.clone())),
                 )
                 .with_priority(2)
                 .into_any_element(),
             );
-        }
-        if let Some(closing) = self.popup_closing.as_ref().filter(|c| c.window == here && !c.done()) {
-            overlays.push(deferred(closing.element()).with_priority(2).into_any_element());
         }
         overlays
     }
@@ -903,8 +904,14 @@ mod native {
 
 impl Render for PopoutView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::hot_reload::render(|| self.render_popout(window, cx))
+    }
+}
+
+impl PopoutView {
+    fn render_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let colors = palette(cx);
-        let (id, here) = (self.id, window.window_handle());
+        let id = self.id;
         let parts = self.workspace.update(cx, |s, cx| {
             let ix = s.popout_index(id)?;
             let tab = s.popouts[ix].tabs.get(s.popouts[ix].active).cloned()?;
@@ -923,7 +930,7 @@ impl Render for PopoutView {
                 PopTab::Thread(row) => s.popouts[ix].inputs.get(row).cloned(),
                 PopTab::File(_) => None,
             };
-            Some((tab.clone(), s.pop_tab_name(&tab).0, body, s.popout_strip(id, window, cx), s.window_overlays(here, cx), s.focus.clone(), input))
+            Some((tab.clone(), s.pop_tab_name(&tab).0, body, s.popout_strip(id, window, cx), s.window_overlays(window, cx), s.focus.clone(), input))
         });
         let Some((tab, title, body, strip, overlays, focus, input)) = parts else {
             return div().size_full().bg(rgb(colors.background)).into_any_element();
@@ -970,7 +977,7 @@ impl Render for PopoutView {
         col()
             .relative()
             .size_full()
-            .bg(rgb(colors.background))
+            .bg(colors.surface_bg())
             .text_color(rgb(colors.text))
             .font_family(crate::theme::ui_font())
             .text_size(px(crate::theme::ui_size()))

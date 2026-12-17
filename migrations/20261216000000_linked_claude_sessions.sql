@@ -1,0 +1,1 @@
+ALTER TABLE threads ADD COLUMN linked_session INTEGER NOT NULL DEFAULT 0;

@@ -236,6 +236,13 @@ impl Workspace {
                 let Some(edit) = self.edits.get_mut(path) else { return };
                 let text = edit.input.read(cx).value().to_string();
                 edit.dirty = text != edit.saved;
+                if edit.dirty {
+                    for tab in self.tabs.iter_mut().chain(self.views.values_mut().flat_map(|view| &mut view.tabs)) {
+                        if tab.preview && matches!(&tab.kind, TabKind::File(file) if file == path) {
+                            tab.preview = false;
+                        }
+                    }
+                }
                 if edit.dirty && mode == SaveMode::AfterDelay {
                     let path = path.to_path_buf();
                     edit.save_soon = Some(cx.spawn(async move |this, cx| {

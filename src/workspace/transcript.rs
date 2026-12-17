@@ -1241,7 +1241,11 @@ impl Workspace {
                 .py(px(6.))
                 .gap_2()
                 .child(div().flex_1().h(px(1.)).bg(rgb(colors.border)))
-                .child(meta(colors, format!("Handed off from {from} to {to} · {}", clock(*at, now))))
+                .child(meta(colors, if from == to {
+                    format!("Fresh context · {}", clock(*at, now))
+                } else {
+                    format!("Handed off from {from} to {to} · {}", clock(*at, now))
+                }))
                 .child(div().flex_1().h(px(1.)).bg(rgb(colors.border))),
         }
     }

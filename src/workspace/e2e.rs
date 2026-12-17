@@ -203,6 +203,108 @@ fn cmd() -> Modifiers {
 }
 
 #[gpui::test]
+fn servers_open_in_the_sidebar(cx: &mut TestAppContext) {
+    let _guard = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    std::fs::create_dir_all(project.join(".chat")).unwrap();
+    std::fs::write(project.join(".chat/servers.json"), r#"{"Web":"sleep 30"}"#).unwrap();
+    let mut d = boot(cx, &config);
+    d.act(|s, cx| {
+        s.select_project(1, cx);
+        s.side_width = px(240.);
+        s.open_side(super::Side::Files, cx);
+    });
+    let active = d.active();
+    let tab = d.cx.debug_bounds("side-tab-Servers").expect("Servers tab in the right sidebar");
+    d.cx.simulate_click(tab.center(), Modifiers::none());
+    d.wait("the server controls", 10, |d| d.cx.debug_bounds("project-server-control-0").is_some());
+    let click = |d: &mut Driver, name: &'static str| {
+        let bounds = d.cx.debug_bounds(name).unwrap_or_else(|| panic!("missing {name}"));
+        let sidebar = d.cx.debug_bounds("right-sidebar").unwrap();
+        assert!(bounds.left() >= sidebar.left() && bounds.right() <= sidebar.right(), "{name} fits in the sidebar");
+        d.cx.simulate_click(bounds.center(), Modifiers::none());
+        d.settle();
+    };
+    let expanded_height = d.cx.debug_bounds("server-group-demo").unwrap().size.height;
+    click(&mut d, "server-folder-demo");
+    assert!(d.cx.debug_bounds("server-group-demo").unwrap().size.height < expanded_height);
+    click(&mut d, "server-folder-demo");
+    click(&mut d, "project-server-control-0");
+    d.wait("the active command", 5, |d| d.cx.debug_bounds("server-running-0").is_some());
+    click(&mut d, "server-logs-0");
+    assert!(d.cx.debug_bounds("project-server-output").is_some());
+    // The log opens in a window of its own, with room to read it, and Escape closes it.
+    click(&mut d, "expand-server-output");
+    let sidebar = d.cx.debug_bounds("right-sidebar").unwrap();
+    let log = d.cx.debug_bounds("server-log-window").expect("the log in a window over the app");
+    assert!(log.size.width > sidebar.size.width * 2. && log.left() < sidebar.left(), "the window is wider than the sidebar");
+    assert!(d.read(|s| s.run_log.is_open()));
+    d.keys("escape");
+    assert!(d.read(|s| !s.run_log.is_open()));
+    // (The harness keeps a drawn element's bounds after it's gone: the state is what says it went.)
+    d.wait("the log's window to fade out", 3, |d| d.read(|s| !s.run_log.covers()));
+    click(&mut d, "project-server-control-0");
+    d.wait("the stopped command", 5, |d| d.cx.debug_bounds("server-stopped-0").is_some());
+    assert_eq!(d.active(), active);
+    assert!(d.read(|s| s.side_open && s.side == super::Side::Servers));
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// A swipe over an open log moves the log or the panel, never both: gpui
+/// alone would scroll every list under the pointer.
+#[gpui::test]
+fn a_server_log_scrolls_apart_from_its_panel(cx: &mut TestAppContext) {
+    let _guard = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    std::fs::create_dir_all(project.join(".chat")).unwrap();
+    // Enough output to scroll the log, and enough commands to scroll the panel.
+    let mut commands = serde_json::Map::new();
+    commands.insert("Web".into(), "seq 1 300; sleep 30".into());
+    for n in 0..60 {
+        commands.insert(format!("z{n:02}"), "sleep 30".into());
+    }
+    std::fs::write(project.join(".chat/servers.json"), serde_json::Value::Object(commands).to_string()).unwrap();
+    let mut d = boot(cx, &config);
+    d.act(|s, cx| {
+        s.select_project(1, cx);
+        s.side_width = px(240.);
+        s.open_side(super::Side::Servers, cx);
+    });
+    d.wait("the server controls", 10, |d| d.cx.debug_bounds("project-server-control-0").is_some());
+    let click = |d: &mut Driver, name: &'static str| {
+        let at = d.cx.debug_bounds(name).unwrap_or_else(|| panic!("missing {name}")).center();
+        d.cx.simulate_click(at, Modifiers::none());
+        d.settle();
+    };
+    click(&mut d, "project-server-control-0");
+    d.wait("the active command", 5, |d| d.cx.debug_bounds("server-running-0").is_some());
+    click(&mut d, "server-logs-0");
+    d.wait("a log long enough to scroll", 5, |d| d.cx.debug_bounds("project-server-output").is_some_and(|b| b.size.height > px(200.)));
+    let wheel = |d: &mut Driver, name: &'static str, by: f32| {
+        // Each a swipe of its own.
+        std::thread::sleep(Duration::from_millis(200));
+        let at = d.cx.debug_bounds(name).unwrap_or_else(|| panic!("missing {name}")).center();
+        d.cx.simulate_event(gpui::ScrollWheelEvent { position: at, delta: gpui::ScrollDelta::Pixels(point(px(0.), px(by))), ..Default::default() });
+        d.settle();
+        d.read(|s| s.side_scroll.offset().y)
+    };
+    assert!(d.read(|s| s.side_scroll.max_offset().height) > px(150.), "the panel has room to scroll");
+    // Away from the log, the panel scrolls as ever.
+    assert_eq!(wheel(&mut d, "server-folder-demo", -40.), px(-40.));
+    // Up over the log, which follows its end: the log moves, the panel stays.
+    assert_eq!(wheel(&mut d, "project-server-output", 60.), px(-40.));
+    // Back down over the log: its own again, while it has somewhere to go.
+    assert_eq!(wheel(&mut d, "project-server-output", -1e6), px(-40.));
+    // At its end, a swipe down over it is the panel's.
+    assert_eq!(wheel(&mut d, "project-server-output", -50.), px(-90.));
+    // Back to the top, where the command's control is in sight to stop it.
+    d.act(|s, _| s.side_scroll.set_offset(point(px(0.), px(0.))));
+    click(&mut d, "project-server-control-0");
+    d.wait("the stopped command", 5, |d| d.cx.debug_bounds("server-stopped-0").is_some());
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
 fn drives_code_review_with_rust_analyzer(cx: &mut TestAppContext) {
     let env = crate::agent::shell_path();
     let Some(ra) = crate::lsp::which("rust-analyzer", env.as_deref()).filter(|p| !crate::lsp::proxy_missing(p)) else {
@@ -852,7 +954,7 @@ fn offers_other_editors(cx: &mut TestAppContext) {
     };
     let at = right_click(&mut d, "notes.go");
     let (items, _) = labels(&mut d).expect("a menu on the file");
-    assert_eq!(items, ["New file…", "New folder…", "Open with", "Reveal in Finder", "Open in new window", "Copy link", "Copy permalink", "Move to Trash"]);
+    assert_eq!(items, ["New file…", "New folder…", "Open with", "Reveal in Finder", "Open in new window", "Copy Path", "Copy Relative Path", "Copy link", "Copy permalink", "Move to Trash"]);
     hover_first(&mut d, at);
     let (_, sub) = labels(&mut d).unwrap();
     assert_eq!(sub.expect("the submenu opens"), ["Coder [img]", "Jotter"]);
@@ -870,6 +972,17 @@ fn offers_other_editors(cx: &mut TestAppContext) {
     hover_first(&mut d, at);
     let (_, sub) = labels(&mut d).expect("a menu on the folder");
     assert_eq!(sub.expect("the submenu opens"), ["Coder [img]"]);
+    d.keys("escape");
+    let ws = d.ws.clone();
+    for (label, expected) in [("Copy Path", project.join("notes.go")), ("Copy Relative Path", PathBuf::from("notes.go"))] {
+        right_click(&mut d, "notes.go");
+        assert!(d.cx.update(|window, cx| {
+            let menu = ws.read(cx).popup.clone().unwrap();
+            menu.update(cx, |m, cx| m.pick(label, window, cx))
+        }));
+        d.settle();
+        assert_eq!(d.cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), expected.to_str());
+    }
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
@@ -2556,8 +2669,36 @@ fn searches_the_project_in_a_tab(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
-/// ⌘ , opens settings in a window of its own with the search box taking the
-/// keys; typing filters across sections, and esc closes the window even from
+#[gpui::test]
+fn opens_a_thread_from_the_project_hover_preview(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.act(|s, cx| s.select_project(0, cx));
+    let thread = add_thread(&mut d, "Find me in the preview", vec![
+        crate::model::Block::User(crate::model::Message::now("Earlier message")),
+    ]);
+    d.act(|s, cx| s.select_project(1, cx));
+    let tile = d.cx.debug_bounds("rail-chats").expect("Chats plus button").center();
+    d.cx.simulate_mouse_move(tile, None, Modifiers::none());
+    d.settle();
+    assert_eq!(d.read(|s| s.project), 1, "hover only previews");
+    let selector = Box::leak(format!("rail-preview-thread:{thread}").into_boxed_str());
+    let row = d.cx.debug_bounds(selector).expect("saved thread is in the preview").center();
+    d.cx.simulate_mouse_move(row, None, Modifiers::none());
+    d.cx.simulate_click(row, Modifiers::none());
+    d.settle();
+    assert_eq!(d.read(|s| s.current_thread().map(|t| t.id)), Some(thread));
+    assert!(d.read(|s| s.rail_preview.is_none()));
+    d.act(|s, cx| s.select_project(1, cx));
+    d.cx.simulate_click(tile, Modifiers::none());
+    d.settle();
+    assert_eq!(d.read(|s| s.current_thread().map(|t| t.id)), Some(thread), "the plus still switches to Chats");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// ⌘ , opens settings over the workspace with the search box taking the
+/// keys; typing filters across sections, and esc closes the dialog even from
 /// the search box.
 #[gpui::test]
 fn searches_and_closes_settings(cx: &mut TestAppContext) {
@@ -2566,29 +2707,125 @@ fn searches_and_closes_settings(cx: &mut TestAppContext) {
     let mut d = boot(cx, &config);
     d.settle();
     d.keys("cmd-,");
-    let handle = d.read(|s| s.prefs_window).expect("settings open in a window");
-    // ⌘ , again brings that window forward rather than opening another.
+    assert!(d.read(|s| s.prefs_open));
+    assert!(d.cx.debug_bounds("preferences-dialog").is_some());
+    assert!(d.cx.debug_bounds("close-settings").is_some());
     d.keys("cmd-,");
-    assert!(d.read(|s| s.prefs_window == Some(handle)));
-    assert_eq!(d.cx.windows().len(), 2);
-    let mut prefs = VisualTestContext::from_window(handle, d.cx);
+    assert_eq!(d.cx.windows().len(), 1);
     let search = d.read(|s| s.prefs_search.clone());
-    let focused = prefs.update(|window, cx| gpui::Focusable::focus_handle(search.read(cx), cx).is_focused(window));
+    let focused = d.cx.update(|window, cx| gpui::Focusable::focus_handle(search.read(cx), cx).is_focused(window));
     assert!(focused, "the search box takes the keys");
     // In one go: gpui keeps the bounds of rows drawn in earlier frames, so a
     // letter at a time would leave every row's behind.
-    prefs.update(|window, cx| search.update(cx, |i, cx| i.set_value("indent", window, cx)));
-    prefs.run_until_parked();
-    prefs.update(|window, _| window.refresh());
-    prefs.run_until_parked();
-    // The matching row drew, from another section; the others didn't.
-    assert!(prefs.debug_bounds("pref-row:Indent guides").is_some());
-    assert!(prefs.debug_bounds("pref-row:Tab width").is_none());
-    prefs.simulate_keystrokes("escape");
-    prefs.run_until_parked();
+    d.cx.update(|window, cx| search.update(cx, |i, cx| i.set_value("indent", window, cx)));
     d.settle();
-    assert!(d.read(|s| !s.prefs_open && s.prefs_window.is_none()));
+    // The matching row drew, from another section; the others didn't.
+    assert!(d.cx.debug_bounds("pref-row:Indent guides").is_some());
+    assert!(d.cx.debug_bounds("pref-row:Tab width").is_none());
+    d.keys("escape");
+    assert!(d.read(|s| !s.prefs_open));
+    d.keys("cmd-,");
+    d.wait("Settings to settle", 2, |d| d.read(|s| s.prefs_motion.finished()));
+    let close = d.cx.debug_bounds("close-settings").expect("the in-window close button");
+    d.cx.simulate_click(close.center(), Modifiers::none());
+    d.settle();
+    assert!(d.read(|s| !s.prefs_open));
     assert_eq!(d.cx.windows().len(), 1);
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn changes_color_theme_in_preferences(cx: &mut TestAppContext) {
+    use crate::settings::ColorTheme;
+
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    d.keys("cmd-,");
+    d.wait("Settings to settle", 2, |d| d.read(|s| s.prefs_motion.finished()));
+    let picker = d.cx.debug_bounds("pref-dark-palette").expect("the appearance page has a dark theme picker");
+    d.cx.simulate_click(picker.center(), Modifiers::none());
+    d.settle();
+    d.keys("g i t h u b");
+    d.keys("enter");
+
+    assert_eq!(d.read(|s| s.settings.appearance.theme_preset), ColorTheme::GitHubDark);
+    assert_eq!(d.cx.update(|_, cx| crate::theme::palette(cx).background), 0x0d1117);
+    let saved: crate::settings::Settings = serde_json::from_slice(&std::fs::read(config.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(saved.appearance.theme_preset, ColorTheme::GitHubDark);
+    for (control, dark) in [("pref-mode-light", false), ("pref-mode-dark", true)] {
+        let button = d.cx.debug_bounds(control).expect("appearance mode button");
+        d.cx.simulate_click(button.center(), Modifiers::none());
+        d.settle();
+        assert_eq!(d.cx.update(|_, cx| crate::theme::palette(cx).dark), dark);
+        assert_eq!(d.read(|s| s.settings.appearance.theme_preset), ColorTheme::GitHubDark);
+    }
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn theme_picker_shortcut_previews_cancels_and_saves(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let appearance = d.read(|s| s.settings.appearance);
+    let background = d.cx.update(|_, cx| crate::theme::palette(cx).background);
+    d.keys("cmd-k");
+    assert!(d.read(|s| s.launcher.open));
+    d.keys("cmd-t");
+    assert!(d.cx.debug_bounds("theme-filter:All").is_some(), "the theme picker opened");
+    let index = d.read(|s| s.launcher.selected);
+    d.keys("down");
+    assert_ne!(d.read(|s| s.launcher.selected), index, "Down moves the active theme");
+    assert_ne!(d.cx.update(|_, cx| crate::theme::palette(cx).background), background);
+    assert_eq!(d.read(|s| s.settings.appearance), appearance, "preview doesn't change saved preferences");
+    d.keys("escape");
+    assert_eq!(d.cx.update(|_, cx| crate::theme::palette(cx).background), background);
+    d.keys("cmd-k cmd-t");
+    d.keys("g i t h u b");
+    d.keys("enter");
+    assert!(!d.read(|s| s.launcher.open));
+    assert_eq!(d.cx.update(|_, cx| crate::theme::palette(cx).background), 0x0d1117);
+    assert_eq!(d.read(|s| s.settings.appearance.theme_preset), crate::settings::ColorTheme::GitHubDark);
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn compact_context_starts_a_fresh_thread_and_keeps_the_source(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message};
+
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    let original = add_thread(&mut d, "Investigate parser", vec![
+        Block::User(Message::now("Find why the parser skips a line")),
+        Block::Tool(crate::model::ToolCall {
+            id: "read".into(), title: "Read".into(), kind: crate::agent::Kind::Read, status: crate::agent::Status::Done,
+            diffs: vec![], output: "Verbose output that should not carry over".into(), locations: vec![], subagent: None,
+        }),
+        Block::Text("The bug is in the line iterator.".into()),
+    ]);
+    let ws = d.ws.clone();
+    d.act(|s, cx| s.select_thread(0, cx));
+    d.settle();
+    d.cx.update(|window, cx| ws.update(cx, |s, cx| {
+        s.composer.update(cx, |input, cx| input.set_value("Keep this draft", window, cx));
+        s.continue_fresh(None, window, cx);
+    }));
+    d.settle();
+    d.read(|s| {
+        let fresh = s.current_thread().expect("fresh thread");
+        assert_ne!(fresh.id, original);
+        let Block::Handoff { brief, .. } = &fresh.blocks[0] else { panic!("expected a handoff brief") };
+        assert!(brief.contains("Find why the parser skips a line"));
+        assert!(brief.contains("The bug is in the line iterator."));
+        assert!(!brief.contains("Verbose output"));
+        assert_eq!(s.current_project().threads.iter().find(|t| t.id == original).unwrap().blocks.len(), 3);
+        assert_eq!(s.drafts[&original].text, "Keep this draft");
+    });
+    assert_eq!(d.cx.update(|_, cx| ws.read(cx).composer.read(cx).value().to_string()), "Continue where you left off.");
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
@@ -2936,8 +3173,156 @@ fn drags_a_file_to_another_folder(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
+#[gpui::test]
+fn right_sidebar_keeps_its_dragged_width_when_threads_toggle(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let starting = d.cx.debug_bounds("right-sidebar").expect("right sidebar");
+    let edge = d.cx.debug_bounds("right-sidebar-edge").expect("resize handle").center();
+    let to = edge - point(px(60.), px(0.));
+    d.cx.simulate_mouse_down(edge, MouseButton::Left, Modifiers::none());
+    d.cx.simulate_mouse_move(edge - point(px(8.), px(0.)), MouseButton::Left, Modifiers::none());
+    d.settle();
+    d.cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+    d.cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    d.settle();
+    let resized = d.cx.debug_bounds("right-sidebar").expect("resized sidebar");
+    assert_eq!(resized.size.width, starting.size.width + px(60.));
+
+    for open in [false, true] {
+        d.keys("cmd-b");
+        assert!(d.read(|s| s.threads_open == open));
+        assert_eq!(d.cx.debug_bounds("right-sidebar"), Some(resized));
+        d.wait("thread sidebar animation", 2, |d| d.read(|s| s.threads_motion.finished()));
+        assert_eq!(d.cx.debug_bounds("right-sidebar"), Some(resized));
+    }
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn composer_stays_in_view_when_threads_collapse(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    add_thread(&mut d, "Existing thread", vec![
+        crate::model::Block::User(crate::model::Message::now("Hello")),
+        crate::model::Block::Text("Hi!".into()),
+    ]);
+    d.act(|s, cx| s.select_thread(0, cx));
+    let ws = d.ws.clone();
+    d.cx.update(|window, cx| {
+        let input = ws.read(cx).composer.clone();
+        input.update(cx, |input, cx| input.focus(window, cx));
+    });
+    d.settle();
+    let viewport = d.cx.update(|window, _| window.viewport_size());
+
+    for keys in ["a", "cmd-b b", "c"] {
+        d.keys(keys);
+        let composer = d.cx.debug_bounds("composer").expect("composer frame");
+        let chat = d.cx.debug_bounds("chat").expect("chat frame");
+        assert!(composer.bottom() <= viewport.height, "{composer:?} spills outside {viewport:?}");
+        assert!(composer.right() <= chat.right(), "{composer:?} spills outside {chat:?}");
+    }
+    d.wait("thread sidebar animation", 2, |d| d.read(|s| s.threads_motion.finished()));
+    let composer = d.cx.debug_bounds("composer").expect("composer frame after collapsing");
+    assert!(composer.bottom() <= viewport.height, "{composer:?} spills outside {viewport:?}");
+    assert_eq!(d.cx.update(|_, cx| ws.read(cx).composer.read(cx).value().to_string()), "abc");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
 /// A row of the Files page goes to the Trash from ⌘ ⌫, once confirmed; what
 /// was open on it, or inside it, closes.
+#[gpui::test]
+fn files_sidebar_reuses_preview_tabs_and_keeps_double_clicked_or_edited_files(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    std::fs::write(project.join("Cargo.lock"), "").unwrap();
+    let mut d = boot(cx, &config);
+    d.act(|s, _| {
+        s.side = super::Side::Files;
+        s.side_open = true;
+    });
+    let notes = TabKind::File(project.join("notes.go"));
+    let manifest = TabKind::File(project.join("Cargo.toml"));
+    let lockfile = TabKind::File(project.join("Cargo.lock"));
+    let click = |d: &mut Driver, row: &'static str, count| {
+        let position = d.cx.debug_bounds(row).expect("file row").center();
+        let modifiers = Modifiers::none();
+        let button = MouseButton::Left;
+        d.cx.simulate_event(MouseDownEvent { button, position, modifiers, click_count: count, first_mouse: false });
+        d.cx.simulate_event(gpui::MouseUpEvent { button, position, modifiers, click_count: count });
+        d.settle();
+    };
+    click(&mut d, "file-row:notes.go", 1);
+    assert!(d.read(|s| s.tabs[s.active].preview));
+    let slot = d.read(|s| s.active);
+    click(&mut d, "file-row:Cargo.toml", 1);
+    assert_eq!(d.active(), manifest);
+    assert!(d.read(|s| s.active == slot && s.tabs.len() == 2 && s.tabs[slot].preview));
+    click(&mut d, "file-row:Cargo.toml", 2);
+    click(&mut d, "file-row:notes.go", 1);
+    assert_eq!(d.active(), notes);
+    let ws = d.ws.clone();
+    d.cx.update(|window, cx| ws.update(cx, |s, cx| {
+        let TabKind::File(path) = &notes else { unreachable!() };
+        s.settings.save_mode = crate::settings::SaveMode::Manual;
+        let editor = s.edits[path].input.clone();
+        editor.update(cx, |editor, cx| editor.set_value("unsaved", window, cx));
+    }));
+    d.settle();
+    click(&mut d, "file-row:Cargo.lock", 1);
+    assert!(d.read(|s| s.tabs.iter().any(|t| t.kind == notes && !t.preview) && s.tabs.iter().any(|t| t.kind == manifest && !t.preview)));
+    assert_eq!(d.active(), lockfile);
+    assert!(d.read(|s| s.tabs[s.active].preview));
+    assert!(!d.read(|s| s.settings.project_tabs[&s.current_project().key()].tabs.iter().any(|t| {
+        t.kind == crate::settings::SavedTabKind::File(project.join("Cargo.lock"))
+    })));
+    d.keys("cmd-,");
+    let search = d.read(|s| s.prefs_search.clone());
+    d.cx.update(|window, cx| search.update(cx, |i, cx| i.set_value("Preview tabs", window, cx)));
+    d.wait("the preview tabs setting", 2, |d| d.cx.debug_bounds("pref-preview-tabs").is_some() && d.read(|s| s.prefs_motion.finished()));
+    let switch = d.cx.debug_bounds("pref-preview-tabs").unwrap().center();
+    d.cx.simulate_click(switch, Modifiers::none());
+    d.settle();
+    assert_eq!(d.read(|s| s.settings.preview_tabs), Some(false));
+    assert!(d.read(|s| s.tabs.iter().all(|t| !t.preview)));
+    d.keys("escape");
+    d.act(|s, cx| s.close(s.active, cx));
+    click(&mut d, "file-row:Cargo.lock", 1);
+    assert!(d.read(|s| !s.tabs[s.active].preview));
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn closing_from_a_pinned_tab_skips_pinned_tabs(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    let pinned = TabKind::File(project.join("Cargo.toml"));
+    let next = TabKind::File(project.join("notes.go"));
+    d.act(|s, cx| {
+        s.open(pinned.clone(), cx);
+        s.toggle_pin(s.active, cx);
+        s.open(next.clone(), cx);
+        s.open(pinned.clone(), cx);
+    });
+    let ws = d.ws.clone();
+    d.cx.update(|window, cx| ws.read(cx).focus.focus(window));
+    d.keys("cmd-w");
+    assert_eq!(d.active(), pinned);
+    assert!(d.read(|s| !s.tabs.iter().any(|tab| tab.kind == next)));
+    d.keys("cmd-w");
+    assert_eq!(d.active(), pinned);
+    d.act(|s, cx| s.toggle_pin(s.active, cx));
+    d.keys("cmd-w");
+    assert_eq!(d.active(), TabKind::Chat);
+    assert_eq!(d.read(|s| s.tabs.len()), 1);
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
 #[gpui::test]
 fn trashes_files_from_the_files_page(cx: &mut TestAppContext) {
     let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
@@ -3613,6 +3998,92 @@ fn copies_text_selected_in_the_thread(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
+#[gpui::test]
+fn deletes_threads_from_the_sidebar(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let ask = |d: &mut Driver, id: usize| {
+        let key = Box::leak(format!("thread:{id}").into_boxed_str());
+        let at = d.cx.debug_bounds(key).expect("a sidebar thread").center();
+        d.cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        d.cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+        d.settle();
+        let ws = d.ws.clone();
+        assert!(d.cx.update(|window, cx| {
+            let menu = ws.read(cx).popup.clone().unwrap();
+            menu.update(cx, |m, cx| m.pick("Delete thread…", window, cx))
+        }));
+        d.settle();
+        assert!(d.cx.has_pending_prompt());
+    };
+    let original = d.read(|s| s.current_thread().unwrap().id);
+    d.act(|s, _| s.current_thread_mut().unwrap().notice("Keep this"));
+    let other = add_thread(&mut d, "Other", vec![Block::User(Message::now("Delete this"))]);
+    let row = row_of(&mut d, other);
+    let (_, child) = ended_task(&mut d, row, "Hand-off", crate::task::TaskStatus::Completed, "done");
+    show(&mut d, original);
+    d.act(|s, cx| {
+        s.open(TabKind::Thread(child), cx);
+        s.open(TabKind::File(project.join("notes.go")), cx);
+        s.save_now();
+    });
+    ask(&mut d, other);
+    d.cx.simulate_prompt_answer("Cancel");
+    d.settle();
+    assert!(d.read(|s| s.thread_at(other).is_some()));
+    ask(&mut d, other);
+    d.cx.simulate_prompt_answer("Delete");
+    d.settle();
+    assert!(d.read(|s| s.thread_at(other).is_none() && s.thread_by_row_anywhere(child).is_none() && s.tasks.is_empty()));
+    assert!(d.read(|s| !s.tabs.iter().any(|t| t.kind == TabKind::Thread(child))));
+    assert_eq!(d.read(|s| s.current_thread().unwrap().id), original);
+    assert_eq!(d.active(), TabKind::File(project.join("notes.go")));
+    let mut d = boot(cx, &config);
+    d.settle();
+    assert_eq!(d.read(|s| s.current_project().threads.len()), 1);
+    let last = d.read(|s| s.current_thread().unwrap().id);
+    ask(&mut d, last);
+    d.cx.simulate_prompt_answer("Delete");
+    d.settle();
+    assert!(d.read(|s| s.thread_at(last).is_none() && s.current_thread().unwrap().is_blank()));
+    assert_eq!(d.active(), TabKind::Chat);
+    assert!(project.join("notes.go").exists());
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn deleting_the_active_thread_closes_its_window_and_restores_the_next_draft(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let first = d.read(|s| s.current_thread().unwrap().id);
+    let ws = d.ws.clone();
+    d.cx.update(|window, cx| {
+        ws.update(cx, |s, cx| {
+            s.current_thread_mut().unwrap().notice("First");
+            s.composer.update(cx, |c, cx| c.set_value("Unsent draft", window, cx));
+            s.start_thread(cx);
+        });
+    });
+    d.settle();
+    let second = d.read(|s| s.current_thread().unwrap().id);
+    let row = row_of(&mut d, second);
+    d.act(|s, cx| {
+        s.current_thread_mut().unwrap().notice("Second");
+        s.open_thread_window(row, cx);
+    });
+    assert_eq!(d.read(|s| s.popouts.len()), 1);
+    d.act(|s, cx| s.delete_thread(second, cx));
+    assert!(d.read(|s| s.popouts.is_empty() && !s.live.contains(&second)));
+    assert_eq!(d.read(|s| s.current_thread().unwrap().id), first);
+    assert_eq!(d.cx.update(|_, cx| ws.read(cx).composer.read(cx).value().to_string()), "Unsent draft");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
 // ── Thread tools ────────────────────────────────────────────────────────────
 
 /// Put a thread with these blocks first in the open project, as a person's
@@ -3826,7 +4297,7 @@ fn a_wait_ends_when_its_thread_goes_away_or_times_out(cx: &mut TestAppContext) {
     // Removed while waited on: the wait ends at once, saying so.
     let (tx, rx) = std::sync::mpsc::channel();
     d.act(|s, cx| s.on_thread_call(alpha, ThreadCall::Wait { thread: beta_row, timeout_ms: 45_000 }, tx, cx));
-    d.act(|s, _| s.projects.iter_mut().for_each(|p| p.threads.retain(|t| t.id != beta)));
+    d.act(|s, cx| s.delete_thread(beta, cx));
     let start = Instant::now();
     let reply = loop {
         if let Ok(reply) = rx.try_recv() {
@@ -3880,6 +4351,84 @@ fn stand_in(d: &mut Driver, project: &Path, name: &str, file: &str) -> usize {
         at = s.settings.agents.len() - 1;
     });
     at
+}
+
+#[gpui::test]
+fn opens_existing_claude_code_session_and_keeps_its_id(cx: &mut TestAppContext) {
+    use crate::model::Block;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    let claude = stand_in(&mut d, &project, "Claude Code", "claude-agent-acp");
+    d.act(|s, _| s.settings.agents[claude].args = vec!["--saved-sessions".into(), project.to_string_lossy().into()]);
+    let ws = d.ws.clone();
+    let pick = |d: &mut Driver, title: &str| {
+        d.cx.dispatch_action(super::OpenClaudeSessions);
+        d.wait("the saved Claude Code session", 10, |d| {
+            d.cx.update(|_, cx| ws.read(cx).popup.as_ref().is_some_and(|m| m.read(cx).labels(cx).0.contains(&title.to_owned())))
+        });
+        assert!(d.cx.update(|window, cx| {
+            let menu = ws.read(cx).popup.as_ref().unwrap().clone();
+            let items = menu.read(cx).labels(cx).0;
+            assert!(items.iter().any(|item| item == "Nested Claude session"));
+            assert!(!items.iter().any(|item| item == "Unrelated Claude session"));
+            menu.update(cx, |m, cx| m.pick(title, window, cx))
+        }));
+        d.settle();
+    };
+    pick(&mut d, "Missing Claude session");
+    d.wait("failed load to finish", 10, |d| d.read(|s| s.claude_session_open.is_none()));
+    assert_eq!(d.read(|s| s.projects.len()), 2, "failure didn't create a project");
+
+    pick(&mut d, "Existing Claude session");
+    d.wait("the imported transcript", 10, |d| d.read(|s| {
+        s.current_thread().is_some_and(|t| t.ready && t.session_id.as_deref() == Some("external"))
+    }));
+    let id = d.read(|s| s.current_thread().unwrap().id);
+    assert_eq!(d.read(|s| s.current_project().path.clone()).as_deref(), Some(project.as_path()));
+    d.read(|s| {
+        let thread = s.current_thread().unwrap();
+        assert!(thread.linked_session);
+        let [Block::User(user), Block::Text(answer)] = thread.blocks.as_slice() else { panic!("expected the imported exchange") };
+        assert_eq!(user.text.as_ref(), "Earlier question");
+        assert_eq!(answer, "Earlier answer");
+    });
+    pick(&mut d, "Existing Claude session");
+    assert_eq!(d.read(|s| s.current_thread().unwrap().id), id);
+    assert_eq!(d.read(|s| s.current_project().threads.iter().filter(|t| t.linked_session).count()), 1);
+    d.act(|s, cx| {
+        s.save_now();
+        let mut next_id = s.next_thread;
+        let saved = s.store.as_ref().unwrap().load(s.current_project(), &s.settings.agents, s.settings.agent, &mut next_id);
+        assert!(saved[0].linked_session);
+        assert_eq!(saved[0].session_id.as_deref(), Some("external"));
+        s.connect(s.project, s.thread, cx);
+    });
+    d.wait("the linked session to reconnect", 10, |d| d.read(|s| s.current_thread().unwrap().ready));
+    assert_eq!(d.read(|s| s.current_thread().unwrap().blocks.len()), 2, "reconnect doesn't append the old transcript twice");
+    d.cx.update(|window, cx| {
+        let input = ws.read(cx).composer.clone();
+        input.update(cx, |input, cx| {
+            input.set_value("Continue", window, cx);
+            input.focus(window, cx);
+        });
+    });
+    d.keys("enter");
+    d.wait("a reply from the original session", 10, |d| d.read(|s| {
+        s.current_thread().unwrap().blocks.iter().any(|b| matches!(b, Block::Text(text) if text == "Resumed external"))
+    }));
+    d.cx.dispatch_action(super::ShowIntegrations);
+    d.settle();
+    d.read(|s| {
+        assert!(s.side_open && s.side == super::Side::Integrations);
+        let thread = s.current_thread().unwrap();
+        let servers = thread.integrations.servers.as_ref().unwrap();
+        assert_eq!(servers.iter().map(|server| (server.name.as_str(), server.status.as_str())).collect::<Vec<_>>(),
+            [("docs", "connected"), ("search", "needs-auth")]);
+        assert_eq!(thread.integrations.skills.as_deref().unwrap(), ["review", "outline"]);
+        assert_eq!(thread.loaded_skills().into_iter().collect::<Vec<_>>(), ["review"]);
+    });
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
 /// The thread saved as row `row`.
@@ -4918,4 +5467,3 @@ fn draws_markdown_and_svg_beside_their_source(cx: &mut TestAppContext) {
         }
     }
 }
-

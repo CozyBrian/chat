@@ -5,10 +5,11 @@ use super::ui::*;
 use super::*;
 use crate::{
     menu::{Entry as MenuEntry, Item},
+    settings::ColorTheme,
     theme::{DEFAULT_MONO, SYSTEM_UI},
 };
 use gpui_component::{
-    Disableable, IconName, Root, Sizable, TitleBar,
+    Disableable, IconName, Sizable,
     button::{Button, ButtonVariants},
     kbd::Kbd,
     radio::Radio,
@@ -176,79 +177,33 @@ fn picker(colors: Palette, id: &'static str, family: SharedString, label: Shared
 }
 
 impl Workspace {
-    /// Open settings in a window of its own, or bring that window forward.
-    pub(super) fn open_prefs(&mut self, _: &OpenPreferences, _: &mut Window, cx: &mut Context<Self>) {
-        self.popup = None;
-        if let Some(window) = self.prefs_window {
-            cx.defer(move |cx| {
-                let _ = window.update(cx, |_, window, _| window.activate_window());
-            });
-            return;
-        }
+    pub(super) fn open_prefs(&mut self, _: &OpenPreferences, window: &mut Window, cx: &mut Context<Self>) {
         if self.prefs_open {
-            // On its way.
             return;
         }
+        if self.launcher.open {
+            self.close_launcher(window, cx);
+        }
+        self.prefs_return_focus = window.focused(cx);
+        self.dismiss_rail_preview(cx);
+        self.fade_popover(cx);
         self.prefs_open = true;
-        // Opened once this update is over: the window draws the workspace
-        // straight away, and can't while it's being updated.
-        let workspace = cx.entity();
-        cx.defer(move |cx| {
-            let bounds = Bounds::centered(None, size(px(SIDEBAR + PAGE + 64.), px(680.)), cx);
-            let build = {
-                let workspace = workspace.clone();
-                move |window: &mut Window, cx: &mut App| {
-                    window.set_window_title("Settings");
-                    crate::theme::sync(window, cx);
-                    window.observe_window_appearance(crate::theme::sync).detach();
-                    // The search box belongs to this window, made fresh with it.
-                    let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings…"));
-                    workspace.update(cx, |s, cx| {
-                        cx.observe(&search, |_, _, cx| cx.notify()).detach();
-                        s.prefs_search = search.clone();
-                        s.prefs_page_scroll.set_offset(point(px(0.), px(0.)));
-                    });
-                    search.update(cx, |s, cx| s.focus(window, cx));
-                    let view = cx.new(|_| PreferencesWindow { workspace: workspace.clone() });
-                    let (weak, here) = (workspace.downgrade(), window.window_handle());
-                    cx.observe_release(&view, move |_, cx| {
-                        let _ = weak.update(cx, |s, cx| s.prefs_closed(here, cx));
-                    })
-                    .detach();
-                    cx.new(|cx| Root::new(view, window, cx))
-                }
-            };
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitleBar::title_bar_options()),
-                window_min_size: Some(size(px(SIDEBAR + 420.), px(360.))),
-                is_minimizable: false,
-                ..Default::default()
-            };
-            let opened = cx.open_window(options, build);
-            workspace.update(cx, |s, cx| {
-                match opened {
-                    Ok(handle) => s.prefs_window = Some(handle.into()),
-                    Err(e) => {
-                        eprintln!("couldn't open the settings window: {e}");
-                        s.prefs_open = false;
-                    }
-                }
-                cx.notify();
-            });
+        self.prefs_motion = self.prefs_motion.toward(true, 170);
+        self.prefs_page_scroll.set_offset(point(px(0.), px(0.)));
+        self.prefs_search.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
         });
+        cx.notify();
     }
-    /// The settings window has gone, closed by its button, ⌘ W or esc.
-    fn prefs_closed(&mut self, window: AnyWindowHandle, cx: &mut Context<Self>) {
-        if self.prefs_window.is_some_and(|w| w != window) {
+    pub(super) fn close_prefs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.prefs_open {
             return;
         }
         self.prefs_open = false;
-        self.prefs_window = None;
-        if self.popup_window == Some(window) {
-            self.popup = None;
-            self.popup_window = None;
-        }
+        self.prefs_motion = self.prefs_motion.closing(120);
+        self.fade_popover(cx);
+        self.prefs_return_focus.take().unwrap_or_else(|| self.focus.clone()).focus(window);
         cx.notify();
     }
     /// Show `section`'s page, leaving any search.
@@ -259,18 +214,13 @@ impl Workspace {
         cx.notify();
     }
     /// Open the settings file itself in a tab, for what has no control here.
-    fn edit_settings_file(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+    fn edit_settings_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = crate::settings::dir().map(|d| d.join("settings.json")) else { return };
         if !path.exists() {
             let _ = self.settings.save();
         }
+        self.close_prefs(window, cx);
         self.open(TabKind::File(path), cx);
-        // The tab is in the main window: bring that forward, settings staying open behind it.
-        if let Some(main) = self.main_window {
-            cx.defer(move |cx| {
-                let _ = main.update(cx, |_, window, _| window.activate_window());
-            });
-        }
     }
     /// Pick a font for `role`; `None` goes back to the default. Saved at once.
     fn set_font(&mut self, role: FontRole, family: Option<String>, cx: &mut Context<Self>) {
@@ -291,9 +241,51 @@ impl Workspace {
             self.settings.ui_font_size,
             self.settings.mono_font_size,
             self.settings.mono_font_weight,
+            self.settings.monospace_ui,
             cx,
         );
         crate::theme::set_editor_font(self.settings.editor_font.as_deref(), self.settings.editor_font_size, cx);
+    }
+
+    fn palette_picker(&self, dark: bool, cx: &mut Context<Self>) -> Div {
+        let selected = self.settings.appearance.palette(dark);
+        let (id, themes) = if dark {
+            ("pref-dark-palette", ColorTheme::DARK)
+        } else {
+            ("pref-light-palette", ColorTheme::LIGHT)
+        };
+        self.popover_trigger(
+            id,
+            picker(palette(cx), id, crate::theme::ui_font(), selected.label().into())
+                .debug_selector(move || id.into()),
+            Corner::TopRight,
+            CONTROL,
+            Some("Filter color themes…"),
+            move |s, weak, _| {
+                let selected = s.settings.appearance.palette(dark);
+                themes.iter().copied().map(|theme| {
+                    let weak = weak.clone();
+                    MenuEntry::Item(Item::new(theme.label()).checked(theme == selected).on_click(move |window, cx| {
+                        let _ = weak.update(cx, |s, cx| s.select_theme(theme, window, cx));
+                    }))
+                }).collect()
+            },
+            cx,
+        )
+    }
+
+    fn appearance_switch(
+        &self,
+        id: &'static str,
+        on: bool,
+        change: fn(&mut Self, bool, &mut Window, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        Switch::new(id).checked(on).on_click(cx.listener(move |s, on: &bool, window, cx| {
+            change(s, *on, window, cx);
+            let _ = s.settings.save();
+            cx.notify();
+        })).into_any_element()
     }
 
     fn set_mono_weight(&mut self, weight: u16, cx: &mut Context<Self>) {
@@ -546,6 +538,23 @@ impl Workspace {
         cx.notify();
     }
 
+    fn preview_tabs_switch(&self, cx: &mut Context<Self>) -> Div {
+        div().debug_selector(|| "pref-preview-tabs".into()).child(
+            Switch::new("preview-tabs")
+                .checked(self.settings.preview_tabs.unwrap_or(true))
+                .on_click(cx.listener(|s, enabled: &bool, _, cx| {
+                    s.settings.preview_tabs = Some(*enabled);
+                    if !enabled {
+                        for tab in s.tabs.iter_mut().chain(s.views.values_mut().flat_map(|view| &mut view.tabs)) {
+                            tab.preview = false;
+                        }
+                    }
+                    let _ = s.settings.save();
+                    cx.notify();
+                })),
+        )
+    }
+
     fn save_mode_picker(&self, cx: &mut Context<Self>) -> Div {
         let colors = palette(cx);
         let label = self.settings.save_mode.name();
@@ -736,6 +745,28 @@ impl Workspace {
         use Section::*;
         let row = |section, group, title, description, control: AnyElement| Row { section, group, title, description, control };
         let mut rows = vec![
+            row(Appearance, "Theme", "Appearance", "Follow macOS or pin Chat to Light or Dark mode.", self.appearance_mode_pill(cx).into_any_element()),
+            row(Appearance, "Theme", "Light palette", "Used when Chat is in light mode.", self.palette_picker(false, cx).into_any_element()),
+            row(Appearance, "Theme", "Dark palette", "Used when Chat is in dark mode.", self.palette_picker(true, cx).into_any_element()),
+            row(Appearance, "Theme", "Theme picker", "Preview palettes from the command launcher with ⌘K, then ⌘T.", ui::row()
+                .gap_1()
+                .child(Kbd::new(Keystroke::parse("cmd-k").expect("valid shortcut")))
+                .child(Kbd::new(Keystroke::parse("cmd-t").expect("valid shortcut")))
+                .into_any_element()),
+            row(Appearance, "Theme", "Glass", "Let the blurred desktop show through the window in dark mode.", self.appearance_switch(
+                "pref-glass", self.settings.glass != Some(false), |s, on, window, cx| {
+                    s.settings.glass = Some(on);
+                    s.apply_appearance(window, cx);
+                }, cx)),
+            row(Appearance, "Theme", "Snow", "Gentle snowfall across chat and a frosted drift above the composer.", self.appearance_switch(
+                "pref-snow", self.settings.snow == Some(true), |s, on, _, _| s.settings.snow = on.then_some(true), cx)),
+            row(Appearance, "Theme", "Shooting stars", "A twinkling starfield with occasional shooting stars.", self.appearance_switch(
+                "pref-stars", self.settings.shooting_stars == Some(true), |s, on, _, _| s.settings.shooting_stars = on.then_some(true), cx)),
+            row(Appearance, "Fonts", "Monospace-first UI", "Use your code font across the interface.", self.appearance_switch(
+                "pref-monospace-ui", self.settings.monospace_ui, |s, on, _, cx| {
+                    s.settings.monospace_ui = on;
+                    s.apply_typography(cx);
+                }, cx)),
             row(Appearance, "Fonts", "Interface font", "Everything outside code: the transcript, menus, tabs and panels.", self.font_picker(FontRole::Ui, cx).into_any_element()),
             row(Appearance, "Fonts", "Code font", "Code blocks in replies, open files, diffs and paths.", self.font_picker(FontRole::Mono, cx).into_any_element()),
             row(Appearance, "Fonts", "Interface font size", "The base size for chat text, controls, menus, tabs and panels.", self.font_size_picker(FontRole::Ui, cx).into_any_element()),
@@ -745,6 +776,13 @@ impl Workspace {
             row(Editor, "Font", "Editor font size", "The size of open files and diffs. Follows the code font size until you change it.", self.font_size_picker(FontRole::Editor, cx).into_any_element()),
             row(Editor, "Code", "Tab width", "How many columns a tab character spans in open files, diffs and code blocks.", self.tab_width_picker(cx).into_any_element()),
             row(Editor, "Code", "Indent guides", "Faint vertical lines at each indent level in open files and diffs.", self.indent_guides_switch(cx).into_any_element()),
+            row(
+                Editor,
+                "Tabs",
+                "Preview tabs",
+                "Single-click a file in the Files sidebar to reuse a preview tab. Double-click to keep it open.",
+                self.preview_tabs_switch(cx).into_any_element(),
+            ),
             row(
                 Editor,
                 "Editing",
@@ -846,7 +884,7 @@ impl Workspace {
             )
     }
 
-    /// The sidebar and the page, filling the settings window.
+    /// The sidebar and page inside the settings dialog.
     fn preferences_view(&self, cx: &mut Context<Self>) -> Div {
         let colors = palette(cx);
         let query = self.prefs_search.read(cx).value().trim().to_lowercase();
@@ -874,6 +912,9 @@ impl Workspace {
             let mut last = None;
             for r in rows.into_iter().filter(|r| r.section == section) {
                 if last != Some(r.group) {
+                    if section == Section::Appearance && last == Some("Theme") {
+                        page = page.child(self.theme_gallery(cx));
+                    }
                     last = Some(r.group);
                     page = page.child(group(colors, r.group));
                 }
@@ -914,7 +955,10 @@ impl Workspace {
                             .outline()
                             .small()
                             .on_click(cx.listener(|s, _, w, cx| s.edit_settings_file(w, cx))),
-                    ),
+                    )
+                    .child(icon_button("close-settings", IconName::Close, "Close Settings · Esc")
+                        .debug_selector(|| "close-settings".into())
+                        .on_click(cx.listener(|s, _, window, cx| s.close_prefs(window, cx)))),
             )
             .child(
                 div()
@@ -929,58 +973,33 @@ impl Workspace {
             );
         row().size_full().min_h_0().child(self.prefs_sidebar(searching, cx)).child(main)
     }
-}
-
-/// The settings window: a frame around the workspace's settings, redrawn
-/// whenever the workspace changes.
-pub struct PreferencesWindow {
-    workspace: Entity<Workspace>,
-}
-
-impl Render for PreferencesWindow {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = palette(cx);
-        let here = window.window_handle();
-        let (body, overlays, focus) =
-            self.workspace.update(cx, |s, cx| (s.preferences_view(cx), s.window_overlays(here, cx), s.prefs_focus.clone()));
-        if window.focused(cx).is_none() {
-            focus.focus(window);
+    pub(super) fn preferences_overlay(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.prefs_open && self.prefs_motion.finished() {
+            return None;
         }
-        let close = |window: &mut Window, cx: &mut App| {
-            let here = window.window_handle();
-            cx.defer(move |cx| {
-                let _ = here.update(cx, |_, window, _| window.remove_window());
-            });
-        };
-        col()
-            .relative()
-            .size_full()
-            .bg(rgb(colors.background))
-            .text_color(rgb(colors.text))
-            .font_family(crate::theme::ui_font())
-            .text_size(px(crate::theme::ui_size()))
-            .track_focus(&focus)
-            .on_action(move |_: &CloseTab, window, cx| close(window, cx))
-            // ⌘ , again: already here.
-            .on_action(|_: &OpenPreferences, _, _| {})
-            .on_key_down(move |e: &KeyDownEvent, window, cx| {
+        let visible = self.prefs_motion.frame(window);
+        let colors = palette(cx);
+        let scrim = div().id("prefs-scrim").absolute().inset_0().occlude().flex()
+            .items_center().justify_center().bg(hsla(0., 0., 0., 0.38 * visible))
+            .track_focus(&self.prefs_focus)
+            .on_key_down(cx.listener(|s, e: &KeyDownEvent, window, cx| {
                 if e.keystroke.key == "escape" {
                     cx.stop_propagation();
-                    close(window, cx);
+                    s.close_prefs(window, cx);
                 }
-            })
+            }))
+            .on_mouse_down(MouseButton::Left, cx.listener(|s, _, window, cx| s.close_prefs(window, cx)))
             .child(
-                TitleBar::new().bg(rgb(colors.chrome)).border_b_1().border_color(rgb(colors.border)).child(
-                    row()
-                        .w_full()
-                        .justify_center()
-                        .pr(px(80.))
-                        .text_size(px(crate::theme::scaled_ui(13.)))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child("Settings"),
-                ),
+                div().id("preferences-dialog").debug_selector(|| "preferences-dialog".into())
+                    .relative().top(px(20. * (1. - visible))).opacity(visible)
+                    .w(px(SIDEBAR + PAGE + 80.)).max_w(relative(0.94))
+                    .h(px(640.)).max_h(relative(0.92))
+                    .bg(rgb(colors.background)).border_1().border_color(rgb(colors.border))
+                    .rounded(px(12.)).overflow_hidden().shadow_xl()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(self.preferences_view(cx)),
             )
-            .child(div().flex_1().min_h_0().child(body))
-            .children(overlays)
+            .when(!self.prefs_open, |s| s.child(div().absolute().inset_0().occlude()));
+        Some(deferred(scrim).with_priority(1).into_any_element())
     }
 }

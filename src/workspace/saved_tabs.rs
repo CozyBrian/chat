@@ -6,7 +6,7 @@ use crate::settings::{SavedTab, SavedTabKind, SavedTabs};
 /// What of `tabs` can be opened again.
 fn saved(tabs: &[Tab]) -> SavedTabs {
     let mut out = SavedTabs::default();
-    for tab in tabs {
+    for tab in tabs.iter().filter(|tab| !tab.preview) {
         let kind = match &tab.kind {
             TabKind::Chat => SavedTabKind::Chat,
             TabKind::File(path) => SavedTabKind::File(path.clone()),
