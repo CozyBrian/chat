@@ -6,7 +6,7 @@
 
 A better vibecoding IDE.
 
-Run `cargo run` for a dev build. To install on your Mac, `./scripts/install-app.sh`.
+Clone with `git clone --recurse-submodules` (or run `git submodule update --init` in an existing clone), since the patched gpui-kit lives in the `vendor/gpui-kit` submodule. Then run `cargo run` for a dev build. To install on your Mac, `./scripts/install-app.sh`.
 
 > The app is signed with a code-signing certificate from your keychain so macOS keeps its permission grants across updates. If you have more than one, run `./scripts/install-app.sh --choose-identity` once to pick which to use; the choice is saved to `.signing-identity` (gitignored). `CHAT_SIGN_IDENTITY` overrides it for a single build.
 

@@ -170,7 +170,7 @@ impl Workspace {
         let agent = self.popover_trigger(
             "agent",
             segment(colors, option_face(colors, "agent-button", self.agent_glyph(thread.agent), self.agent_name(thread).to_string(), "Agent", self.popover_open("agent")), true, !has_model && !has_effort),
-            Corner::BottomRight,
+            Anchor::BottomRight,
             260.,
             None,
             |s, weak, _| {
@@ -206,7 +206,7 @@ impl Workspace {
             self.popover_trigger(
                 "mode",
                 segment(colors, option_face(colors, "mode-button", Glyph::ShieldCheck, setting.current_name().to_string(), "How much the agent may do before asking", self.popover_open("mode")), true, true),
-                Corner::BottomLeft,
+                Anchor::BottomLeft,
                 300.,
                 None,
                 move |s, weak, _| s.setting(Role::Mode).map(|setting| choices(setting, weak, true)).unwrap_or_default(),
@@ -218,7 +218,7 @@ impl Workspace {
             self.popover_trigger(
                 "model",
                 segment(colors, option_face(colors, "model-button", Glyph::Sparkle, setting.current_name().to_string(), "Model", self.popover_open("model")), false, !has_effort),
-                Corner::BottomRight,
+                Anchor::BottomRight,
                 300.,
                 None,
                 move |s, weak, _| s.setting(Role::Model).map(|setting| choices(setting, weak, false)).unwrap_or_default(),

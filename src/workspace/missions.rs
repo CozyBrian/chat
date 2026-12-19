@@ -79,7 +79,7 @@ impl Workspace {
             if !self.mission_ui.shaking {
                 self.mission_ui.entry.clear();
             }
-            self.mission_ui.focus.focus(window);
+            self.mission_ui.focus.focus(window, cx);
             cx.notify();
         }
     }
@@ -260,7 +260,7 @@ impl Workspace {
         Some(
             deferred(
                 anchored()
-                    .anchor(Corner::BottomLeft)
+                    .anchor(Anchor::BottomLeft)
                     .position(at.unwrap_or_default())
                     .snap_to_window_with_margin(px(8.))
                     .child(self.mission_card(mission, cx)),

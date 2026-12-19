@@ -405,11 +405,11 @@ impl AssetSource for Assets {
                 .into_bytes(),
             )));
         }
-        gpui_component_assets::Assets.load(path)
+        gpui_kit_assets::AllAssets.load(path)
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
-        gpui_component_assets::Assets.list(path)
+        gpui_kit_assets::AllAssets.list(path)
     }
 }
 

@@ -540,7 +540,7 @@ impl TerminalView {
             find.matches.clear();
             find.current = None;
         }
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         cx.notify();
     }
 
@@ -851,7 +851,7 @@ impl TerminalView {
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.request_focus {
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
             self.request_focus = false;
         }
         if self.find.as_ref().is_some_and(|f| f.open && f.stale && f.found_at.elapsed() >= REFIND) {
@@ -906,7 +906,7 @@ impl Render for TerminalView {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|s, e: &MouseDownEvent, window, cx| {
-                            s.focus.focus(window);
+                            s.focus.focus(window, cx);
                             let point = s.cell(e.position);
                             // ⌘-click opens a link rather than starting a selection.
                             if e.modifiers.platform {
@@ -943,7 +943,7 @@ impl Render for TerminalView {
                         }
                     }))
                     .when(self.link.is_some(), |s| s.cursor_pointer())
-                    .on_scroll_wheel(cx.listener(|s, e: &ScrollWheelEvent, _, cx| {
+                    .on_scroll(cx.listener(|s, e: &ScrollEvent, _, cx| {
                         let delta = match e.delta {
                             ScrollDelta::Lines(p) => p.y,
                             ScrollDelta::Pixels(p) => f32::from(p.y) / HEIGHT,
@@ -1198,7 +1198,7 @@ impl Render for TerminalView {
                                             &[run],
                                             None,
                                         );
-                                        let _ = line.paint(at(row, col), px(HEIGHT), window, cx);
+                                        let _ = line.paint(at(row, col), px(HEIGHT), TextAlign::Left, None, window, cx);
                                     }
                                     if !s.marked.is_empty() && focus.is_focused(window) {
                                         let cursor = content.cursor.point;
@@ -1225,7 +1225,7 @@ impl Render for TerminalView {
                                             &[run],
                                             None,
                                         );
-                                        let _ = line.paint(origin, px(HEIGHT), window, cx);
+                                        let _ = line.paint(origin, px(HEIGHT), TextAlign::Left, None, window, cx);
                                     }
                                 });
                             },

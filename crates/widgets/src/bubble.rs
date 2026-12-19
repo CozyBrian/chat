@@ -91,7 +91,7 @@ fn shape(from: Point<Pixels>, to: Bounds<Pixels>, h: f32, w: f32, c: f32) -> (Bo
 fn paint_drop(bounds: Bounds<Pixels>, radius: f32, settle: f32, fade: f32, look: Look, window: &mut Window) {
     let lift = settle.max(0.3);
     let radii = Corners::all(px(radius));
-    window.paint_shadows(
+    window.paint_drop_shadows(
         bounds,
         radii,
         &[
@@ -100,12 +100,14 @@ fn paint_drop(bounds: Bounds<Pixels>, radius: f32, settle: f32, fade: f32, look:
                 offset: point(px(0.), px(2. + 8. * lift)),
                 blur_radius: px(6. + 14. * lift),
                 spread_radius: px(-3.),
+                inset: false,
             },
             BoxShadow {
                 color: hsla(0., 0., 0., 0.08 * fade),
                 offset: point(px(0.), px(2. + 2. * lift)),
                 blur_radius: px(4. + 2. * lift),
                 spread_radius: px(-2.),
+                inset: false,
             },
         ],
     );
@@ -160,12 +162,6 @@ pub fn bubble(
     Bubble { child: child.into_any_element(), from, opened, look, settled }
 }
 
-impl IntoElement for Bubble {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
 
 impl Element for Bubble {
     type RequestLayoutState = ();

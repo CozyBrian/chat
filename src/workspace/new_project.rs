@@ -246,7 +246,7 @@ impl Workspace {
         Some(
             deferred(
                 anchored()
-                    .anchor(Corner::TopLeft)
+                    .anchor(Anchor::TopLeft)
                     .position(at.unwrap_or_default())
                     .snap_to_window_with_margin(px(8.))
                     .child(view),

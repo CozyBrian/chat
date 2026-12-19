@@ -11,14 +11,14 @@ use gpui_component::{Selectable,
     Disableable, IconName, Sizable,
     button::{Button, ButtonVariants},
     scroll::ScrollableElement,
-    input::{Input, InputState},
+    input::{Textarea, TextareaState},
 };
 
 /// The commit message field. It grows with its text until the box is given a
 /// height by dragging its top edge; then it fills that height and scrolls.
-pub(super) fn commit_input(fixed: bool, window: &mut Window, cx: &mut Context<Workspace>) -> Entity<InputState> {
+pub(super) fn commit_input(fixed: bool, window: &mut Window, cx: &mut Context<Workspace>) -> Entity<TextareaState> {
     let input = cx.new(|cx| {
-        let input = InputState::new(window, cx).multi_line(true).placeholder("Commit message…");
+        let input = TextareaState::new(window, cx).placeholder("Commit message…");
         if fixed { input.rows(2) } else { input.auto_grow(2, 5) }
     });
     cx.observe(&input, |_, _, cx| cx.notify()).detach();
@@ -564,9 +564,8 @@ impl Workspace {
                 // Commits and edits move open files' marks and blame, and history.
                 s.diff_blame.borrow_mut().clear();
                 s.refresh_histories(cx);
-                for path in s.files.keys().cloned().collect::<Vec<_>>() {
-                    s.load_file_git(path, cx);
-                }
+                let open: Vec<PathBuf> = s.files.keys().cloned().collect();
+                s.load_files_git(open, cx);
                 if s.git_queued {
                     s.refresh_git(cx);
                 }
@@ -709,7 +708,7 @@ impl Workspace {
             .child(icon(IconName::Folder).size(px(13.)).text_color(rgb(colors.muted)))
             .child(div().font_weight(FontWeight::MEDIUM).child(folder))
             .child(icon(IconName::ChevronDown).size(px(11.)).text_color(rgb(colors.quiet)));
-        Some(self.popover_trigger("repo", trigger, Corner::TopLeft, 280., None, move |s, weak, _| {
+        Some(self.popover_trigger("repo", trigger, Anchor::TopLeft, 280., None, move |s, weak, _| {
             let current = s.git_folder();
             let mut entries = vec![crate::menu::Entry::Label("Repository".into())];
             for root in s.current_project().roots() {
@@ -754,7 +753,7 @@ impl Workspace {
             .when(following, |s| s.child(label(colors, "· this thread").text_size(px(crate::theme::scaled_ui(11.)))))
             .child(icon(IconName::ChevronDown).size(px(11.)).text_color(rgb(colors.quiet)));
         let folder = folder.to_path_buf();
-        self.popover_trigger("worktree", trigger, Corner::TopRight, 300., None, move |s, weak, _| {
+        self.popover_trigger("worktree", trigger, Anchor::TopRight, 300., None, move |s, weak, _| {
             let Some(snapshot) = s.git_snapshots.get(&s.git_tree_for(&folder)).and_then(|r| r.as_ref().ok()) else {
                 return Vec::new();
             };
@@ -1001,11 +1000,11 @@ impl Workspace {
             .id(BRANCH_SWITCHER)
             .debug_selector(|| BRANCH_SWITCHER.into())
             .min_w_0()
-            .flex_shrink()
+            .flex_shrink(1.)
             .rounded(px(4.))
             .child(
                 branch_chip(colors, if switching { "Switching…".to_string() } else { snapshot.branch.clone() })
-                    .flex_shrink()
+                    .flex_shrink(1.)
                     .child(icon(IconName::ChevronDown).size(px(11.)).flex_shrink_0()),
             )
             .when(!self.popover_open(BRANCH_SWITCHER), |s| {
@@ -1016,7 +1015,7 @@ impl Workspace {
             return div().min_w_0().child(trigger);
         }
         let root = snapshot.root.clone();
-        self.popover_trigger(BRANCH_SWITCHER, trigger, Corner::BottomLeft, 300., Some("Switch to or create a branch…"), move |s, weak, _| {
+        self.popover_trigger(BRANCH_SWITCHER, trigger, Anchor::BottomLeft, 300., Some("Switch to or create a branch…"), move |s, weak, _| {
             use crate::menu::{Entry, Item};
             let Some(snapshot) = s.git_snapshot().filter(|snap| snap.root == root) else { return vec![] };
             let act = |operation: Operation| {
@@ -1103,7 +1102,7 @@ impl Workspace {
         if !enabled {
             return div().child(trigger);
         }
-        self.popover_trigger("stash", trigger, Corner::BottomRight, 240., None, move |_, weak, _| {
+        self.popover_trigger("stash", trigger, Anchor::BottomRight, 240., None, move |_, weak, _| {
             let all = weak.clone();
             let only = weak.clone();
             vec![
@@ -1275,7 +1274,7 @@ impl Workspace {
         let more = press(row().id("sync-more").debug_selector(|| SYNC_MENU.into()).h(px(22.)).w(px(20.)).justify_center())
             .child(icon(IconName::ChevronDown).size(px(11.)).text_color(rgb(colors.muted)))
             .when(!self.popover_open(SYNC_MENU), |s| s.tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Fetch, pull, push or sync").build(window, cx)));
-        let menu = self.popover_trigger(SYNC_MENU, more, Corner::BottomLeft, 180., None, sync_menu, cx);
+        let menu = self.popover_trigger(SYNC_MENU, more, Anchor::BottomLeft, 180., None, sync_menu, cx);
         let main = self.anchor(super::confetti::ANCHOR, main);
         row()
             .h(px(24.))
@@ -1399,7 +1398,7 @@ impl Workspace {
                 })),
             ]
         });
-        self.open_popover("conflict-menu", position, Corner::TopLeft, 270., None, build, window, cx);
+        self.open_popover("conflict-menu", position, Anchor::TopLeft, 270., None, build, window, cx);
     }
 
     /// A conflicted file as VS Code shows one: the whole file, each conflict
@@ -1782,7 +1781,7 @@ impl Workspace {
                     .mono_font()
                     .text_size(px(crate::theme::mono_size()))
                     .child(
-                        Input::new(&self.commit_message)
+                        Textarea::new(&self.commit_message)
                             .appearance(false)
                             .p_0()
                             .mono_font()

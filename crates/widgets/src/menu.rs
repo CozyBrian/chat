@@ -217,7 +217,7 @@ impl Menu {
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         match &self.search {
             Some(s) => s.update(cx, |s, cx| s.focus(window, cx)),
-            None => self.focus.focus(window),
+            None => self.focus.focus(window, cx),
         }
     }
     /// While searching, show only matching items, without section chrome.
@@ -307,7 +307,7 @@ impl Menu {
         cx.subscribe(&sub, |_, _, _: &DismissEvent, cx| cx.emit(DismissEvent)).detach();
         cx.subscribe_in(&sub, window, |m: &mut Menu, _, _: &Back, window, cx| {
             m.sub = None;
-            m.focus.focus(window);
+            m.focus.focus(window, cx);
             cx.notify();
         })
         .detach();
@@ -406,7 +406,7 @@ impl Render for Menu {
         let sub = sub.map(|(menu, at)| {
             let width = menu.read(cx).width;
             let fits_right = at.right() + px(6.) + width + px(8.) <= window.viewport_size().width;
-            let (corner, x) = if fits_right { (Corner::TopLeft, at.right() + px(6.)) } else { (Corner::TopRight, at.left() - px(6.)) };
+            let (corner, x) = if fits_right { (Anchor::TopLeft, at.right() + px(6.)) } else { (Anchor::TopRight, at.left() - px(6.)) };
             (menu, corner, point(x, at.top() - px(5.)))
         });
         for (i, entry) in entries.into_iter().enumerate() {

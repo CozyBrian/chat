@@ -9,6 +9,7 @@ description = "Chat's self-contained interface pieces: theme, menus, syntax, sel
 chat-core.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true
+gpui-base.workspace = true
 alacritty_terminal.workspace = true
 anyhow.workspace = true
 futures.workspace = true
@@ -21,7 +22,7 @@ serde.workspace = true
 serde_json.workspace = true
 unicode-segmentation.workspace = true
 tree-sitter-hcl = "1.1.0"
-tree-sitter = "0.25"
+tree-sitter = "0.27"
 tree-sitter-prisma-io = "1.6.0"
 tree-sitter-language = "0.1"
 

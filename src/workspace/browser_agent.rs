@@ -214,9 +214,8 @@ impl Workspace {
                 };
                 let about = crate::canvas::describe(&dir, &shown_as(&dir));
                 cx.spawn(async move |_, cx| {
-                    if let Ok(loaded) = cx.update_entity(&browser, |b, _| b.loaded()) {
+                    let loaded = cx.update_entity(&browser, |b, _| b.loaded());
                         within(cx, LOAD_WAIT, loaded).await;
-                    }
                     let text = format!(
                         "Made the canvas; it's open beside the chat.\n\n{about}\n\nFollow this framework for everything on it:\n\n{}",
                         crate::canvas::RULES
@@ -237,9 +236,8 @@ impl Workspace {
                 };
                 let shown = shown_as(&dir);
                 cx.spawn(async move |_, cx| {
-                    if let Ok(loaded) = cx.update_entity(&browser, |b, _| b.loaded()) {
+                    let loaded = cx.update_entity(&browser, |b, _| b.loaded());
                         within(cx, LOAD_WAIT, loaded).await;
-                    }
                     // Described once it's open, so it's as current as what the user sees.
                     let _ = answer.send(BrowserReply::text(crate::canvas::describe(&dir, &shown)));
                 })
@@ -279,9 +277,8 @@ impl Workspace {
                         };
                         let what = format!("{} ({}, {}×{})", a.name, frame.name, frame.width, frame.height);
                         cx.spawn(async move |_, cx| {
-                            if let Ok(loaded) = cx.update_entity(&page, |b, _| b.loaded()) {
+                            let loaded = cx.update_entity(&page, |b, _| b.loaded());
                                 within(cx, LOAD_WAIT, loaded).await;
-                            }
                             // Fonts and styles settle after the load.
                             cx.background_executor().timer(Duration::from_millis(300)).await;
                             let reply = picture_reply(&page, None, Some(frame.width), format!("Screenshot of {what}."), cx).await;
@@ -302,15 +299,13 @@ impl Workspace {
                         };
                         let shown = shown_as(&dir);
                         cx.spawn(async move |_, cx| {
-                            if let Ok(loaded) = cx.update_entity(&browser, |b, _| b.loaded()) {
+                            let loaded = cx.update_entity(&browser, |b, _| b.loaded());
                                 within(cx, LOAD_WAIT, loaded).await;
-                            }
                             // The whole board in view, screens loaded and arrows drawn.
                             cx.background_executor().timer(Duration::from_millis(600)).await;
-                            if let Ok(fitted) = cx.update_entity(&browser, |b, cx| b.run("document.getElementById('fit')?.click(); await new Promise((r) => setTimeout(r, 300)); return 1", cx)) {
+                            let fitted = cx.update_entity(&browser, |b, cx| b.run("document.getElementById('fit')?.click(); await new Promise((r) => setTimeout(r, 300)); return 1", cx));
                                 within(cx, RUN_WAIT, fitted).await;
-                            }
-                            let width = cx.read_entity(&browser, |b, cx| b.webview.read(cx).bounds().size.width.to_f64()).ok().filter(|w| *w > 1.).map(|w| w.min(SCREENSHOT_WIDTH));
+                            let width = Some(cx.read_entity(&browser, |b, cx| b.webview.read(cx).bounds().size.width.to_f64())).filter(|w| *w > 1.).map(|w| w.min(SCREENSHOT_WIDTH));
                             let reply = picture_reply(&browser, None, width, format!("Screenshot of the board of {shown}."), cx).await;
                             let _ = answer.send(reply);
                         })
@@ -355,7 +350,7 @@ impl Workspace {
 
 /// A picture of a page, or of `rect` in it, as the agent receives it.
 async fn picture_reply(browser: &Entity<BrowserView>, rect: Option<Rect>, width: Option<f64>, text: String, cx: &mut AsyncApp) -> BrowserReply {
-    let Ok(taken) = cx.update_entity(browser, |b, cx| b.picture(rect, width, cx)) else { return BrowserReply::error("The page has closed.") };
+    let taken = cx.update_entity(browser, |b, cx| b.picture(rect, width, cx));
     let Some(Ok(Some(tiff))) = within(cx, LOAD_WAIT, taken).await else {
         return BrowserReply::error("WebKit couldn't take a picture of the page.");
     };
@@ -370,18 +365,19 @@ async fn picture_reply(browser: &Entity<BrowserView>, rect: Option<Rect>, width:
 async fn run_call(browser: &Entity<BrowserView>, call: BrowserCall, cx: &mut AsyncApp) -> BrowserReply {
     match call {
         BrowserCall::Open { .. } | BrowserCall::Reload => {
-            if matches!(call, BrowserCall::Reload) && cx.update_entity(browser, |b, cx| b.reload_page(cx)).is_err() {
-                return BrowserReply::error("The page has closed.");
+            if matches!(call, BrowserCall::Reload) {
+                cx.update_entity(browser, |b, cx| b.reload_page(cx));
             }
-            let Ok(loaded) = cx.update_entity(browser, |b, _| b.loaded()) else { return BrowserReply::error("The page has closed.") };
+            let loaded = cx.update_entity(browser, |b, _| b.loaded());
             let finished = within(cx, LOAD_WAIT, loaded).await.is_some();
             // WebKit may tell the title after the load: ask the page.
-            if finished && let Ok(title) = cx.update_entity(browser, |b, cx| b.run("return document.title", cx)) {
+            if finished {
+                let title = cx.update_entity(browser, |b, cx| b.run("return document.title", cx));
                 if let Some(Ok((true, title))) = within(cx, Duration::from_secs(2), title).await {
                     let _ = cx.update_entity(browser, |b, _| b.title = title);
                 }
             }
-            let report = cx.read_entity(browser, |b, _| load_report(b)).unwrap_or_default();
+            let report = cx.read_entity(browser, |b, _| load_report(b));
             if finished {
                 BrowserReply::text(report)
             } else {
@@ -395,10 +391,9 @@ async fn run_call(browser: &Entity<BrowserView>, call: BrowserCall, cx: &mut Asy
                     b.console.clear();
                 }
                 BrowserReply::text(console_text(&lines, errors_only))
-            })
-            .unwrap_or_else(|_| BrowserReply::error("The page has closed.")),
+            }),
         BrowserCall::Eval { script } => {
-            let Ok(result) = cx.update_entity(browser, |b, cx| b.run(&script, cx)) else { return BrowserReply::error("The page has closed.") };
+            let result = cx.update_entity(browser, |b, cx| b.run(&script, cx));
             match within(cx, RUN_WAIT, result).await {
                 Some(Ok((true, value))) => BrowserReply::text(value),
                 Some(Ok((false, error))) => BrowserReply::error(format!("The script threw: {error}")),
@@ -414,9 +409,7 @@ async fn run_call(browser: &Entity<BrowserView>, call: BrowserCall, cx: &mut Asy
             let (rect, what) = match &selector {
                 None => (None, "the page".to_string()),
                 Some(selector) => {
-                    let Ok(result) = cx.update_entity(browser, |b, cx| b.run(&locate_script(selector), cx)) else {
-                        return BrowserReply::error("The page has closed.");
-                    };
+                    let result = cx.update_entity(browser, |b, cx| b.run(&locate_script(selector), cx));
                     match within(cx, RUN_WAIT, result).await {
                         Some(Ok((true, json))) => match serde_json::from_str::<Located>(&json) {
                             Ok(at) => {
@@ -437,23 +430,21 @@ async fn run_call(browser: &Entity<BrowserView>, call: BrowserCall, cx: &mut Asy
             // The whole view is scaled down to save the agent's context; an element is kept sharp.
             let width = match rect {
                 // The page's own width: a preset's screen may be drawn scaled down.
-                None => cx
-                    .read_entity(browser, |b, cx| {
+                None => Some(cx.read_entity(browser, |b, cx| {
                         let view = b.webview.read(cx);
                         view.bounds().size.width.to_f64() / view.scale()
-                    })
-                    .ok()
+                    }))
                     .map(|w| w.min(SCREENSHOT_WIDTH)),
                 Some(_) => None,
             };
-            let Ok(taken) = cx.update_entity(browser, |b, cx| b.picture(rect, width, cx)) else { return BrowserReply::error("The page has closed.") };
+            let taken = cx.update_entity(browser, |b, cx| b.picture(rect, width, cx));
             let Some(Ok(Some(tiff))) = within(cx, LOAD_WAIT, taken).await else {
                 return BrowserReply::error("WebKit couldn't take a picture of the page.");
             };
             let png = cx.background_executor().spawn(async move { png_from_tiff(&tiff) }).await;
             let Some(png) = png else { return BrowserReply::error("Couldn't read the picture WebKit took.") };
             use base64::Engine;
-            let url = cx.read_entity(browser, |b, _| b.url.clone()).unwrap_or_default();
+            let url = cx.read_entity(browser, |b, _| b.url.clone());
             BrowserReply {
                 text: format!("Screenshot of {what} at {url}."),
                 image: Some(base64::engine::general_purpose::STANDARD.encode(png)),

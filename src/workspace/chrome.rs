@@ -418,7 +418,7 @@ impl Workspace {
             entries.extend(icon_entries(&weak, project, &icons));
             entries
         });
-        self.open_popover("project-menu", position, Corner::TopLeft, 240., None, build, window, cx);
+        self.open_popover("project-menu", position, Anchor::TopLeft, 240., None, build, window, cx);
     }
 
     /// A right-click on a file or folder in the Files page.
@@ -456,14 +456,14 @@ impl Workspace {
             }
             entries
         });
-        self.open_popover("file-menu", position, Corner::TopLeft, 200., None, build, window, cx);
+        self.open_popover("file-menu", position, Anchor::TopLeft, 200., None, build, window, cx);
     }
 
     /// A right-click on the Files page off its rows: new files in `dir`.
     pub(super) fn files_menu(&mut self, dir: PathBuf, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let weak = cx.weak_entity();
         let build: crate::menu::Builder = Rc::new(move |_: &App| new_file_entries(&weak, &dir, position));
-        self.open_popover("file-menu", position, Corner::TopLeft, 200., None, build, window, cx);
+        self.open_popover("file-menu", position, Anchor::TopLeft, 200., None, build, window, cx);
     }
 
     /// The right-click menu on a diff — a row that opens one, or its tab.
@@ -493,7 +493,7 @@ impl Workspace {
             }
             entries
         });
-        self.open_popover("diff-menu", position, Corner::TopLeft, 180., None, build, window, cx);
+        self.open_popover("diff-menu", position, Anchor::TopLeft, 180., None, build, window, cx);
     }
 
     /// A thread's right-click menu in the list.
@@ -512,7 +512,7 @@ impl Workspace {
                 }),
             )]
         });
-        self.open_popover("thread-menu", position, Corner::TopLeft, 180., None, build, window, cx);
+        self.open_popover("thread-menu", position, Anchor::TopLeft, 180., None, build, window, cx);
     }
 
     /// A tab's right-click menu. The tab is found by id when an item is picked,
@@ -568,7 +568,7 @@ impl Workspace {
             ));
             entries
         });
-        self.open_popover("tab-menu", position, Corner::TopLeft, 180., None, build, window, cx);
+        self.open_popover("tab-menu", position, Anchor::TopLeft, 180., None, build, window, cx);
     }
 
     /// A right-click on a file's code: the usual edits on its text, then links
@@ -588,7 +588,7 @@ impl Workspace {
                 }
                 return entries;
             };
-            let selected = !input.read(cx).selected_bytes().is_empty();
+            let selected = !input.read(cx).selected_range().is_empty();
             let pasteable = cx.read_from_clipboard().is_some_and(|c| c.text().is_some_and(|t| !t.is_empty()));
             let item = |label: &'static str, keys: &'static str, disabled: bool, action: fn() -> Box<dyn gpui::Action>| {
                 let input = input.clone();
@@ -608,7 +608,7 @@ impl Workspace {
             entries.extend(links);
             entries
         });
-        self.open_popover("code-menu", position, Corner::TopLeft, 200., None, build, window, cx);
+        self.open_popover("code-menu", position, Anchor::TopLeft, 200., None, build, window, cx);
     }
 
     /// The composer's right-click menu: the usual edits on its text.
@@ -631,7 +631,7 @@ impl Workspace {
                 item("Select All", "⌘A", false, |c, w, cx| c.select_all(&gpui_component::input::SelectAll, w, cx)),
             ]
         });
-        self.open_popover("composer-menu", position, Corner::TopLeft, 180., None, build, window, cx);
+        self.open_popover("composer-menu", position, Anchor::TopLeft, 180., None, build, window, cx);
     }
 
     /// Copy a link to `path` on its remote, saying how it went by the pointer.
@@ -1069,7 +1069,7 @@ impl Workspace {
             .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
             .child(icon(IconName::SortDescending))
             .when(!self.popover_open("thread-sort"), |s| s.tooltip(move |w, cx| Tooltip::new(tip).build(w, cx)));
-        self.popover_trigger("thread-sort", trigger, Corner::TopLeft, 180., None, |s, weak, _| {
+        self.popover_trigger("thread-sort", trigger, Anchor::TopLeft, 180., None, |s, weak, _| {
             let item = |label: &'static str, sort: ThreadSort| {
                 let weak = weak.clone();
                 crate::menu::Entry::Item(crate::menu::Item::new(label).checked(s.settings.thread_sort == sort).on_click(move |_, cx| {

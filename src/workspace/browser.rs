@@ -10,8 +10,8 @@ use gpui_component::{
     Icon, IconName, IconNamed, Sizable,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent},
-    webview::WebView,
 };
+use super::webview::WebView;
 use super::dev_servers::{self, DevServer};
 use super::served::{self, Allowed};
 use std::collections::VecDeque;
@@ -676,7 +676,7 @@ impl BrowserView {
     /// Go to `url` and take the keys, as from the address bar.
     pub(super) fn navigate(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.load(url, window, cx);
-        self.webview.read(cx).focus_handle(cx).focus(window);
+        self.webview.read(cx).focus_handle(cx).focus(window, cx);
     }
 
     /// Go to `url`, leaving the keys where they are.
@@ -770,7 +770,7 @@ impl BrowserView {
         self.eval(&format!("window.__chat && __chat.annotate({on})"), cx);
         if on {
             // So Escape reaches the page.
-            self.webview.read(cx).focus_handle(cx).focus(window);
+            self.webview.read(cx).focus_handle(cx).focus(window, cx);
             let _ = self.webview.read(cx).raw().focus();
         }
         cx.notify();
@@ -1179,7 +1179,7 @@ impl Workspace {
         if url == "about:blank"
             && let Some(Ok(b)) = self.browsers.get(&id)
         {
-            b.read(cx).address.read(cx).focus_handle(cx).focus(window);
+            b.read(cx).address.read(cx).focus_handle(cx).focus(window, cx);
         }
         cx.notify();
         id
@@ -1275,7 +1275,7 @@ impl Workspace {
             }
             entries
         });
-        self.open_popover("browser-viewport", at, Corner::TopRight, 240., None, build, window, cx);
+        self.open_popover("browser-viewport", at, Anchor::TopRight, 240., None, build, window, cx);
     }
 
     /// Show the page whose tab is active and hide the rest; all of them while

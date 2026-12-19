@@ -439,12 +439,6 @@ struct Chips {
     preview: Option<AnyElement>,
 }
 
-impl IntoElement for Chips {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
 
 impl Element for Chips {
     type RequestLayoutState = ();
@@ -495,7 +489,7 @@ impl Element for Chips {
         for (chip, room, icon, _) in &pills {
             let size = px(12.).min(*room - px(4.)).max(px(8.));
             let at = point(chip.left() + (*room - size) / 2. + px(2.), chip.center().y - size / 2.);
-            let _ = window.paint_svg(Bounds { origin: at, size: Size { width: size, height: size } }, icon.clone(), TransformationMatrix::unit(), self.ink, cx);
+            let _ = window.paint_svg(Bounds { origin: at, size: Size { width: size, height: size } }, icon.clone(), None, TransformationMatrix::unit(), self.ink, cx);
         }
         if let Some(preview) = &mut self.preview {
             preview.paint(window, cx);

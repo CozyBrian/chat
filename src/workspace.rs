@@ -4,6 +4,7 @@ mod ask;
 mod saved_tabs;
 mod browser;
 mod browser_agent;
+mod webview;
 mod canvas_view;
 mod dev_servers;
 mod served;
@@ -67,7 +68,7 @@ use crate::{
 };
 use futures::StreamExt;
 use gpui::{prelude::FluentBuilder, *};
-use gpui_component::{input::InputState, resizable::ResizableState};
+use gpui_component::{input::{InputState, Textarea, TextareaState}, resizable::ResizableState};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
@@ -365,7 +366,7 @@ pub struct Workspace {
     tasks: Vec<crate::task::Task>,
     subagent_scroll: ScrollHandle,
     /// The composers of open child tabs, by the child's saved id.
-    child_inputs: HashMap<i64, Entity<InputState>>,
+    child_inputs: HashMap<i64, Entity<TextareaState>>,
     child_scroll: ScrollHandle,
     /// Keep the transcript pinned to its end as output streams in. Scrolling up
     /// lets go; scrolling back to the end, sending, or switching threads takes hold again.
@@ -378,10 +379,10 @@ pub struct Workspace {
     popup: Option<Entity<Menu>>,
     popup_position: Point<Pixels>,
     /// The popover's corner that sits at `popup_position`: menus low in the window open upward.
-    popup_corner: Corner,
+    popup_corner: Anchor,
     popup_anchor: Option<&'static str>,
     /// The editor the code menu was opened over, which gets focus back when it closes.
-    menu_editor: Option<Entity<gpui_component::input::InputState>>,
+    menu_editor: Option<Entity<gpui_component::input::EditorState>>,
     /// When the popover opened, and the point on its trigger its drop grows from.
     popup_opened: Instant,
     popup_from: Point<Pixels>,
@@ -452,7 +453,7 @@ pub struct Workspace {
     /// Worktrees picked in the Changes page, by thread and project folder. They
     /// win over what the thread's agent reported until it reports again.
     git_picks: HashMap<(Option<usize>, PathBuf), PathBuf>,
-    commit_message: Entity<InputState>,
+    commit_message: Entity<TextareaState>,
     clear_commit_message: Option<String>,
     /// An undone commit's message, to put back in an empty commit box.
     restore_commit_message: Option<String>,
@@ -636,7 +637,7 @@ impl Workspace {
         let history_search = cx.new(|cx| InputState::new(window, cx).placeholder("Find commits"));
         cx.subscribe(&history_search, |s, _, e: &gpui_component::input::InputEvent, cx| match e {
             gpui_component::input::InputEvent::Change => cx.notify(),
-            gpui_component::input::InputEvent::PressEnter { secondary } => s.next_commit_match(*secondary, cx),
+            gpui_component::input::InputEvent::PressEnter { secondary, .. } => s.next_commit_match(*secondary, cx),
             _ => {}
         })
         .detach();
@@ -745,7 +746,7 @@ impl Workspace {
             side_panels: cx.new(|_| ResizableState::default()),
             popup: None,
             popup_position: Point::default(),
-            popup_corner: Corner::TopLeft,
+            popup_corner: Anchor::TopLeft,
             popup_anchor: None,
             menu_editor: None,
             popup_opened: Instant::now(),
@@ -1949,23 +1950,33 @@ impl Workspace {
     }
     /// Read an open file's gutter marks and blame off the main thread.
     pub(super) fn load_file_git(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.load_files_git(vec![path], cx);
+    }
+    /// The same for several files, read one after another in a single task:
+    /// each read runs a few git processes, and a refresh with many tabs open
+    /// reading them all at once ran out of file descriptors.
+    pub(super) fn load_files_git(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
         cx.spawn(async move |this, cx| {
-            let read = path.clone();
-            let info = cx.background_executor().spawn(async move { crate::git::file_info(&read) }).await;
+            let infos = cx.background_executor().spawn(async move { paths.into_iter().map(|p| { let info = crate::git::file_info(&p); (p, info) }).collect::<Vec<_>>() }).await;
             let _ = this.update(cx, |s, cx| {
-                // The tab may have closed meanwhile.
-                if !s.files.contains_key(&path) {
-                    return;
+                for (path, info) in infos {
+                    // The tab may have closed meanwhile.
+                    if !s.files.contains_key(&path) {
+                        continue;
+                    }
+                    // Changes still there stay open; the rest close.
+                    if let Some(open) = s.hunks_open.get_mut(&path) {
+                        let hunks = info.as_ref().map(|i| i.hunks.as_slice()).unwrap_or_default();
+                        open.retain(|start| hunks.iter().any(|h| h.new.start == *start && !h.old.is_empty()));
+                    }
+                    match info {
+                        Some(info) => s.file_git.insert(path, Rc::new(info)),
+                        None => s.file_git.remove(&path),
+                    };
                 }
-                // Changes still there stay open; the rest close.
-                if let Some(open) = s.hunks_open.get_mut(&path) {
-                    let hunks = info.as_ref().map(|i| i.hunks.as_slice()).unwrap_or_default();
-                    open.retain(|start| hunks.iter().any(|h| h.new.start == *start && !h.old.is_empty()));
-                }
-                match info {
-                    Some(info) => s.file_git.insert(path, Rc::new(info)),
-                    None => s.file_git.remove(&path),
-                };
                 cx.notify();
             });
         })
@@ -2020,7 +2031,7 @@ impl Workspace {
             }
             entries
         });
-        self.open_popover(TERMINAL_BUTTON, Point::default(), Corner::TopRight, 240., None, build, window, cx);
+        self.open_popover(TERMINAL_BUTTON, Point::default(), Anchor::TopRight, 240., None, build, window, cx);
     }
     fn close(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.tabs.get(index).is_none_or(Tab::fixed) {
@@ -2230,7 +2241,7 @@ impl Workspace {
         &mut self,
         anchor: &'static str,
         fallback: Point<Pixels>,
-        corner: Corner,
+        corner: Anchor,
         width: f32,
         search: Option<&str>,
         build: popover::Builder,
@@ -2259,15 +2270,15 @@ impl Workspace {
                 // A file's code: the caret stays in it.
                 editor.update(cx, |i, cx| i.focus(window, cx));
             } else if s.prefs_window == Some(window.window_handle()) {
-                s.prefs_focus.focus(window);
+                s.prefs_focus.focus(window, cx);
             } else if s.main_window.is_some_and(|main| main != window.window_handle()) {
                 // A detached file's window: back to its code.
-                s.focus.focus(window);
+                s.focus.focus(window, cx);
             } else if s.renaming.is_some() || s.creating.is_some() {
                 // The menu's item has just put the caret in the name field.
             } else if s.dismissed.is_some_and(|(a, _)| a == lsp::LOCATIONS) {
                 // Back to the code the list was opened from.
-                s.focus.focus(window);
+                s.focus.focus(window, cx);
             } else {
                 s.composer.update(cx, |c, cx| c.focus(window, cx));
             }
@@ -2284,10 +2295,12 @@ impl Workspace {
             .get(anchor)
             .filter(|_| painted_here)
             .map(|b| match corner {
-                Corner::TopLeft => b.bottom_left() + point(px(0.), px(4.)),
-                Corner::TopRight => b.bottom_right() + point(px(0.), px(4.)),
-                Corner::BottomLeft => b.origin - point(px(0.), px(4.)),
-                Corner::BottomRight => b.top_right() - point(px(0.), px(4.)),
+                Anchor::TopLeft => b.bottom_left() + point(px(0.), px(4.)),
+                Anchor::TopRight => b.bottom_right() + point(px(0.), px(4.)),
+                Anchor::BottomLeft => b.origin - point(px(0.), px(4.)),
+                Anchor::BottomRight => b.top_right() - point(px(0.), px(4.)),
+                // Menus open from a corner; the edge centres aren't used.
+                _ => b.bottom_left() + point(px(0.), px(4.)),
             })
             .unwrap_or(fallback);
         // The drop grows from the trigger's edge that faces the menu.
@@ -2297,8 +2310,9 @@ impl Workspace {
             .get(anchor)
             .filter(|_| painted_here)
             .map(|b| match corner {
-                Corner::TopLeft | Corner::TopRight => point(b.center().x, b.bottom() - px(4.)),
-                Corner::BottomLeft | Corner::BottomRight => point(b.center().x, b.top() + px(4.)),
+                Anchor::TopLeft | Anchor::TopRight => point(b.center().x, b.bottom() - px(4.)),
+                Anchor::BottomLeft | Anchor::BottomRight | Anchor::BottomCenter => point(b.center().x, b.top() + px(4.)),
+                _ => point(b.center().x, b.bottom() - px(4.)),
             })
             .unwrap_or(fallback);
         self.popup_opened = Instant::now();
@@ -2493,7 +2507,7 @@ impl Render for Workspace {
         browser::reclaim_keys(window);
         // With nothing focused, keys would stop at the window root; the workspace takes them instead.
         if window.focused(cx).is_none() {
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
         }
         self.prepare_ask_inputs(window, cx);
         if std::mem::take(&mut self.focus_ask) {
@@ -2748,7 +2762,7 @@ impl Render for Workspace {
                 root.child(
                     deferred(
                         anchored()
-                            .anchor(Corner::BottomRight)
+                            .anchor(Anchor::BottomRight)
                             .position(at.unwrap_or_default())
                             .snap_to_window_with_margin(px(8.))
                             .child(view),
@@ -2761,7 +2775,7 @@ impl Render for Workspace {
                 root.child(
                     deferred(
                         anchored()
-                            .anchor(Corner::BottomLeft)
+                            .anchor(Anchor::BottomLeft)
                             .position(at.unwrap_or_default())
                             .snap_to_window_with_margin(px(8.))
                             .child(self.remote_view(cx)),
@@ -2774,7 +2788,7 @@ impl Render for Workspace {
                 root.child(
                     deferred(
                         anchored()
-                            .anchor(Corner::BottomRight)
+                            .anchor(Anchor::BottomRight)
                             .position(at.unwrap_or_default())
                             .snap_to_window_with_margin(px(8.))
                             .child(view),
@@ -2787,7 +2801,7 @@ impl Render for Workspace {
                 root.child(
                     deferred(
                         anchored()
-                            .anchor(Corner::BottomRight)
+                            .anchor(Anchor::BottomRight)
                             .position(at.unwrap_or_default())
                             .snap_to_window_with_margin(px(8.))
                             .child(view),
@@ -2799,7 +2813,7 @@ impl Render for Workspace {
                 root.child(
                     deferred(
                         anchored()
-                            .anchor(Corner::TopLeft)
+                            .anchor(Anchor::TopLeft)
                             .position(self.create_position)
                             .snap_to_window_with_margin(px(8.))
                             .child(view),
@@ -2811,7 +2825,7 @@ impl Render for Workspace {
                 root.child(
                     deferred(
                         anchored()
-                            .anchor(Corner::TopLeft)
+                            .anchor(Anchor::TopLeft)
                             .position(self.rename_position)
                             .snap_to_window_with_margin(px(8.))
                             .child(view),
@@ -2825,8 +2839,8 @@ impl Render for Workspace {
             .when_some(self.comment.as_ref().filter(|c| !c.in_transcript()), |root, pending| {
                 let viewport = window.viewport_size();
                 let (corner, at) = match pending.at() {
-                    Some(at) => (Corner::TopLeft, at + point(px(4.), px(12.))),
-                    None => (Corner::BottomLeft, point((viewport.width - px(340.)) / 2., viewport.height - px(130.))),
+                    Some(at) => (Anchor::TopLeft, at + point(px(4.), px(12.))),
+                    None => (Anchor::BottomLeft, point((viewport.width - px(340.)) / 2., viewport.height - px(130.))),
                 };
                 root.child(
                     deferred(anchored().anchor(corner).position(at).snap_to_window_with_margin(px(8.)).child(self.comment_box(pending, cx)))

@@ -35,7 +35,7 @@ pub(super) struct Popout {
     pub focused: bool,
     /// The thread tabs' scroll, and their composers by the thread's saved id.
     pub thread_scroll: ScrollHandle,
-    pub inputs: HashMap<i64, Entity<InputState>>,
+    pub inputs: HashMap<i64, Entity<TextareaState>>,
 }
 
 /// Files on the pointer in a drag macOS runs, which Finder and other apps
@@ -258,20 +258,24 @@ impl Workspace {
                 ..Default::default()
             };
             let opened = cx.open_window(options, build);
-            workspace.update(cx, |s, cx| {
-                match (opened, s.popout_index(id)) {
-                    (Ok(handle), Some(ix)) => s.popouts[ix].window = Some(handle.into()),
-                    // Emptied before it opened.
-                    (Ok(handle), None) => {
-                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+            cx.spawn(async move |cx| {
+                let opened = opened.await;
+                cx.update(|cx| workspace.update(cx, |s, cx| {
+                    match (opened, s.popout_index(id)) {
+                        (Ok(handle), Some(ix)) => s.popouts[ix].window = Some(handle.into()),
+                        // Emptied before it opened.
+                        (Ok(handle), None) => {
+                            let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        }
+                        (Err(e), _) => {
+                            eprintln!("couldn't open a window: {e}");
+                            s.popout_closed(id, cx);
+                        }
                     }
-                    (Err(e), _) => {
-                        eprintln!("couldn't open a window: {e}");
-                        s.popout_closed(id, cx);
-                    }
-                }
-                cx.notify();
-            });
+                    cx.notify();
+                }));
+            })
+            .detach();
         });
         id
     }
@@ -517,9 +521,9 @@ impl Workspace {
         if self.popouts[ix].inputs.contains_key(&row) {
             return;
         }
-        let input = cx.new(|cx| InputState::new(window, cx).auto_grow(1, 8).placeholder("Message this thread"));
+        let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8).submit_on_enter(true).placeholder("Message this thread"));
         cx.subscribe_in(&input, window, move |s, input, e: &InputEvent, window, cx| {
-            if let InputEvent::PressEnter { secondary: false } = e {
+            if let InputEvent::PressEnter { secondary: false, .. } = e {
                 s.submit_thread_input(row, input.clone(), window, cx);
             }
         })
@@ -935,7 +939,7 @@ impl Render for PopoutView {
         if window.focused(cx).is_none() {
             match &input {
                 Some(input) => input.update(cx, |i, cx| i.focus(window, cx)),
-                None => focus.focus(window),
+                None => focus.focus(window, cx),
             }
         }
         let ws = self.workspace.clone();

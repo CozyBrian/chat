@@ -226,16 +226,20 @@ impl Workspace {
                 ..Default::default()
             };
             let opened = cx.open_window(options, build);
-            workspace.update(cx, |s, cx| {
-                match opened {
-                    Ok(handle) => s.prefs_window = Some(handle.into()),
-                    Err(e) => {
-                        eprintln!("couldn't open the settings window: {e}");
-                        s.prefs_open = false;
+            cx.spawn(async move |cx| {
+                let opened = opened.await;
+                cx.update(|cx| workspace.update(cx, |s, cx| {
+                    match opened {
+                        Ok(handle) => s.prefs_window = Some(handle.into()),
+                        Err(e) => {
+                            eprintln!("couldn't open the settings window: {e}");
+                            s.prefs_open = false;
+                        }
                     }
-                }
-                cx.notify();
-            });
+                    cx.notify();
+                }));
+            })
+            .detach();
         });
     }
     /// The settings window has gone, closed by its button, ⌘ W or esc.
@@ -310,7 +314,7 @@ impl Workspace {
         self.popover_trigger(
             "pref-mono-weight",
             picker(colors, "pref-mono-weight-button", crate::theme::ui_font(), label.into()),
-            Corner::TopRight,
+            Anchor::TopRight,
             CONTROL,
             None,
             move |_, weak, _| {
@@ -522,7 +526,7 @@ impl Workspace {
         self.popover_trigger(
             "pref-confetti",
             picker(colors, "pref-confetti-button", crate::theme::ui_font(), label.into()),
-            Corner::TopRight,
+            Anchor::TopRight,
             CONTROL,
             None,
             |s, weak, _| {
@@ -552,7 +556,7 @@ impl Workspace {
         self.popover_trigger(
             "pref-save-mode",
             picker(colors, "pref-save-mode-button", crate::theme::ui_font(), label.into()),
-            Corner::TopRight,
+            Anchor::TopRight,
             CONTROL,
             None,
             |s, weak, _| {
@@ -598,7 +602,7 @@ impl Workspace {
         self.popover_trigger(
             "pref-activity",
             picker(colors, "pref-activity-button", crate::theme::ui_font(), label.into()),
-            Corner::TopRight,
+            Anchor::TopRight,
             CONTROL,
             None,
             |s, weak, _| {
@@ -685,7 +689,7 @@ impl Workspace {
         self.popover_trigger(
             anchor,
             picker(colors, id, family, label.into()),
-            Corner::TopRight,
+            Anchor::TopRight,
             300.,
             Some("Search fonts…"),
             move |s, weak, cx| s.font_menu(role, weak, cx),
@@ -944,7 +948,7 @@ impl Render for PreferencesWindow {
         let (body, overlays, focus) =
             self.workspace.update(cx, |s, cx| (s.preferences_view(cx), s.window_overlays(here, cx), s.prefs_focus.clone()));
         if window.focused(cx).is_none() {
-            focus.focus(window);
+            focus.focus(window, cx);
         }
         let close = |window: &mut Window, cx: &mut App| {
             let here = window.window_handle();

@@ -7,7 +7,7 @@ use super::ui::*;
 use super::*;
 use crate::icons::Glyph;
 use crate::task::TaskStatus;
-use gpui_component::input::{Input, InputEvent};
+use gpui_component::input::{InputEvent, Textarea};
 
 impl Workspace {
     /// The parent's hand-offs worth showing: those still going, and those
@@ -154,9 +154,9 @@ impl Workspace {
             store.load_blocks(&mut self.projects[p].threads[i]);
         }
         if !self.child_inputs.contains_key(&row) {
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Message this thread"));
+            let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8).submit_on_enter(true).placeholder("Message this thread"));
             cx.subscribe_in(&input, window, move |s, _, e: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { secondary: false } = e {
+                if let InputEvent::PressEnter { secondary: false, .. } = e {
                     s.submit_child(row, window, cx);
                 }
             })
@@ -173,7 +173,7 @@ impl Workspace {
     }
 
     /// Send what's typed in `input` to the thread saved as `row`, from the person.
-    pub(super) fn submit_thread_input(&mut self, row: i64, input: Entity<InputState>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn submit_thread_input(&mut self, row: i64, input: Entity<TextareaState>, window: &mut Window, cx: &mut Context<Self>) {
         let text = input.read(cx).value().trim().to_string();
         let Some((p, i)) = self.thread_by_row_anywhere(row).filter(|_| !text.is_empty()) else { return };
         let steer = self.settings.follow_up_mode == FollowUpMode::Steer;
@@ -195,7 +195,7 @@ impl Workspace {
 
     /// A thread's title and state, its transcript in `scroll`, and `input`
     /// to write to it: in a tab beside the chat, or a window of its own.
-    pub(super) fn thread_pane(&self, child_row: i64, scroll: &ScrollHandle, input: Option<&Entity<InputState>>, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn thread_pane(&self, child_row: i64, scroll: &ScrollHandle, input: Option<&Entity<TextareaState>>, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
         let Some((p, i)) = self.thread_by_row_anywhere(child_row) else {
             return empty(colors, Glyph::Subagent, "Thread not found", "It was deleted.").into_any_element();
@@ -223,7 +223,7 @@ impl Workspace {
                 .p_3()
                 .border_t_1()
                 .border_color(rgb(colors.border))
-                .child(Input::new(input))
+                .child(Textarea::new(input))
         });
         col()
             .size_full()
@@ -233,7 +233,7 @@ impl Workspace {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .track_scroll(scroll)
+                    .track_scroll(&scroll)
                     .child(list.mx_auto()),
             )
             .children(composer)

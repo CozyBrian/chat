@@ -33,7 +33,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("enter", Submit, Some("Composer > Input")),
         KeyBinding::new(
             "shift-enter",
-            gpui_component::input::Enter { secondary: false },
+            gpui_component::input::Enter { secondary: false, shift: true },
             Some("Composer > Input"),
         ),
         // A waiting question card: choose, move between questions, send or skip.
@@ -100,7 +100,7 @@ fn main() {
     }
     // The login shell's PATH takes a moment; find it before anything needs it.
     chat_core::agent::warm_shell_path();
-    let app = Application::new().with_assets(icons::Assets);
+    let app = gpui_platform::application().with_assets(icons::Assets);
     // Files opened with Chat from Finder (its Open With menu, or dropped on
     // the Dock icon) arrive here, before the app is up when they launched it.
     let (opened, mut to_open) = futures::channel::mpsc::unbounded::<Vec<String>>();
@@ -127,6 +127,7 @@ fn main() {
         cx.set_menus(vec![
             Menu {
                 name: "Chat".into(),
+                disabled: false,
                 items: vec![
                     MenuItem::action("Preferences…", OpenPreferences),
                     MenuItem::separator(),
@@ -135,6 +136,7 @@ fn main() {
             },
             Menu {
                 name: "File".into(),
+                disabled: false,
                 items: vec![
                     MenuItem::action("New Thread", NewThread),
                     MenuItem::action("New Window", NewWindow),
@@ -148,6 +150,7 @@ fn main() {
             },
             Menu {
                 name: "View".into(),
+                disabled: false,
                 items: vec![
                     MenuItem::action("Context", ShowContext),
                     MenuItem::action("Changes", ShowChanges),
@@ -167,6 +170,7 @@ fn main() {
             while let Some(urls) = to_open.next().await {
                 let paths: Vec<_> = urls.iter().filter_map(|u| file_path(u)).collect();
                 let _ = cx.update(|cx| {
+                    let workspace = workspace.borrow().clone();
                     for path in paths {
                         if path.is_dir() {
                             // `chat .` from a terminal: open the folder as a project.
@@ -180,7 +184,7 @@ fn main() {
             }
         })
         .detach();
-        cx.on_window_closed(|cx| {
+        cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
             }
@@ -190,12 +194,13 @@ fn main() {
     });
 }
 
-/// The main window, around the workspace it returns.
-fn open_main_window(cx: &mut App) -> WeakEntity<Workspace> {
+/// The main window, around the workspace it returns. Windows open on a later
+/// turn of the loop since GPUI 0.3, so the workspace is there once it has.
+fn open_main_window(cx: &mut App) -> std::rc::Rc<std::cell::RefCell<WeakEntity<Workspace>>> {
     let workspace = std::rc::Rc::new(std::cell::RefCell::new(WeakEntity::new_invalid()));
     let made = workspace.clone();
     let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
-    cx.open_window(
+    let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitleBar::title_bar_options()),
@@ -210,9 +215,9 @@ fn open_main_window(cx: &mut App) -> WeakEntity<Workspace> {
                 *made.borrow_mut() = view.downgrade();
                 cx.new(|cx| Root::new(view, window, cx))
             },
-        )
-        .expect("Could not open Chat window");
-    workspace.borrow().clone()
+        );
+    cx.spawn(async move |_| opened.await.expect("Could not open Chat window")).detach();
+    workspace
 }
 
 /// The path in a `file://` URL, its escapes undone.

@@ -141,7 +141,7 @@ impl Driver<'_> {
             let shown_byte = shown.char_indices().nth(col).map_or(shown.len(), |(i, _)| i);
             let span = crate::workspace::syntax::source_span(raw, shown_byte, shown_byte);
             let offset = start + (span.as_ptr() as usize - raw.as_ptr() as usize);
-            Some(edit.input.read(cx).point_for_offset(offset))
+            Some(edit.input.read(cx).range_to_bounds(&(offset..offset)).map(|b| b.origin))
         });
         if let Some(at) = in_editor {
             let at = at.unwrap_or_else(|| panic!("row {row} isn't in view"));
@@ -723,7 +723,7 @@ fn scrolls_the_terminal_with_its_bar(cx: &mut TestAppContext) {
     // Presses on the bar aren't the start of a selection in the terminal.
     assert!(!d.cx.update(|_, cx| term.read(cx).has_selection()), "a press on the bar selected text");
     // The wheel still scrolls, down to the bottom.
-    d.cx.simulate_event(gpui::ScrollWheelEvent {
+    d.cx.simulate_event(gpui::ScrollEvent {
         position: point(bar.left() - px(100.), bar.center().y),
         delta: gpui::ScrollDelta::Lines(point(0., -10_000.)),
         ..Default::default()
@@ -1172,7 +1172,7 @@ fn edits_and_saves_files(cx: &mut TestAppContext) {
     // Away from the editor: the workspace takes the keys back.
     let blur = |d: &mut Driver| {
         let ws = d.ws.clone();
-        d.cx.update(|window, cx| ws.read(cx).focus.clone().focus(window));
+        d.cx.update(|window, cx| ws.read(cx).focus.clone().focus(window, cx));
         d.settle();
     };
 
@@ -1251,17 +1251,18 @@ fn finds_in_the_file_showing(cx: &mut TestAppContext) {
     d.wait("the editor", 10, |d| d.read(|s| s.editing(&main_rs)));
     d.settle();
     // The editor doesn't have the keys yet: ⌘ F is still the file's.
-    d.cx.update(|window, cx| ws.read(cx).focus.focus(window));
+    d.cx.update(|window, cx| ws.read(cx).focus.clone().focus(window, cx));
     d.keys("cmd-f");
     d.settle();
     assert_eq!(d.active(), TabKind::File(main_rs.clone()), "⌘ F left the file for the chat");
     assert!(!d.read(|s| s.thread_find_open), "⌘ F in a file opened the thread's find");
     let editor = d.read(|s| s.edits[&main_rs].input.clone());
-    let (inside, on_text) = d.cx.update(|window, cx| {
-        let handle = gpui::Focusable::focus_handle(editor.read(cx), cx);
-        (handle.contains_focused(window, cx), handle.is_focused(window))
-    });
-    assert!(inside && !on_text, "the editor's find didn't take the keys: inside {inside}, on the text {on_text}");
+    let on_text = d.cx.update(|window, cx| gpui::Focusable::focus_handle(editor.read(cx), cx).is_focused(window));
+    assert!(d.cx.update(|_, cx| editor.read(cx).search_session().open) && !on_text, "the editor's find didn't open, or the text kept the keys");
+    // What's typed is what's looked for.
+    d.keys("f n");
+    d.settle();
+    assert_eq!(d.cx.update(|_, cx| editor.read(cx).search_session().query.to_string()), "fn", "the editor's find didn't take the keys");
     // A bar over the editor's corner, not a strip across it.
     let bar = d.cx.debug_bounds("search-panel").expect("the editor's find bar");
     let pane = d.cx.debug_bounds("file-editor").expect("the editor");
@@ -1496,7 +1497,7 @@ fn typing_fills_the_composer(cx: &mut TestAppContext) {
     d.settle();
     assert_eq!(d.active(), TabKind::Chat);
     let ws = d.ws.clone();
-    d.cx.update(|window, cx| ws.read(cx).focus.focus(window));
+    d.cx.update(|window, cx| ws.read(cx).focus.clone().focus(window, cx));
     d.settle();
     d.keys("h i");
     let (value, focused) = d.cx.update(|window, cx| {
@@ -1507,7 +1508,7 @@ fn typing_fills_the_composer(cx: &mut TestAppContext) {
     assert!(focused, "the composer takes the cursor");
 
     // Pasting does the same, adding to what's there.
-    d.cx.update(|window, cx| ws.read(cx).focus.focus(window));
+    d.cx.update(|window, cx| ws.read(cx).focus.clone().focus(window, cx));
     d.cx.write_to_clipboard(gpui::ClipboardItem::new_string(" there".into()));
     d.keys("cmd-v");
     let value = d.cx.update(|_, cx| ws.read(cx).composer.read(cx).value().to_string());
@@ -1686,7 +1687,7 @@ fn selects_text_in_code_panes(cx: &mut TestAppContext) {
             let s = ws.read(cx);
             match &s.tabs[s.active].kind {
                 TabKind::File(path) => s.edits.get(path).map(|e| e.input.read(cx)).and_then(|input| {
-                    let range = input.selected_bytes();
+                    let range = input.selected_range();
                     (!range.is_empty()).then(|| input.value()[range].to_string())
                 }),
                 _ => s.code_text_selected(),
@@ -1759,7 +1760,7 @@ fn long_diffs_draw_only_what_shows(cx: &mut TestAppContext) {
     // Scrolled to the end, the last rows are the ones drawn, where they belong.
     let at = d.point(5, 4);
     d.cx.simulate_mouse_move(at, None, Modifiers::none());
-    d.cx.simulate_event(gpui::ScrollWheelEvent { position: at, delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-1e6))), ..Default::default() });
+    d.cx.simulate_event(gpui::ScrollEvent { position: at, delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-1e6))), ..Default::default() });
     d.settle();
     // (Rows drawn on an earlier frame stay known to the test window, so only
     // rows never drawn can be told apart.)
@@ -1768,7 +1769,7 @@ fn long_diffs_draw_only_what_shows(cx: &mut TestAppContext) {
     let window = d.cx.update(|window, _| window.viewport_size());
     assert!(last.bottom() <= window.height && last.top() > px(0.), "the last row sits in the window: {last:?}");
     // And part of the way back, rows from the middle.
-    d.cx.simulate_event(gpui::ScrollWheelEvent { position: at, delta: gpui::ScrollDelta::Pixels(point(px(0.), px(30000.))), ..Default::default() });
+    d.cx.simulate_event(gpui::ScrollEvent { position: at, delta: gpui::ScrollDelta::Pixels(point(px(0.), px(30000.))), ..Default::default() });
     d.settle();
     assert!((1400..1700).any(|row| drawn(&mut d, row)) && !drawn(&mut d, 700) && !drawn(&mut d, 2300), "the middle shows, and nothing far from it");
 }
@@ -2486,6 +2487,13 @@ fn finds_files_by_name(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
+/// Put `text` in `input` as if typed: since GPUI Kit 1.0 `set_value` tells
+/// no one, and what's typed does.
+fn typed(input: &mut gpui_component::input::InputState, text: &str, window: &mut gpui::Window, cx: &mut gpui::Context<gpui_component::input::InputState>) {
+    input.set_value(text.to_string(), window, cx);
+    cx.emit(gpui_component::input::InputEvent::Change);
+}
+
 /// ⌘ ⇧ F opens the project's Search tab: matches show grouped by file as
 /// typed, whole words narrow them, ↓ ↵ opens the picked match, and Replace
 /// all rewrites every file that matched.
@@ -2502,7 +2510,7 @@ fn searches_the_project_in_a_tab(cx: &mut TestAppContext) {
     let found = move |d: &mut Driver| {
         d.read(move |s| s.searches[&id].results.iter().map(|f| (f.path.strip_prefix(&s.current_project().roots()[0]).unwrap().to_string_lossy().into_owned(), f.count)).collect::<Vec<_>>())
     };
-    d.cx.update(|window, cx| query.update(cx, |i, cx| i.set_value("twice", window, cx)));
+    d.cx.update(|window, cx| query.update(cx, |i, cx| typed(i, "twice", window, cx)));
     d.wait("the search", 10, move |d| {
         d.cx.executor().advance_clock(Duration::from_millis(200));
         d.settle();
@@ -2510,7 +2518,7 @@ fn searches_the_project_in_a_tab(cx: &mut TestAppContext) {
     });
     assert_eq!(found(&mut d), vec![("src/main.rs".to_string(), 2), ("src/util.rs".to_string(), 1)]);
     // Whole words: "twic" is part of a word only.
-    d.cx.update(|window, cx| query.update(cx, |i, cx| i.set_value("twic", window, cx)));
+    d.cx.update(|window, cx| query.update(cx, |i, cx| typed(i, "twic", window, cx)));
     d.wait("the search", 10, move |d| {
         d.cx.executor().advance_clock(Duration::from_millis(200));
         d.settle();
@@ -2526,7 +2534,7 @@ fn searches_the_project_in_a_tab(cx: &mut TestAppContext) {
     });
     assert!(found(&mut d).is_empty());
     d.keys("alt-cmd-w");
-    d.cx.update(|window, cx| query.update(cx, |i, cx| i.set_value("twice", window, cx)));
+    d.cx.update(|window, cx| query.update(cx, |i, cx| typed(i, "twice", window, cx)));
     d.wait("the search", 10, move |d| {
         d.cx.executor().advance_clock(Duration::from_millis(200));
         d.settle();
@@ -2541,7 +2549,7 @@ fn searches_the_project_in_a_tab(cx: &mut TestAppContext) {
     assert_eq!(d.active(), TabKind::Search);
     d.keys("alt-cmd-r");
     let replace = d.read(move |s| s.searches[&id].replace.clone());
-    d.cx.update(|window, cx| replace.update(cx, |i, cx| i.set_value("thrice", window, cx)));
+    d.cx.update(|window, cx| replace.update(cx, |i, cx| typed(i, "thrice", window, cx)));
     d.keys("enter");
     d.wait("the search again", 10, move |d| {
         d.cx.executor().advance_clock(Duration::from_millis(200));
@@ -3356,7 +3364,7 @@ fn drops_files_into_chat(cx: &mut TestAppContext) {
     // The platform's paths can't be made here, so an empty drop stands in:
     // landing, it puts the caret in the composer.
     for at in [point(chat.center().x, chat.top() + px(40.)), field.center()] {
-        d.cx.update(|window, _| window.blur());
+        d.cx.update(|window, cx| window.blur(cx));
         d.settle();
         d.cx.simulate_event(FileDropEvent::Entered { position: at, paths: ExternalPaths::default() });
         d.cx.simulate_event(FileDropEvent::Pending { position: at });
@@ -3424,7 +3432,7 @@ fn finds_symbols_from_command_k(cx: &mut TestAppContext) {
     // `#` and a name: the server's finds, ↵ goes to the one picked.
     // Keys go where focus is: the workspace's own, as after a click on the file.
     let ws = d.ws.clone();
-    d.cx.update(|window, cx| ws.read(cx).focus.focus(window));
+    d.cx.update(|window, cx| ws.read(cx).focus.clone().focus(window, cx));
     d.keys("cmd-t");
     assert!(d.read(|s| s.launcher.open));
     assert_eq!(d.cx.update(|_, cx| ws.read(cx).launcher.input.read(cx).value().to_string()), "#");
