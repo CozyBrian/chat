@@ -247,6 +247,8 @@ fn servers_open_in_the_sidebar(cx: &mut TestAppContext) {
     assert!(d.read(|s| !s.run_log.is_open()));
     // (The harness keeps a drawn element's bounds after it's gone: the state is what says it went.)
     d.wait("the log's window to fade out", 3, |d| d.read(|s| !s.run_log.covers()));
+    // The fade ends by the clock, between frames: draw one without the window before clicking under it.
+    d.settle();
     click(&mut d, "project-server-control-0");
     d.wait("the stopped command", 5, |d| d.cx.debug_bounds("server-stopped-0").is_some());
     assert_eq!(d.active(), active);
