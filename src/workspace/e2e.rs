@@ -913,10 +913,10 @@ fn offers_icons_found_in_the_project(cx: &mut TestAppContext) {
 
     // Picked, it can be put back to the initials.
     right_click(&mut d);
-    assert_eq!(labels(&mut d).last().map(String::as_str), Some("Use initials"));
+    assert!(labels(&mut d).contains(&"Unset [heading]".to_string()));
     let picked = d.cx.update(|window, cx| {
         let menu = ws.read(cx).popup.clone().unwrap();
-        menu.update(cx, |m, cx| m.pick("Use initials", window, cx))
+        menu.update(cx, |m, cx| m.pick("Unset", window, cx))
     });
     assert!(picked);
     d.settle();
@@ -1553,6 +1553,63 @@ fn commit_field_takes_typing_beside_the_chat(cx: &mut TestAppContext) {
         (s.commit_message.read(cx).value().to_string(), s.composer.read(cx).value().to_string())
     });
     assert_eq!((commit.as_str(), composer.as_str()), ("fix", ""), "typing goes to the commit message");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// A submodule shows in its parent as one row saying what changed in it, is
+/// listed under the parent in the repository menu, and opens from its row as
+/// a repository of its own, warning that its detached `HEAD` is on no branch
+/// and checking out the branch already there.
+#[gpui::test]
+fn submodule_opens_from_its_row(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let git = |dir: &Path, args: &[&str]| {
+        let mut all = vec!["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "protocol.file.allow=always", "-c", "commit.gpgsign=false"];
+        all.extend_from_slice(args);
+        sh(dir, &all);
+    };
+    let source = project.parent().unwrap().join("kit-source");
+    std::fs::create_dir_all(&source).unwrap();
+    git(&source, &["init", "-q", "-b", "main"]);
+    std::fs::write(source.join("lib.rs"), "one\n").unwrap();
+    git(&source, &["add", "."]);
+    git(&source, &["commit", "-qm", "one"]);
+    git(&project, &["submodule", "add", "-q", source.to_str().unwrap(), "kit"]);
+    git(&project, &["commit", "-qm", "kit"]);
+    // A new commit in the submodule, checked out detached as `submodule update` leaves it.
+    let kit = project.join("kit");
+    std::fs::write(kit.join("lib.rs"), "two\n").unwrap();
+    git(&kit, &["commit", "-qam", "two"]);
+    git(&kit, &["checkout", "-q", "--detach"]);
+
+    let mut d = boot(cx, &config);
+    d.settle();
+    d.act(|s, cx| {
+        s.side_open = true;
+        s.side = super::Side::Changes;
+        s.refresh_git(cx);
+    });
+    d.wait("the parent's state", 10, |d| d.read(|s| s.git_snapshot().is_some_and(|g| !g.submodules.is_empty())));
+    let row = d.cx.debug_bounds("git-submodule kit").expect("the submodule has a row");
+    let summary = d.read(|s| s.git_snapshot().unwrap().entries.iter().find_map(|e| e.submodule.as_ref().map(|m| m.summary())));
+    assert_eq!(summary.as_deref(), Some("1 new commit"));
+    // One project folder, but a submodule: the repository menu shows.
+    let button = d.cx.debug_bounds("git-repo-button").expect("the repository menu shows for a submodule");
+    d.cx.simulate_click(button.center(), Modifiers::none());
+    d.settle();
+    assert_eq!(d.read(|s| s.popup_anchor), Some("repo"));
+    d.keys("escape");
+
+    d.cx.simulate_click(row.center(), Modifiers::none());
+    d.settle();
+    assert_eq!(d.read(|s| s.git_folder()), Some(kit.clone()), "the row opens the submodule");
+    d.wait("the submodule's state", 10, |d| d.read(|s| s.git_snapshot().is_some_and(|g| g.root == kit)));
+    assert!(d.read(|s| s.git_snapshot().unwrap().detached));
+    let checkout = d.cx.debug_bounds("git-checkout-head-branch").expect("a detached HEAD offers its branch");
+    d.cx.simulate_click(checkout.center(), Modifiers::none());
+    d.wait("the branch checked out", 10, |d| d.read(|s| s.git_snapshot().is_some_and(|g| !g.detached && g.branch == "main")));
+    assert!(d.cx.debug_bounds("git-checkout-head-branch").is_none(), "the warning goes with the detached HEAD");
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 

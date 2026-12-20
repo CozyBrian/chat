@@ -116,6 +116,8 @@ pub enum FontRole {
     Mono,
     /// Open files and diffs; unset follows `Mono`.
     Editor,
+    /// Terminals; unset follows `Mono`.
+    Terminal,
 }
 
 fn setting(colors: Palette, title: &str, description: &str, control: impl IntoElement) -> Div {
@@ -282,6 +284,7 @@ impl Workspace {
             FontRole::Ui => self.settings.ui_font = family,
             FontRole::Mono => self.settings.mono_font = family,
             FontRole::Editor => self.settings.editor_font = family,
+            FontRole::Terminal => self.settings.terminal_font = family,
         }
         let _ = self.settings.save();
         self.apply_typography(cx);
@@ -298,6 +301,7 @@ impl Workspace {
             cx,
         );
         crate::theme::set_editor_font(self.settings.editor_font.as_deref(), self.settings.editor_font_size, cx);
+        crate::theme::set_terminal_font(self.settings.terminal_font.as_deref(), self.settings.terminal_font_size, cx);
     }
 
     fn set_mono_weight(&mut self, weight: u16, cx: &mut Context<Self>) {
@@ -337,6 +341,7 @@ impl Workspace {
             FontRole::Ui => self.settings.ui_font_size.unwrap_or(crate::theme::UI_SIZE),
             FontRole::Mono => self.settings.mono_font_size.unwrap_or(crate::theme::MONO_SIZE),
             FontRole::Editor => self.settings.editor_font_size.unwrap_or_else(|| self.font_size(FontRole::Mono)),
+            FontRole::Terminal => self.settings.terminal_font_size.unwrap_or_else(|| self.font_size(FontRole::Mono)),
         }
     }
 
@@ -345,6 +350,7 @@ impl Workspace {
             FontRole::Ui => self.settings.ui_font_size = size,
             FontRole::Mono => self.settings.mono_font_size = size,
             FontRole::Editor => self.settings.editor_font_size = size,
+            FontRole::Terminal => self.settings.terminal_font_size = size,
         }
         let _ = self.settings.save();
         self.apply_typography(cx);
@@ -358,6 +364,7 @@ impl Workspace {
             FontRole::Ui => ("pref-ui-size-minus", "pref-ui-size-plus", 11., 16.),
             FontRole::Mono => ("pref-mono-size-minus", "pref-mono-size-plus", 10., 16.),
             FontRole::Editor => ("pref-editor-size-minus", "pref-editor-size-plus", 10., 16.),
+            FontRole::Terminal => ("pref-terminal-size-minus", "pref-terminal-size-plus", 10., 18.),
         };
         row()
             .w(px(CONTROL))
@@ -632,6 +639,7 @@ impl Workspace {
             FontRole::Ui => self.settings.ui_font.clone(),
             FontRole::Mono => self.settings.mono_font.clone(),
             FontRole::Editor => self.settings.editor_font.clone(),
+            FontRole::Terminal => self.settings.terminal_font.clone(),
         };
         let item = |label: String, family: Option<String>, preview: Option<String>| {
             let weak = weak.clone();
@@ -650,7 +658,7 @@ impl Workspace {
         let (default, default_family, suggested) = match role {
             FontRole::Ui => ("System default", SYSTEM_UI, SUGGESTED_UI),
             FontRole::Mono => ("Menlo (default)", DEFAULT_MONO, SUGGESTED_MONO),
-            FontRole::Editor => ("Same as code font", self.settings.mono_font.as_deref().unwrap_or(DEFAULT_MONO), SUGGESTED_MONO),
+            FontRole::Editor | FontRole::Terminal => ("Same as code font", self.settings.mono_font.as_deref().unwrap_or(DEFAULT_MONO), SUGGESTED_MONO),
         };
         let mut out = vec![item(default.into(), None, Some(default_family.into()))];
         let installed: Vec<&str> = suggested.iter().copied().filter(|f| *f != default_family && names.iter().any(|n| n == f)).collect();
@@ -684,6 +692,12 @@ impl Workspace {
                 "pref-editor-font-button",
                 crate::theme::editor_family(),
                 self.settings.editor_font.clone().unwrap_or_else(|| "Same as code font".into()),
+            ),
+            FontRole::Terminal => (
+                "pref-terminal-font",
+                "pref-terminal-font-button",
+                crate::theme::terminal_family(),
+                self.settings.terminal_font.clone().unwrap_or_else(|| "Same as code font".into()),
             ),
         };
         self.popover_trigger(
@@ -745,6 +759,8 @@ impl Workspace {
             row(Appearance, "Fonts", "Interface font size", "The base size for chat text, controls, menus, tabs and panels.", self.font_size_picker(FontRole::Ui, cx).into_any_element()),
             row(Appearance, "Fonts", "Code font size", "The base size for code, paths and chip-style inlays.", self.font_size_picker(FontRole::Mono, cx).into_any_element()),
             row(Appearance, "Fonts", "Code font weight", "How heavy code, paths and chip-style inlays are drawn. Families without the weight use their nearest one.", self.mono_weight_picker(cx).into_any_element()),
+            row(Appearance, "Terminal", "Terminal font", "Terminals. Follows the code font until you pick one.", self.font_picker(FontRole::Terminal, cx).into_any_element()),
+            row(Appearance, "Terminal", "Terminal font size", "The size of terminal text; rows grow with it. Follows the code font size until you change it.", self.font_size_picker(FontRole::Terminal, cx).into_any_element()),
             row(Editor, "Font", "Editor font", "Open files and diffs. Follows the code font until you pick one.", self.font_picker(FontRole::Editor, cx).into_any_element()),
             row(Editor, "Font", "Editor font size", "The size of open files and diffs. Follows the code font size until you change it.", self.font_size_picker(FontRole::Editor, cx).into_any_element()),
             row(Editor, "Code", "Tab width", "How many columns a tab character spans in open files, diffs and code blocks.", self.tab_width_picker(cx).into_any_element()),

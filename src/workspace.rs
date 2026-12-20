@@ -80,6 +80,7 @@ use std::{
 actions!(
     chat,
     [
+        About,
         Quit,
         ToggleThreads,
         ToggleSide,
@@ -896,6 +897,7 @@ impl Workspace {
             cx,
         );
         crate::theme::set_editor_font(workspace.settings.editor_font.as_deref(), workspace.settings.editor_font_size, cx);
+        crate::theme::set_terminal_font(workspace.settings.terminal_font.as_deref(), workspace.settings.terminal_font_size, cx);
         syntax::set_indentation(
             workspace.settings.tab_width.unwrap_or(syntax::DEFAULT_TAB_WIDTH),
             workspace.settings.indent_guides.unwrap_or(true),

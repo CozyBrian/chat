@@ -25,3 +25,22 @@ pub mod task;
 pub mod thread_tool;
 pub mod trash;
 pub mod worktree_tool;
+
+/// Lifts the open-files limit from the 256 an app from the Dock starts with,
+/// which a burst of git, language servers, terminals and agents runs past
+/// ("Too many open files"). macOS refuses more than `OPEN_MAX` (10240) for one
+/// process, whatever the hard limit says.
+pub fn raise_open_files() {
+    const OPEN_MAX: libc::rlim_t = 10240;
+    unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+            return;
+        }
+        let want = limit.rlim_max.min(OPEN_MAX);
+        if limit.rlim_cur < want {
+            limit.rlim_cur = want;
+            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+        }
+    }
+}

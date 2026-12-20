@@ -131,13 +131,15 @@ impl Inline {
                     Breaks::Hard => self.push_linking_paths(&t.value, style),
                 },
                 Node::Break(_) => self.push("\n", style),
-                Node::InlineCode(c) => self.push_linking_paths(
-                    &c.value,
-                    &Style {
-                        code: true,
-                        ..style.clone()
-                    },
-                ),
+                Node::InlineCode(c) => {
+                    let code = Style { code: true, ..style.clone() };
+                    match spaced_path(&c.value) {
+                        Some(path) if self.autolink && style.link.is_none() && !style.chip => {
+                            self.push(&c.value, &Style { link: Some(path.to_string()), ..code })
+                        }
+                        _ => self.push_linking_paths(&c.value, &code),
+                    }
+                }
                 Node::Strong(s) => self.walk(
                     &s.children,
                     &Style {
@@ -1287,11 +1289,11 @@ fn parse(text: &str) -> std::rc::Rc<Parsed> {
             return hit.clone();
         }
         let made = old.remove(&key).unwrap_or_else(|| {
-            let fenced = fence_markup(text);
+            let fenced = fence_markup(&chat_core::agent::bracket_spaced_paths(text)).into_owned();
             Rc::new(Parsed {
                 root: markdown::to_mdast(&fenced, &markdown::ParseOptions::gfm()).ok(),
                 open_fence: ends_in_open_fence(&fenced),
-                text: SharedString::from(fenced.into_owned()),
+                text: SharedString::from(fenced),
             })
         });
         if new.len() >= PARSED {
@@ -1409,7 +1411,10 @@ pub fn mentioned_paths(text: &str) -> Vec<String> {
         for n in nodes {
             match n {
                 Node::Text(t) => out.extend(path_spans(&t.value).into_iter().map(|r| t.value[r].to_string())),
-                Node::InlineCode(c) => out.extend(path_spans(&c.value).into_iter().map(|r| c.value[r].to_string())),
+                Node::InlineCode(c) => match spaced_path(&c.value) {
+                    Some(path) => out.push(path.to_string()),
+                    None => out.extend(path_spans(&c.value).into_iter().map(|r| c.value[r].to_string())),
+                },
                 Node::Image(i) => out.push(i.url.clone()),
                 Node::Link(l) if l.url.starts_with("chip:") => {
                     if let Some(sent) = l.url.split_once('|').map(|(_, s)| s) {
@@ -1428,7 +1433,7 @@ pub fn mentioned_paths(text: &str) -> Vec<String> {
             }
         }
     }
-    let Ok(root) = markdown::to_mdast(text, &markdown::ParseOptions::gfm()) else {
+    let Ok(root) = markdown::to_mdast(&chat_core::agent::bracket_spaced_paths(text), &markdown::ParseOptions::gfm()) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -1460,6 +1465,24 @@ fn path_spans(s: &str) -> Vec<Range<usize>> {
         }
     }
     spans
+}
+
+/// A code span that is one absolute path with spaces in it, like
+/// `/Users/me/Library/Application Support/x.jpg`. Prose splits paths at
+/// spaces, but a code span holding nothing else is the path whole. Only
+/// absolute or `~/` ones that exist, so a command like `git add src/a.rs` or
+/// `/usr/bin/env node` stays split.
+fn spaced_path(code: &str) -> Option<&str> {
+    let path = code.trim();
+    let spaced = path.contains(' ') && !path.contains(['\n', '\t']) && !path.contains("  ");
+    if !spaced || !(path.starts_with('/') || path.starts_with("~/")) || !is_path(&path.replace(' ', "_")) {
+        return None;
+    }
+    let file = match path.strip_prefix("~/") {
+        Some(rest) => std::path::Path::new(&std::env::var_os("HOME")?).join(rest),
+        None => std::path::PathBuf::from(path),
+    };
+    file.exists().then_some(path)
 }
 
 fn is_path(word: &str) -> bool {
@@ -1504,7 +1527,20 @@ pub fn read_message(src: &str) -> (String, usize, Vec<crate::mention::Comment>) 
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui's own `test` attribute would shadow the built-in one.
-    use super::{Breaks, Inline, Node, Style, ends_in_open_fence, fence_markup, mentioned_paths, path_spans, strip_tags};
+    use super::{Breaks, Inline, Node, Style, ends_in_open_fence, fence_markup, mentioned_paths, path_spans, spaced_path, strip_tags};
+    #[test]
+    fn spaced_paths_in_code() {
+        let dir = std::env::temp_dir().join("md spaced path");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("stitched.jpg"), b"").unwrap();
+        let p = dir.join("stitched.jpg").to_string_lossy().into_owned();
+        assert_eq!(spaced_path(&p), Some(p.as_str()));
+        assert_eq!(spaced_path(&format!(" {p} ")), Some(p.as_str()));
+        assert_eq!(spaced_path("/no such/place.jpg"), None);
+        assert_eq!(spaced_path("git add src/a.rs"), None);
+        assert_eq!(spaced_path("/usr/bin/env node"), None);
+        assert_eq!(mentioned_paths(&format!("saved at `{p}`.")), vec![p.to_string()]);
+    }
     #[test]
     fn open_fences() {
         assert!(!ends_in_open_fence("plain"));

@@ -309,15 +309,47 @@ fn new_file_entries(weak: &WeakEntity<Workspace>, dir: &Path, position: Point<Pi
     vec![item("New file…", IconName::File.into(), false), item("New folder…", Glyph::FolderPlus.into(), true)]
 }
 
+/// The end of `path` that fits in about `max` characters, whole folders at a
+/// time, with "…/" where the rest was; the file's name stays however long.
+fn tail(path: &Path, max: usize) -> String {
+    let parts: Vec<String> = path.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    let mut kept = 0;
+    let mut len = 0;
+    for part in parts.iter().rev() {
+        let more = part.chars().count() + (kept > 0) as usize;
+        if kept > 0 && len + more + 2 > max {
+            break;
+        }
+        len += more;
+        kept += 1;
+    }
+    let shown = parts[parts.len() - kept..].join("/");
+    if kept < parts.len() { format!("…/{shown}") } else { shown }
+}
+
 /// The foot of a project's menu: pictures found in its files to use as its
-/// icon, the one in use checked, then any picture on disk, or its initials again.
+/// icon, the one in use checked, then any picture on disk; "Unset" in the
+/// header goes back to its initials.
 fn icon_entries(
     weak: &WeakEntity<Workspace>,
     project: &crate::model::Project,
     icons: &[(PathBuf, crate::project_icon::Suggestion)],
 ) -> Vec<crate::menu::Entry> {
     let id = project.id;
-    let mut entries = vec![crate::menu::Entry::Separator, crate::menu::Entry::Label("Icon".into())];
+    // With a picture in use, the header offers to go back to the initials.
+    let header = match project.icon.is_some() {
+        true => {
+            let reset = weak.clone();
+            crate::menu::Entry::Heading(
+                "Icon".into(),
+                crate::menu::Item::new("Unset").on_click(move |_, cx| {
+                    let _ = reset.update(cx, |s, cx| s.set_project_icon(id, None, cx));
+                }),
+            )
+        }
+        false => crate::menu::Entry::Label("Icon".into()),
+    };
+    let mut entries = vec![crate::menu::Entry::Separator, header];
     let item = |label: String, detail: String, source: PathBuf, drawn: PathBuf| {
         let weak = weak.clone();
         let checked = project.icon.as_ref() == Some(&source);
@@ -335,7 +367,7 @@ fn icon_entries(
         entries.push(item("Chosen image".into(), name, icon.clone(), drawn.clone()));
     }
     for (drawn, suggestion) in icons {
-        let shown = project.relative(&suggestion.path).to_string_lossy().into_owned();
+        let shown = tail(&project.relative(&suggestion.path), 30);
         entries.push(item(suggestion.kind.into(), shown, suggestion.path.clone(), drawn.clone()));
     }
     let choose = weak.clone();
@@ -344,14 +376,6 @@ fn icon_entries(
             let _ = choose.update(cx, |s, cx| s.choose_project_icon(id, window, cx));
         },
     )));
-    if project.icon.is_some() {
-        let reset = weak.clone();
-        entries.push(crate::menu::Entry::Item(crate::menu::Item::new("Use initials").icon(Glyph::FileText).on_click(
-            move |_, cx| {
-                let _ = reset.update(cx, |s, cx| s.set_project_icon(id, None, cx));
-            },
-        )));
-    }
     entries
 }
 
@@ -418,7 +442,7 @@ impl Workspace {
             entries.extend(icon_entries(&weak, project, &icons));
             entries
         });
-        self.open_popover("project-menu", position, Anchor::TopLeft, 240., None, build, window, cx);
+        self.open_popover("project-menu", position, Anchor::TopLeft, 280., None, build, window, cx);
     }
 
     /// A right-click on a file or folder in the Files page.
@@ -784,16 +808,17 @@ impl Workspace {
                         .items_center()
                         .justify_center()
                         .map(|s| match (&p.path, &p.icon_drawn) {
-                            // Its own picture, on a tile tinted like the folder's.
+                            // Its own picture, filling the tile; the tint only shows
+                            // through a transparent one.
                             (Some(_), Some(drawn)) => s
                                 .rounded(px(9.))
                                 .bg(Hsla::from(rgb(hue)).opacity(if active { 0.24 } else { 0.10 }))
                                 .when(!active, |s| s.group_hover("project", move |s| s.bg(Hsla::from(rgb(hue)).opacity(0.2))))
                                 .child(
                                     img(drawn.clone())
-                                        .size(px(24.))
-                                        .rounded(px(5.))
-                                        .object_fit(ObjectFit::Contain)
+                                        .size_full()
+                                        .rounded(px(9.))
+                                        .object_fit(ObjectFit::Cover)
                                         // Stale projects fade to grey, as their initials do.
                                         .grayscale(stale)
                                         .when(stale, |i| i.opacity(0.6)),
