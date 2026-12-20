@@ -160,7 +160,7 @@ fn checkout(dir: &Path) -> Option<(PathBuf, PathBuf)> {
 
 /// Which project folder `worktree` belongs to, and whether it is that folder's
 /// own checkout. `folder`, when given, picks among several.
-fn resolve(folders: &[PathBuf], folder: Option<&str>, worktree: &str) -> Result<Report, String> {
+pub fn resolve(folders: &[PathBuf], folder: Option<&str>, worktree: &str) -> Result<Report, String> {
     let path = Path::new(worktree);
     if !path.is_absolute() {
         return Err(format!("`worktree` must be an absolute path, not {worktree:?}."));
@@ -183,7 +183,7 @@ fn resolve(folders: &[PathBuf], folder: Option<&str>, worktree: &str) -> Result<
 }
 
 /// Send one message and read the app's one-line answer.
-fn exchange(socket: &Path, message: &Message) -> Result<String, String> {
+pub fn exchange(socket: &Path, message: &Message) -> Result<String, String> {
     let mut stream = UnixStream::connect(socket).map_err(|e| format!("The app isn't listening: {e}"))?;
     let mut line = serde_json::to_string(message).map_err(|e| e.to_string())?;
     line.push('\n');
@@ -211,7 +211,7 @@ fn send_threads(socket: &Path, thread: usize, call: crate::thread_tool::ThreadCa
 }
 
 /// The browser tools, as the agent sees them.
-fn describe_browser() -> Vec<Value> {
+pub fn describe_browser() -> Vec<Value> {
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
         json!({"name": name, "description": description, "inputSchema": {"type": "object", "properties": properties, "required": required}})
     };
@@ -290,7 +290,7 @@ fn describe_browser() -> Vec<Value> {
 }
 
 /// A browser tool's call as the app takes it, or why the arguments won't do.
-fn browser_call(name: &str, args: &Value) -> Option<Result<BrowserCall, String>> {
+pub fn browser_call(name: &str, args: &Value) -> Option<Result<BrowserCall, String>> {
     let text = |key: &str| args[key].as_str().map(str::to_owned);
     let flag = |key: &str| args[key].as_bool().unwrap_or(false);
     Some(match name {
@@ -349,7 +349,7 @@ fn describe_title() -> Value {
     })
 }
 
-fn describe() -> Value {
+pub fn describe_worktree() -> Value {
     json!({
         "name": TOOL,
         "description": "Tell the user's app which Git worktree you are working in. Call this whenever you start \
@@ -382,7 +382,7 @@ fn handle(message: &Value, socket: &Path, thread: usize, folders: &[PathBuf]) ->
         "tools/list" => {
             let mut tools = vec![describe_title()];
             if !folders.is_empty() {
-                tools.push(describe());
+                tools.push(describe_worktree());
             }
             tools.extend(describe_browser());
             tools.extend(crate::thread_tool::describe());

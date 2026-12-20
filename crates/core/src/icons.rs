@@ -88,13 +88,16 @@ pub enum Glyph {
     TypeParam,
     /// Folding every file of the search results.
     ChevronsDownUp,
+    /// A model to keep at the top of the picker, and one that is kept there.
+    Star,
+    StarFilled,
 }
 
 const PREFIX: &str = "app-icons/";
 
 impl Glyph {
     #[cfg(test)]
-    pub const ALL: [Glyph; 66] = [
+    pub const ALL: [Glyph; 68] = [
         Self::Message,
         Self::Compose,
         Self::Branch,
@@ -161,6 +164,8 @@ impl Glyph {
         Self::Diamond,
         Self::TypeParam,
         Self::ChevronsDownUp,
+        Self::Star,
+        Self::StarFilled,
     ];
     fn file(self) -> &'static str {
         match self {
@@ -230,6 +235,8 @@ impl Glyph {
             Self::Diamond => "diamond.svg",
             Self::TypeParam => "type.svg",
             Self::ChevronsDownUp => "chevrons-down-up.svg",
+            Self::Star => "star.svg",
+            Self::StarFilled => "star-filled.svg",
         }
     }
 }
@@ -266,6 +273,8 @@ fn svg(file: &str) -> Option<&'static str> {
         "regex.svg" => {
             r#"<path d="M17 3v10"/><path d="m12.67 5.5 8.66 5"/><path d="m12.67 10.5 8.66-5"/><path d="M9 17a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v2a2 2 0 0 0 2 2h2a2 2 0 0 0 2-2v-2z"/>"#
         }
+        "star.svg" => r#"<path d="M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z"/>"#,
+        "star-filled.svg" => r#"<path fill="currentColor" d="M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z"/>"#,
         "list-filter.svg" => r#"<path d="M3 6h18"/><path d="M7 12h10"/><path d="M10 18h4"/>"#,
         "chevrons-down-up.svg" => r#"<path d="m7 20 5-5 5 5"/><path d="m7 4 5 5 5-5"/>"#,
         "square-function.svg" => {

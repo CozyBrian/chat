@@ -78,22 +78,44 @@ pub enum Section {
     Appearance,
     Editor,
     Chat,
+    /// The OpenAI provider's accounts: signing in and out, and which is in use.
+    ChatGpt,
+    /// What the OpenAI provider's tools may do without asking.
+    Permissions,
+    /// The MCP servers OpenAI threads can use.
+    Mcp,
 }
 impl Section {
-    const ALL: [Section; 3] = [Section::Appearance, Section::Editor, Section::Chat];
+    const ALL: [Section; 6] = [Section::Appearance, Section::Editor, Section::Chat, Section::ChatGpt, Section::Permissions, Section::Mcp];
     fn title(self) -> &'static str {
         match self {
             Section::Appearance => "Appearance",
             Section::Editor => "Editor",
             Section::Chat => "Chat",
+            Section::ChatGpt => "OpenAI",
+            Section::Permissions => "Permissions",
+            Section::Mcp => "MCP",
         }
     }
-    fn icon(self) -> IconName {
+    fn icon(self) -> gpui_component::Icon {
         match self {
-            Section::Appearance => IconName::Palette,
-            Section::Editor => IconName::File,
-            Section::Chat => IconName::Bot,
+            Section::Appearance => IconName::Palette.into(),
+            Section::Editor => IconName::File.into(),
+            Section::Chat => IconName::Bot.into(),
+            Section::ChatGpt => crate::icons::Glyph::OpenAi.into(),
+            Section::Permissions => crate::icons::Glyph::ShieldCheck.into(),
+            Section::Mcp => crate::icons::Glyph::Plug.into(),
         }
+    }
+}
+
+/// What a provider's switch does.
+fn provider_description(provider: crate::settings::ProviderId) -> &'static str {
+    use crate::settings::ProviderId::*;
+    match provider {
+        ClaudeCode => "List Claude Code's models in the model picker and let new threads start on it. Threads already on it keep working.",
+        Codex => "List Codex's models in the model picker and let new threads start on it. Threads already on it keep working.",
+        OpenAi => "List OpenAI's models (your ChatGPT sign-in) in the model picker and let new threads start on it. Threads already on it keep working.",
     }
 }
 
@@ -209,6 +231,9 @@ impl Workspace {
     /// Show `section`'s page, leaving any search.
     fn show_prefs_section(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
         self.prefs_section = section;
+        if section == Section::ChatGpt {
+            self.chatgpt.ensure_models();
+        }
         self.prefs_search.update(cx, |s, cx| s.set_value("", window, cx));
         self.prefs_page_scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
@@ -762,6 +787,11 @@ impl Workspace {
                 "pref-snow", self.settings.snow == Some(true), |s, on, _, _| s.settings.snow = on.then_some(true), cx)),
             row(Appearance, "Theme", "Shooting stars", "A twinkling starfield with occasional shooting stars.", self.appearance_switch(
                 "pref-stars", self.settings.shooting_stars == Some(true), |s, on, _, _| s.settings.shooting_stars = on.then_some(true), cx)),
+            row(Appearance, "Cursor", "Smooth cursor", "The text cursor glides to each new spot as you type or move it, instead of jumping there. In the composer, open files and every text field.", self.appearance_switch(
+                "pref-smooth-caret", self.settings.smooth_caret, |s, on, _, _| {
+                    s.settings.smooth_caret = on;
+                    gpui_component::input::set_smooth_caret(on);
+                }, cx)),
             row(Appearance, "Fonts", "Monospace-first UI", "Use your code font across the interface.", self.appearance_switch(
                 "pref-monospace-ui", self.settings.monospace_ui, |s, on, _, cx| {
                     s.settings.monospace_ui = on;
@@ -819,10 +849,69 @@ impl Workspace {
             ),
             row(
                 Chat,
+                "Power",
+                "Stay awake while a thread runs",
+                "Keeps the Mac from going to sleep on its own while an agent is working. The display can still dim and sleep, and closing the lid still puts the Mac to sleep.",
+                self.appearance_switch("pref-keep-awake", self.settings.keep_awake != Some(false), |s, on, _, cx| {
+                    s.settings.keep_awake = (!on).then_some(false);
+                    s.sync_keep_awake(cx);
+                }, cx),
+            ),
+            row(
+                Chat,
+                "Power",
+                "Keep the screen on too",
+                "While a thread runs, the display doesn't dim or sleep either, so the Mac won't lock itself then. Needs Stay awake on.",
+                Switch::new("pref-keep-screen-on")
+                    .checked(self.settings.keep_screen_on)
+                    .disabled(self.settings.keep_awake == Some(false))
+                    .on_click(cx.listener(|s, on: &bool, _, cx| {
+                        s.settings.keep_screen_on = *on;
+                        let _ = s.settings.save();
+                        s.sync_keep_awake(cx);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            ),
+            row(
+                Chat,
                 "Missions",
                 "Missions",
                 "Tiny memory games that arrive in the status bar's mail icon now and then while agents work, such as remembering a PIN until a few turns later.",
                 self.missions_switch(cx).into_any_element(),
+            ),
+        ]);
+        // A switch for each provider on the agent list. The last one on can't be turned off.
+        for provider in crate::settings::ProviderId::ALL {
+            if !self.settings.agents.iter().any(|a| crate::settings::ProviderId::of(a) == Some(provider)) {
+                continue;
+            }
+            let on = self.settings.provider_enabled(provider);
+            let last = on && !self.settings.can_disable_provider(provider);
+            rows.push(row(
+                Chat,
+                "Providers",
+                provider.name(),
+                provider_description(provider),
+                Switch::new(SharedString::from(format!("pref-provider-{}", provider.name())))
+                    .checked(on)
+                    .disabled(last)
+                    .on_click(cx.listener(move |s, on: &bool, _, cx| {
+                        if s.settings.set_provider_enabled(provider, *on) {
+                            let _ = s.settings.save();
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            ));
+        }
+        rows.extend([
+            row(
+                ChatGpt,
+                "Account",
+                "Continue with ChatGPT",
+                "Connect OpenAI by signing in with ChatGPT. You sign in and approve it in your browser; threads set to the OpenAI agent then send their messages to OpenAI on your ChatGPT plan, counting against its limits. No API key is used.",
+                self.chatgpt_primary(cx),
             ),
         ]);
         rows
@@ -919,6 +1008,15 @@ impl Workspace {
                     page = page.child(group(colors, r.group));
                 }
                 page = page.child(setting(colors, r.title, r.description, r.control));
+            }
+            if section == Section::ChatGpt {
+                page = page.child(self.chatgpt_page(cx));
+            }
+            if section == Section::Permissions {
+                page = page.child(self.permissions_page(cx));
+            }
+            if section == Section::Mcp {
+                page = page.child(self.mcp_page(cx));
             }
             if section == Section::Appearance {
                 let customised = self.settings.ui_font.is_some()

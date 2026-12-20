@@ -5,10 +5,11 @@ use crate::icons::Glyph;
 use gpui_component::{Disableable, IconName, Sizable, button::Button, scroll::ScrollableElement, tooltip::Tooltip};
 use std::{
     collections::{BTreeMap, VecDeque},
-    io::{self, Read},
+    fs::File,
+    io::{self, Read, Write},
     os::{
-        fd::OwnedFd,
-        unix::{net::UnixStream, process::CommandExt},
+        fd::{FromRawFd, OwnedFd},
+        unix::process::CommandExt,
     },
     process::{Command as Process, Stdio},
     sync::{
@@ -47,6 +48,50 @@ impl Swipe {
 /// Whether a list at `offset` (zero at its top, `-max` at its end) has anywhere to go by `delta`.
 fn can_move(offset: Pixels, max: Pixels, delta: Pixels) -> bool {
     if delta > px(0.) { offset < px(-0.5) } else { offset > px(0.5) - max }
+}
+
+/// A server's terminal output as lines to read: escapes (colours, cursor
+/// moves) dropped, a carriage return starting its line over, as a progress
+/// line does, and a backspace taking back a character, as typing echoes it.
+fn readable(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let (mut out, mut line) = (String::with_capacity(text.len()), String::new());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.next() {
+                // CSI: parameters up to a final byte.
+                Some('[') => while chars.next().is_some_and(|c| !('@'..='~').contains(&c)) {},
+                // OSC and kin: up to BEL or ESC \.
+                Some(']' | 'P' | '_' | '^') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' || (c == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
+                            break;
+                        }
+                    }
+                }
+                Some('(' | ')' | '#') => {
+                    chars.next();
+                }
+                _ => {}
+            },
+            '\n' => {
+                out.push_str(&line);
+                out.push('\n');
+                line.clear();
+            }
+            '\r' if chars.peek().is_some_and(|c| *c == '\n' || *c == '\r') => {}
+            '\r' => line.clear(),
+            '\x08' => {
+                line.pop();
+            }
+            '\t' => line.push(c),
+            c if c.is_control() => {}
+            c => line.push(c),
+        }
+    }
+    out.push_str(&line);
+    out
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -260,9 +305,16 @@ struct Run {
     /// Bytes of output taken in so far: the log is capped, so its length can't say it grew.
     written: Arc<AtomicU64>,
     stop: Option<mpsc::Sender<()>>,
+    /// Bytes for the process to read, as if typed at its terminal.
+    input: mpsc::Sender<Vec<u8>>,
 }
 
 impl Run {
+    /// Type `bytes` at the process's terminal. Whether it was running to take them.
+    fn send(&self, bytes: Vec<u8>) -> bool {
+        matches!(self.status(), Status::Running(_)) && self.input.send(bytes).is_ok()
+    }
+
     fn status(&self) -> Status {
         self.status.lock().unwrap().clone()
     }
@@ -280,6 +332,7 @@ impl Run {
 
 fn start(key: &Key, launch: Launch) -> Run {
     let (send, recv) = mpsc::channel();
+    let (input, typed) = mpsc::channel();
     let status = Arc::new(Mutex::new(Status::Starting));
     let output = Arc::new(Mutex::new(VecDeque::new()));
     let written = Arc::new(AtomicU64::new(0));
@@ -289,12 +342,13 @@ fn start(key: &Key, launch: Launch) -> Run {
         output: output.clone(),
         written: written.clone(),
         stop: Some(send),
+        input,
     };
     let dir = key.dir.clone();
     let result = std::thread::Builder::new()
         .name("project-server".into())
         .spawn(move || {
-            let result = supervise(&dir, launch, &status, output, written, recv);
+            let result = supervise(&dir, launch, &status, output, written, recv, typed);
             *status.lock().unwrap() = match result {
                 Ok(()) => Status::Stopped,
                 Err(error) => Status::Failed(error),
@@ -306,20 +360,42 @@ fn start(key: &Key, launch: Launch) -> Run {
     run
 }
 
+/// A terminal for a server to run on: its far end, which the server takes as
+/// its own, and the near end we read its output from and type into. Tools
+/// such as Vite take keys only from a terminal.
+fn open_pty() -> io::Result<(File, OwnedFd)> {
+    let (mut near, mut far) = (-1, -1);
+    let mut size = libc::winsize { ws_row: 40, ws_col: 120, ws_xpixel: 0, ws_ypixel: 0 };
+    // SAFETY: openpty fills in two descriptors we then own; no name or termios is asked for.
+    if unsafe { libc::openpty(&mut near, &mut far, std::ptr::null_mut(), std::ptr::null_mut(), &mut size) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: both descriptors were just opened and are ours alone.
+    let (near, far) = unsafe { (File::from_raw_fd(near), OwnedFd::from_raw_fd(far)) };
+    for fd in [std::os::fd::AsRawFd::as_raw_fd(&near), std::os::fd::AsRawFd::as_raw_fd(&far)] {
+        // Other processes started meanwhile mustn't hold the terminal open.
+        // SAFETY: fd is open, and setting FD_CLOEXEC touches nothing else.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    Ok((near, far))
+}
+
 fn supervise(
     dir: &Path,
     launch: Launch,
-    status: &Mutex<Status>,
+    status: &Arc<Mutex<Status>>,
     output: Arc<Mutex<VecDeque<u8>>>,
     written: Arc<AtomicU64>,
     stop: mpsc::Receiver<()>,
+    typed: mpsc::Receiver<Vec<u8>>,
 ) -> Result<(), String> {
-    let (mut reader, writer) = UnixStream::pair().map_err(|error| error.to_string())?;
-    let stderr = writer.try_clone().map_err(|error| error.to_string())?;
+    let (near, far) = open_pty().map_err(|error| error.to_string())?;
+    let mut reader = near.try_clone().map_err(|error| error.to_string())?;
     std::thread::Builder::new()
         .name("project-server-output".into())
         .spawn(move || {
             let mut buffer = [0; 4096];
+            // The terminal reads as ended (or fails) once the server and all it started have let go of it.
             while let Ok(count) = reader.read(&mut buffer) {
                 if count == 0 {
                     break;
@@ -332,16 +408,47 @@ fn supervise(
             }
         })
         .map_err(|error| error.to_string())?;
+    let typing = status.clone();
+    std::thread::Builder::new()
+        .name("project-server-input".into())
+        .spawn(move || {
+            let mut near = near;
+            loop {
+                match typed.recv_timeout(Duration::from_millis(250)) {
+                    Ok(bytes) => {
+                        if near.write_all(&bytes).is_err() {
+                            break;
+                        }
+                    }
+                    // Let go of the terminal once the run is over.
+                    Err(mpsc::RecvTimeoutError::Timeout) if typing.lock().unwrap().active() => {}
+                    Err(_) => break,
+                }
+            }
+        })
+        .map_err(|error| error.to_string())?;
+    let stdout = far.try_clone().map_err(|error| error.to_string())?;
+    let stderr = far.try_clone().map_err(|error| error.to_string())?;
     let mut command = Process::new(&launch.program);
     command
         .args(launch.args)
         .current_dir(dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(OwnedFd::from(writer)))
-        .stderr(Stdio::from(OwnedFd::from(stderr)))
-        .process_group(0)
+        .stdin(Stdio::from(far))
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr))
         .env("TERM", "dumb")
         .env("NO_COLOR", "1");
+    // SAFETY: only async-signal-safe calls between fork and exec. The server
+    // leads a session of its own, so its whole group can be signalled, with
+    // the terminal as its own: ⌃C typed there interrupts it.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     if let Some(path) = crate::agent::shell_path() {
         command.env("PATH", path);
     }
@@ -523,6 +630,41 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Send a key typed over the log's window to the server it shows, as its
+    /// terminal would. Whether the server took it.
+    fn type_into_run(&mut self, key: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let bytes = if key.modifiers.platform {
+            // ⌘V pastes; other ⌘ keys stay the app's.
+            match (key.key.as_str(), cx.read_from_clipboard().and_then(|c| c.text())) {
+                ("v", Some(text)) => chat_widgets::terminal::paste(&text, false).into_bytes(),
+                _ => return false,
+            }
+        } else if let Some(bytes) = chat_widgets::terminal::key_bytes(key, false) {
+            bytes
+        } else if let Some(text) = key.key_char.as_ref().filter(|_| !key.modifiers.control && !key.modifiers.function) {
+            text.clone().into_bytes()
+        } else {
+            return false;
+        };
+        let Some((project, which)) = self.run_log.of.as_ref().filter(|_| self.run_log.open) else { return false };
+        let Some(run) = self.project_servers.get(project).and_then(|state| state.runs.get(which)) else { return false };
+        if !run.send(bytes) {
+            return false;
+        }
+        // Show what it answers.
+        self.run_log.scroll.scroll_to_bottom();
+        cx.notify();
+        true
+    }
+
+    /// What the log's window shows of its server's output.
+    #[cfg(test)]
+    pub(super) fn run_log_text(&self) -> Option<String> {
+        let (project, key) = self.run_log.of.as_ref()?;
+        let run = self.project_servers.get(project)?.runs.get(key)?;
+        Some(readable(&run.output.lock().unwrap().iter().copied().collect::<Vec<_>>()))
+    }
+
     pub(super) fn run_log_overlay(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let log = &self.run_log;
         if !log.covers() {
@@ -541,7 +683,7 @@ impl Workspace {
             log.scroll.scroll_to_bottom();
         }
         let bytes = run.output.lock().unwrap().iter().copied().collect::<Vec<_>>();
-        let output = String::from_utf8_lossy(&bytes).replace('\r', "");
+        let output = readable(&bytes);
         let trimmed = run.written.load(Ordering::Relaxed) > LOG_LIMIT as u64;
         let text = if output.is_empty() { "No output yet.".to_owned() } else { output.clone() };
 
@@ -640,6 +782,8 @@ impl Workspace {
                 if e.keystroke.key == "escape" {
                     cx.stop_propagation();
                     s.close_run_log(window, cx);
+                } else if s.type_into_run(&e.keystroke, cx) {
+                    cx.stop_propagation();
                 }
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(|s, _, window, cx| s.close_run_log(window, cx)))
@@ -662,7 +806,21 @@ impl Workspace {
                     .shadow_xl()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(header)
-                    .child(body),
+                    .child(body)
+                    .when(matches!(status, Status::Running(_)), |w| {
+                        w.child(
+                            row()
+                                .debug_selector(|| "server-log-typing".into())
+                                .h(px(30.))
+                                .flex_shrink_0()
+                                .px_4()
+                                .gap_2()
+                                .border_t_1()
+                                .border_color(rgb(colors.border))
+                                .child(icon(IconName::SquareTerminal).size(px(12.)).text_color(rgb(colors.muted)))
+                                .child(label(colors, "Keys you type go to the process · ⌃C interrupts it · Esc closes")),
+                        )
+                    }),
             )
             .when(!log.open, |s| s.child(div().absolute().inset_0().occlude()));
         Some(deferred(scrim).with_priority(1).into_any_element())
@@ -982,7 +1140,7 @@ impl ProjectServers {
             scroll.scroll_to_bottom();
         }
         let bytes = run.output.lock().unwrap().iter().copied().collect::<Vec<_>>();
-        let output = String::from_utf8_lossy(&bytes).replace('\r', "");
+        let output = readable(&bytes);
         let recent = output.match_indices('\n').rev().nth(59).map_or(0, |(at, _)| at + 1);
         let text = if output.is_empty() { "No output yet.".into() } else { output[recent..].to_owned() };
         item.child(
@@ -1106,7 +1264,7 @@ fn no_commands(colors: Palette, cx: &mut Context<Workspace>) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{Key, Launch, ProjectServers, SWIPE_PAUSE, Status, Swipe, can_move, discover, start};
+    use super::{Key, Launch, ProjectServers, Run, SWIPE_PAUSE, Status, Swipe, can_move, discover, readable, start};
     use gpui::px;
     use std::{
         collections::BTreeMap,
@@ -1195,6 +1353,45 @@ mod tests {
                 .unwrap()
                 .success()
         );
+    }
+
+    #[test]
+    fn reads_terminal_output_as_lines() {
+        assert_eq!(readable(b"\x1b[32mready\x1b[0m in 120ms\r\n"), "ready in 120ms\n");
+        assert_eq!(readable(b"10%\r50%\r100%\r\ndone"), "100%\ndone");
+        assert_eq!(readable(b"\x1b]0;title\x07hix\x08 \x08\x08i!\r\r\n"), "hi!\n");
+        assert_eq!(readable(b"\x1b[2J\x1b[H\x1b(Bplain\ttab"), "plain\ttab");
+    }
+
+    #[test]
+    fn typed_keys_reach_the_server_on_its_terminal() {
+        let mut run = start(
+            &Key { dir: std::env::temp_dir(), name: "typing".into(), custom: true },
+            Launch {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "[ -t 0 ] && echo tty; read line; echo \"got:$line\"; sleep 30".into()],
+                description: "test".into(),
+            },
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let output = |run: &Run| readable(&run.output.lock().unwrap().iter().copied().collect::<Vec<_>>());
+        while !output(&run).contains("tty") {
+            assert!(Instant::now() < deadline, "server has no terminal: {:?}", output(&run));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(run.send(b"hello\r".to_vec()));
+        while !output(&run).contains("got:hello") {
+            assert!(Instant::now() < deadline, "server didn't read the line: {:?}", output(&run));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // ⌃C interrupts it as at a terminal.
+        assert!(run.send(vec![3]));
+        while run.status().active() {
+            assert!(Instant::now() < deadline, "⌃C didn't stop the server");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!run.send(b"late".to_vec()), "a stopped server takes no keys");
+        run.stop();
     }
 
     /// The panel is drawn again only when this changes, so it must change

@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 description = "Chat's non-UI half: agents, threads, storage, settings, git, language servers"
 
+[features]
+# The stand-in for OpenAI that the ChatGPT tests talk to, for the app's own tests to use too.
+test-support = []
+
 [dependencies]
 gpui.workspace = true
 gpui-component.workspace = true
@@ -30,6 +34,10 @@ rand.workspace = true
 hex.workspace = true
 data-encoding.workspace = true
 tokio.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+jsonwebtoken.workspace = true
+url.workspace = true
 libc = "0.2"
 signal-hook = "0.3"
 

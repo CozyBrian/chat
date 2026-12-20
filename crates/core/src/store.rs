@@ -134,7 +134,7 @@ impl Store {
         }
     }
 
-    fn open_in(dir: &Path) -> rusqlite::Result<Store> {
+    pub(crate) fn open_in(dir: &Path) -> rusqlite::Result<Store> {
         std::fs::create_dir_all(dir).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
         let path = dir.join("chat.db");
         let mut writer = connect(&path)?;
@@ -153,6 +153,9 @@ impl Store {
         for file in imported {
             let _ = std::fs::rename(&file, file.with_extension("json.old"));
         }
+        // ChatGPT history no thread goes by any more: one handed to another
+        // agent started a new session there. Nothing is running yet to miss it.
+        writer.execute("DELETE FROM chatgpt_sessions WHERE session NOT IN (SELECT session FROM threads WHERE session IS NOT NULL)", [])?;
         // Past any thread a turn still names, so a new thread doesn't take a deleted one's turns.
         let next_id = writer.query_row(
             "SELECT max(coalesce((SELECT max(id) FROM threads), 0), coalesce((SELECT max(thread) FROM turns), 0)) + 1",
@@ -167,6 +170,21 @@ impl Store {
             limits: Vec::new(),
             last_limits: Default::default(),
         })
+    }
+
+    /// Agents were renamed (old name, then new): what is kept by agent name
+    /// follows, so a thread and its usage stay with the agent they were
+    /// made with. A name some agent still goes by is left alone: its rows
+    /// are that agent's.
+    pub fn rename_agents(&self, renames: &[(String, String)], agents: &[AgentSpec]) {
+        let writer = self.writer.lock().unwrap();
+        for (old, new) in renames.iter().filter(|(old, _)| !agents.iter().any(|a| &a.name == old)) {
+            for table in ["threads", "turns", "limits"] {
+                if let Err(e) = writer.execute(&format!("UPDATE {table} SET agent = ?2 WHERE agent = ?1"), params![old, new]) {
+                    eprintln!("chat: couldn't rename an agent in {table}: {e}");
+                }
+            }
+        }
     }
 
     /// The project's saved threads, numbered from `next_id`, without their
@@ -184,7 +202,7 @@ impl Store {
         rows.into_iter()
             .map(|row| {
                 *next_id += 1;
-                let mut thread = Thread::new(*next_id, agents.iter().position(|a| a.name == row.agent).unwrap_or(default_agent));
+                let mut thread = Thread::new(*next_id, agent_of(agents, &row.agent, row.session.as_deref()).unwrap_or(default_agent));
                 thread.stored = Some(row.id);
                 thread.unloaded = true;
                 thread.title = row.title.into();
@@ -376,6 +394,12 @@ impl Store {
     /// Where the database is, for a search to open its own connection.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Where native OpenAI sessions keep what they sent and were told. The
+    /// tables are named for the sign-in, as they were first made.
+    pub fn chatgpt_history(&self) -> Arc<dyn crate::chatgpt::HistoryStore> {
+        Arc::new(ChatgptHistory(self.writer.clone()))
     }
 
     /// Every saved hand-off, oldest first.
@@ -577,6 +601,52 @@ struct BlockWrite {
     text: Option<String>,
 }
 
+/// The agent a saved thread was made with: the one of that name, or, when
+/// no agent goes by it any more, the native provider if the thread is one
+/// of its own. A thread of the native provider is told by its session id,
+/// or by a name only that provider was ever listed under, so one saved
+/// before the provider was renamed is never handed to some other agent.
+fn agent_of(agents: &[AgentSpec], name: &str, session: Option<&str>) -> Option<usize> {
+    agents.iter().position(|a| a.name == name).or_else(|| {
+        let native = session.is_some_and(|id| id.starts_with("chatgpt-")) || crate::chatgpt::FORMER_AGENT_NAMES.contains(&name);
+        agents.iter().position(AgentSpec::is_chatgpt).filter(|_| native)
+    })
+}
+
+/// A native OpenAI session's turns, in the `chatgpt_*` tables: what was sent
+/// to the model and what it answered, which is not always what the transcript
+/// shows (a message's mentions and attachments are spelled out for the model).
+struct ChatgptHistory(Arc<Mutex<Connection>>);
+
+impl crate::chatgpt::HistoryStore for ChatgptHistory {
+    fn load(&self, session: &str) -> anyhow::Result<crate::chatgpt::Saved> {
+        use rusqlite::OptionalExtension;
+        let conn = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let profile = conn.query_row("SELECT profile FROM chatgpt_sessions WHERE session = ?1", [session], |r| r.get(0)).optional()?;
+        let mut query = conn.prepare_cached("SELECT body FROM chatgpt_items WHERE session = ?1 ORDER BY seq")?;
+        let bodies = query.query_map([session], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let items = bodies.iter().map(|body| serde_json::from_str(body)).collect::<Result<_, _>>()?;
+        Ok(crate::chatgpt::Saved { profile, items })
+    }
+
+    fn append(&self, session: &str, profile: &str, from: usize, items: &[crate::chatgpt::Item]) -> anyhow::Result<()> {
+        let mut conn = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO chatgpt_sessions (session, profile) VALUES (?1, ?2) ON CONFLICT(session) DO UPDATE SET profile = excluded.profile",
+            params![session, profile],
+        )?;
+        // Whatever was past `from` is replaced, so writing a turn twice keeps it once.
+        tx.execute("DELETE FROM chatgpt_items WHERE session = ?1 AND seq >= ?2", params![session, from as i64])?;
+        for (i, item) in items.iter().enumerate() {
+            tx.prepare_cached("INSERT INTO chatgpt_items (session, seq, body) VALUES (?1, ?2, ?3)")?
+                .execute(params![session, (from + i) as i64, serde_json::to_string(item)?])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
 /// Write a save's plan, all of it or none. Threads of these projects that
 /// aren't in it any more go, with their blocks.
 pub fn write(conn: &Mutex<Connection>, plan: &Plan) -> rusqlite::Result<()> {
@@ -594,6 +664,8 @@ pub fn write(conn: &Mutex<Connection>, plan: &Plan) -> rusqlite::Result<()> {
         };
         for id in stored.into_iter().filter(|id| !keep.contains(id)) {
             tx.execute("DELETE FROM block_text WHERE rowid BETWEEN ?1 AND ?2", [text_row(id, 0), text_row(id + 1, 0) - 1])?;
+            // What a ChatGPT thread sent goes with it; its items follow their session.
+            tx.execute("DELETE FROM chatgpt_sessions WHERE session = (SELECT session FROM threads WHERE id = ?1)", [id])?;
             tx.execute("DELETE FROM threads WHERE id = ?1", [id])?;
         }
         for t in &project.threads {
@@ -863,6 +935,137 @@ mod tests {
         assert_eq!(t.queued.len(), 1);
         assert_eq!(t.queued[0].from, Sender::Thread { id: 1, title: "Parent".into() });
         assert_eq!(t.queued[0].shown.as_ref(), "and this");
+    }
+
+    #[test]
+    fn chatgpt_history_survives_a_restart_and_goes_with_its_thread() {
+        use crate::chatgpt::{Item, Saved};
+        let dir = temp("chatgpt-history");
+        let agents = AgentSpec::defaults();
+        let mut store = Store::open_in(&dir).unwrap();
+        let chatgpt = agents.iter().position(AgentSpec::is_chatgpt).unwrap();
+        let mut project = Project::chats();
+        for (id, session) in [(1, "chatgpt-one"), (2, "chatgpt-two")] {
+            let mut thread = Thread::new(id, chatgpt);
+            thread.blocks.push(Block::User(Message::now("remember marigold")));
+            thread.session_id = Some(session.into());
+            project.threads.push(thread);
+        }
+        let mut projects = [project];
+        save(&mut store, &mut projects, &agents);
+
+        let history = store.chatgpt_history();
+        assert_eq!(history.load("chatgpt-one").unwrap(), Saved::default());
+        let turn = [Item::user("Remember the word marigold"), Item::assistant("Noted.")];
+        history.append("chatgpt-one", "account-a", 0, &turn).unwrap();
+        history.append("chatgpt-one", "account-a", 2, &[Item::user("What word?")]).unwrap();
+        // Written twice, a turn is kept once.
+        history.append("chatgpt-one", "account-a", 2, &[Item::user("What word?"), Item::assistant("Marigold.")]).unwrap();
+        history.append("chatgpt-two", "account-b", 0, &[Item::user("Another thread")]).unwrap();
+        // One no thread goes by, as after a thread was handed to another agent.
+        history.append("chatgpt-orphan", "account-a", 0, &[Item::user("Left behind")]).unwrap();
+        let whole = Saved {
+            profile: Some("account-a".into()),
+            items: vec![turn[0].clone(), turn[1].clone(), Item::user("What word?"), Item::assistant("Marigold.")],
+        };
+        assert_eq!(history.load("chatgpt-one").unwrap(), whole);
+
+        // After a restart it is all there, in order, under the account it was sent with.
+        let mut store = Store::open_in(&dir).unwrap();
+        let history = store.chatgpt_history();
+        assert_eq!(history.load("chatgpt-one").unwrap(), whole);
+        assert_eq!(history.load("chatgpt-two").unwrap().profile.as_deref(), Some("account-b"));
+        assert_eq!(history.load("chatgpt-orphan").unwrap(), Saved::default(), "history no thread goes by is cleared at launch");
+        // The account a thread moved to is recorded with its next turn.
+        history.append("chatgpt-two", "account-a", 1, &[Item::assistant("Hello.")]).unwrap();
+        assert_eq!(history.load("chatgpt-two").unwrap().profile.as_deref(), Some("account-a"));
+        // What a run with tools keeps reads back as it was written, beside the plain messages: the
+        // model's own items, a call's result, and the note that a change was begun.
+        let call = serde_json::json!({"type": "function_call", "call_id": "c1", "namespace": "workspace", "name": "edit_file", "arguments": "{}"});
+        let worked = [Item::Output(call), Item::Intent { call_id: "c1".into() }, Item::result("c1", "{\"status\":\"ok\"}")];
+        history.append("chatgpt-two", "account-a", 2, &worked).unwrap();
+        let kept = history.load("chatgpt-two").unwrap().items;
+        assert_eq!((kept.len(), &kept[2..]), (5, &worked[..]));
+        assert_eq!(kept[2].call().map(|call| call.name).as_deref(), Some("edit_file"));
+
+        // Deleting a thread deletes what it sent; the other thread's stays.
+        let mut next = 0;
+        let mut project = Project::chats();
+        project.threads = store.load(&project, &agents, 0, &mut next);
+        project.threads.retain(|t| t.session_id.as_deref() != Some("chatgpt-one"));
+        let mut projects = [project];
+        save(&mut store, &mut projects, &agents);
+        assert_eq!(history.load("chatgpt-one").unwrap(), Saved::default());
+        assert_eq!(history.load("chatgpt-two").unwrap().items.len(), 5, "the other thread keeps its messages and what its tools did");
+        // And that thread's own going takes its calls and results with it.
+        projects[0].threads.clear();
+        save(&mut store, &mut projects, &agents);
+        assert_eq!(history.load("chatgpt-two").unwrap(), Saved::default());
+        // No token ever reaches this database: it has nowhere to put one.
+        let columns: Vec<String> = {
+            let conn = store.writer();
+            let conn = conn.lock().unwrap();
+            let mut q = conn.prepare("SELECT name FROM pragma_table_info('chatgpt_sessions') UNION ALL SELECT name FROM pragma_table_info('chatgpt_items')").unwrap();
+            q.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+        };
+        assert_eq!(columns, ["session", "profile", "session", "seq", "body"]);
+    }
+
+    #[test]
+    fn threads_saved_before_the_provider_was_renamed_stay_with_it() {
+        let dir = temp("renamed-agent");
+        // As an earlier build had it: the native provider called ChatGPT, and an ACP agent beside it.
+        let before = vec![AgentSpec::defaults().remove(0), AgentSpec::chatgpt("ChatGPT")];
+        let mut store = Store::open_in(&dir).unwrap();
+        let mut project = Project::chats();
+        for (id, agent, session, title) in [(1, 1, Some("chatgpt-abc"), "Signed-in work"), (2, 1, None, "Never sent"), (3, 0, Some("claude-1"), "Claude's")] {
+            let mut thread = Thread::new(id, agent);
+            thread.title = title.into();
+            thread.blocks.push(Block::User(Message::now("hi")));
+            thread.session_id = session.map(str::to_string);
+            thread.picks = vec![("mode".into(), "code".into()), ("model".into(), "gpt-x".into())];
+            thread.state = ThreadState::Done;
+            thread.stored = Some(store.reserve_id());
+            project.threads.push(thread);
+        }
+        let mut projects = [project];
+        write(&store.writer(), &store.plan(&mut projects, &before)).unwrap();
+
+        // The next launch: the same agents in the same places, the provider now called OpenAI.
+        let after = vec![before[0].clone(), AgentSpec::chatgpt("OpenAI")];
+        let loaded = |store: &Store| {
+            let mut next = 10;
+            let mut threads = store.load(&projects[0], &after, 0, &mut next);
+            threads.sort_by_key(|t| t.stored);
+            threads.iter().map(|t| (t.title.to_string(), t.agent)).collect::<Vec<_>>()
+        };
+        let store = Store::open_in(&dir).unwrap();
+        let expected = [("Signed-in work".to_string(), 1), ("Never sent".to_string(), 1), ("Claude's".to_string(), 0)];
+        // Even before anything is rewritten, a thread is found by what it is, not handed to the default agent.
+        assert_eq!(loaded(&store), expected);
+        let names = |store: &Store| -> Vec<String> {
+            let conn = store.writer();
+            let conn = conn.lock().unwrap();
+            let mut q = conn.prepare("SELECT agent FROM threads ORDER BY id").unwrap();
+            q.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+        };
+        assert_eq!(names(&store), ["ChatGPT", "ChatGPT", "Claude Code"]);
+        store.rename_agents(&[("ChatGPT".into(), "OpenAI".into())], &after);
+        assert_eq!(names(&store), ["OpenAI", "OpenAI", "Claude Code"]);
+        assert_eq!(loaded(&store), expected);
+        // What a thread picked is kept as it was: its session reads the old mode's name when it opens.
+        let mut next = 20;
+        let kept = store.load(&projects[0], &after, 0, &mut next);
+        assert!(kept.iter().all(|t| t.picks.contains(&("model".to_string(), "gpt-x".to_string()))));
+        // A name an agent still goes by is that agent's: its threads aren't moved.
+        store.rename_agents(&[("Claude Code".into(), "OpenAI".into())], &after);
+        assert_eq!(names(&store), ["OpenAI", "OpenAI", "Claude Code"]);
+        // An ACP agent merely called ChatGPT keeps the threads saved under that name.
+        let named = vec![AgentSpec { name: "ChatGPT".into(), command: "my-agent".into(), args: Vec::new(), backend: Default::default() }, AgentSpec::chatgpt("OpenAI")];
+        assert_eq!(agent_of(&named, "ChatGPT", Some("acp-session")), Some(0));
+        assert_eq!(agent_of(&named, "ChatGPT (your plan)", None), Some(1));
+        assert_eq!(agent_of(&named, "Gone", Some("chatgpt-xyz")), Some(1));
+        assert_eq!(agent_of(&named, "Gone", Some("other")), None);
     }
 
     #[test]

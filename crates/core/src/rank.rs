@@ -33,6 +33,16 @@ pub fn rank(agent: &AgentSpec, mode: &str) -> Option<Rank> {
             "full-access" => Some(Rank::FullAccess),
             _ => None,
         }
+    } else if agent.is_chatgpt() {
+        // Chat's own provider. Build edits and runs commands without asking,
+        // inside the person's permission rules, which no mode sets aside.
+        // Plan changes nothing. A thread saved under an earlier build's
+        // names ranks as what it reopens as.
+        match mode {
+            "build" | "code" => Some(Rank::Auto),
+            "plan" | "explore" | "chat" => Some(Rank::ApprovalRequired),
+            _ => None,
+        }
     } else {
         None
     }
@@ -45,6 +55,8 @@ pub fn known_modes(agent: &AgentSpec) -> Vec<String> {
         &["default", "acceptEdits", "plan", "bypassPermissions"]
     } else if agent.uses_codex_adapter() {
         &["read-only", "auto", "full-access"]
+    } else if agent.is_chatgpt() {
+        &["build", "plan"]
     } else {
         &[]
     };
@@ -54,7 +66,7 @@ pub fn known_modes(agent: &AgentSpec) -> Vec<String> {
 /// Plan mode: it may look but not change. A plan-mode caller can't make a
 /// thread that may change things, whatever its rank.
 pub fn is_plan(agent: &AgentSpec, mode: &str) -> bool {
-    agent.uses_claude_adapter() && mode == "plan"
+    (agent.uses_claude_adapter() && mode == "plan") || (agent.is_chatgpt() && matches!(mode, "plan" | "explore" | "chat"))
 }
 
 fn denied(mode: &str, caller: &str) -> String {
@@ -122,13 +134,13 @@ mod tests {
     use crate::agent::AgentSpec;
 
     fn claude() -> AgentSpec {
-        AgentSpec { name: "Claude Code".into(), command: "npx".into(), args: vec!["-y".into(), "@agentclientprotocol/claude-agent-acp".into()] }
+        AgentSpec { name: "Claude Code".into(), command: "npx".into(), args: vec!["-y".into(), "@agentclientprotocol/claude-agent-acp".into()], backend: Default::default() }
     }
     fn codex() -> AgentSpec {
-        AgentSpec { name: "Codex".into(), command: "npx".into(), args: vec!["-y".into(), "@agentclientprotocol/codex-acp".into()] }
+        AgentSpec { name: "Codex".into(), command: "npx".into(), args: vec!["-y".into(), "@agentclientprotocol/codex-acp".into()], backend: Default::default() }
     }
     fn custom() -> AgentSpec {
-        AgentSpec { name: "Mine".into(), command: "my-agent".into(), args: Vec::new() }
+        AgentSpec { name: "Mine".into(), command: "my-agent".into(), args: Vec::new(), backend: Default::default() }
     }
     fn modes(list: &[&str]) -> Vec<String> {
         list.iter().map(|m| m.to_string()).collect()
@@ -190,6 +202,30 @@ mod tests {
         assert!(is_plan(&claude(), "plan") && !is_plan(&claude(), "default"));
         assert!(child_mode((&claude(), "plan"), &claude(), &all, Some("default")).is_err());
         assert_eq!(child_mode((&claude(), "plan"), &claude(), &all, None), Ok("plan".into()));
+    }
+
+    #[test]
+    fn chats_own_provider_ranks_build_as_auto_and_plan_as_looking_only() {
+        let openai = AgentSpec::chatgpt("OpenAI");
+        assert_eq!((rank(&openai, "build"), rank(&openai, "plan")), (Some(Rank::Auto), Some(Rank::ApprovalRequired)));
+        assert_eq!(known_modes(&openai), ["build", "plan"]);
+        assert!(is_plan(&openai, "plan") && !is_plan(&openai, "build"));
+        // What earlier builds called its modes ranks as what a saved thread reopens as.
+        assert_eq!((rank(&openai, "code"), rank(&openai, "explore"), rank(&openai, "chat")), (Some(Rank::Auto), Some(Rank::ApprovalRequired), Some(Rank::ApprovalRequired)));
+        let both = modes(&["build", "plan"]);
+        // A caller that must ask before it edits can start a thread that plans, never one that builds.
+        assert_eq!(child_mode((&claude(), "default"), &openai, &both, None), Ok("plan".into()));
+        assert!(child_mode((&claude(), "default"), &openai, &both, Some("build")).is_err());
+        assert!(child_mode((&claude(), "acceptEdits"), &openai, &both, Some("build")).is_err());
+        assert_eq!(child_mode((&claude(), "bypassPermissions"), &openai, &both, None), Ok("build".into()));
+        assert_eq!(child_mode((&codex(), "auto"), &openai, &both, Some("build")), Ok("build".into()));
+        // A planning thread starts only threads that plan, on any agent; a building one may do either.
+        assert_eq!(child_mode((&openai, "plan"), &openai, &both, None), Ok("plan".into()));
+        assert!(child_mode((&openai, "plan"), &openai, &both, Some("build")).is_err());
+        assert!(child_mode((&openai, "plan"), &claude(), &modes(&["default", "acceptEdits", "plan", "bypassPermissions"]), Some("default")).is_err());
+        assert_eq!(child_mode((&openai, "build"), &openai, &both, Some("plan")), Ok("plan".into()));
+        assert_eq!(child_mode((&openai, "build"), &codex(), &modes(&["read-only", "auto", "full-access"]), None), Ok("auto".into()));
+        assert!(may_touch((&openai, "build"), (&openai, "plan")) && !may_touch((&openai, "plan"), (&openai, "build")));
     }
 
     #[test]

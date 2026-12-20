@@ -888,6 +888,8 @@ pub(super) struct PrepaintState {
     scroll_size: Size<Pixels>,
     cursor_bounds: Option<Bounds<Pixels>>,
     cursor_scroll_offset: Point<Pixels>,
+    /// (chat) How far the painted caret is from where it belongs, while it glides.
+    caret_glide: Point<Pixels>,
     /// row index (zero based), no wrap, same line as the cursor.
     current_row: Option<usize>,
     selection_path: Option<Path<Pixels>>,
@@ -1256,6 +1258,21 @@ impl Element for TextElement {
             self.layout_cursor(&last_layout, &mut bounds, window, cx);
         last_layout.cursor_bounds = cursor_bounds;
 
+        // (chat) Smooth caret. It glides where the text is, scroll aside, so
+        // scrolling or the input moving in the window takes it along at once;
+        // only the painted caret glides, not what the IME or ghost text use.
+        let focused = self.state.read(cx).focus_handle.is_focused(window);
+        let caret_glide = self.state.update(cx, |state, _| match cursor_bounds {
+            Some(caret) if focused => {
+                let to = caret.origin - input_bounds.origin - point(cursor_scroll_offset.x, px(0.));
+                state.caret_glide.at(to, window) - to
+            }
+            _ => {
+                state.caret_glide.reset();
+                Point::default()
+            }
+        });
+
         let search_match_paths = self.layout_search_matches(&last_layout, &mut bounds, cx);
         let selection_path = self.layout_selections(&last_layout, &mut bounds, cx);
         let hover_highlight_path = self.layout_hover_highlight(&last_layout, &mut bounds, cx);
@@ -1322,6 +1339,7 @@ impl Element for TextElement {
             line_numbers,
             cursor_bounds,
             cursor_scroll_offset,
+            caret_glide,
             current_row,
             selection_path,
             search_match_paths,
@@ -1507,7 +1525,8 @@ impl Element for TextElement {
 
         // Paint blinking cursor
         if focused && show_cursor {
-            if let Some(cursor_bounds) = prepaint.cursor_bounds_with_scroll() {
+            if let Some(mut cursor_bounds) = prepaint.cursor_bounds_with_scroll() {
+                cursor_bounds.origin = cursor_bounds.origin + prepaint.caret_glide;
                 window.paint_quad(fill(cursor_bounds, cx.theme().caret));
             }
         }

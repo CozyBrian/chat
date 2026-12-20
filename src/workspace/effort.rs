@@ -11,7 +11,38 @@ const TRACK: f32 = 20.;
 /// Where the first and last stops sit, in from the track's ends.
 const INSET: f32 = TRACK / 2.;
 
+/// A move of the slider from the keyboard.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Step {
+    By(isize),
+    First,
+    Last,
+}
+
 impl Workspace {
+    /// Open the slider, or close it: ⌘⇧E, for the thread on show when its
+    /// agent offers an effort to pick.
+    pub(super) fn toggle_effort(&mut self, cx: &mut Context<Self>) {
+        if self.effort_open {
+            self.close_effort(cx);
+        } else if self.setting(Role::Effort).is_some_and(|s| s.choices.len() > 1) {
+            self.open_effort(cx);
+        }
+    }
+    /// Move the slider from the keyboard: a stop at a time, or to an end.
+    pub(super) fn step_effort(&mut self, step: Step, cx: &mut Context<Self>) {
+        let Some(setting) = self.setting(Role::Effort).cloned() else { return };
+        let last = setting.choices.len().saturating_sub(1);
+        let at = setting.choices.iter().position(|c| c.id == setting.current).unwrap_or(0);
+        let to = match step {
+            Step::By(by) => (at as isize + by).clamp(0, last as isize) as usize,
+            Step::First => 0,
+            Step::Last => last,
+        };
+        if to != at {
+            self.set_setting(setting.id.clone(), setting.choices[to].id.clone(), cx);
+        }
+    }
     /// The stop under the pointer, from where the track was last painted.
     fn effort_step(&self, x: Pixels, steps: usize) -> usize {
         let track = self.effort_track.get();
@@ -19,24 +50,45 @@ impl Workspace {
         let share = ((x - track.left() - px(INSET)) / span).clamp(0., 1.);
         (share * (steps - 1) as f32).round() as usize
     }
-    /// Move to the stop under `x`, if it isn't already there.
+    /// Hold the thumb at the stop under `x`. Nothing is sent until it is let go.
     fn slide_effort(&mut self, x: Pixels, cx: &mut Context<Self>) {
-        let Some(setting) = self.setting(Role::Effort).cloned() else {
+        let Some(setting) = self.setting(Role::Effort) else {
             return;
         };
         if setting.choices.len() < 2 {
             return;
         }
-        let step = self.effort_step(x, setting.choices.len());
-        let choice = &setting.choices[step];
-        if choice.id != setting.current {
-            self.set_setting(setting.id.clone(), choice.id.clone(), cx);
+        let choice = setting.choices[self.effort_step(x, setting.choices.len())].id.clone();
+        if self.effort_drag.as_ref() != Some(&choice) {
+            self.effort_drag = Some(choice);
+            cx.notify();
         }
+    }
+    /// Let go of the thumb: the stop it is on is the pick.
+    fn drop_effort(&mut self, cx: &mut Context<Self>) {
+        let Some(choice) = self.effort_drag.take() else { return };
+        if let Some(setting) = self.setting(Role::Effort)
+            && setting.current != choice
+            && setting.choices.iter().any(|c| c.id == choice)
+        {
+            let id = setting.id.clone();
+            self.set_setting(id, choice, cx);
+        }
+        cx.notify();
+    }
+    /// Open the slider where its button is now.
+    pub(super) fn open_effort(&mut self, cx: &mut Context<Self>) {
+        self.effort_open = true;
+        self.effort_drag = None;
+        self.effort_at.set(None);
+        cx.notify();
     }
     pub(super) fn close_effort(&mut self, cx: &mut Context<Self>) {
         if self.effort_open {
+            // A thumb let go of outside the popover is still put down where it was.
+            self.drop_effort(cx);
             self.effort_open = false;
-            self.effort_dragging = false;
+            self.effort_at.set(None);
             cx.notify();
         }
     }
@@ -46,7 +98,10 @@ impl Workspace {
         let thread = self.current_thread()?;
         let setting = self.setting(Role::Effort)?;
         let steps = setting.choices.len().max(1);
-        let at = setting.choices.iter().position(|c| c.id == setting.current).unwrap_or(0);
+        // The stop under a held thumb, else the pick.
+        let shown = self.effort_drag.as_ref().and_then(|id| setting.choices.iter().find(|c| &c.id == id));
+        let at = setting.choices.iter().position(|c| shown.map_or(c.id == setting.current, |shown| c.id == shown.id)).unwrap_or(0);
+        let shown_name = shown.map_or_else(|| setting.current_name().to_string(), |c| c.name.clone());
         let model = self.setting(Role::Model).map(|m| m.current_name().to_string());
         // What the agent started the session on, to go back to.
         let default = thread.defaults.iter().find(|(id, _)| *id == setting.id).map(|(_, v)| v.clone());
@@ -59,6 +114,7 @@ impl Workspace {
         let center = px(INSET) + (width - px(INSET * 2.)).max(px(0.)) * share;
         let mut rail = div()
             .id("effort-track")
+            .debug_selector(|| "effort-track".into())
             .relative()
             .w_full()
             .h(px(TRACK))
@@ -119,16 +175,16 @@ impl Workspace {
                     .shadow_sm(),
             )
             .on_mouse_down(MouseButton::Left, cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                s.effort_dragging = true;
+                s.effort_drag = s.setting(Role::Effort).map(|setting| setting.current.clone());
                 s.slide_effort(e.position.x, cx);
             }))
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
-                if s.effort_dragging && e.pressed_button == Some(MouseButton::Left) {
+                if s.effort_drag.is_some() && e.pressed_button == Some(MouseButton::Left) {
                     s.slide_effort(e.position.x, cx);
                 }
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|s, _, _, _| s.effort_dragging = false))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|s, _, _, _| s.effort_dragging = false));
+            .on_mouse_up(MouseButton::Left, cx.listener(|s, _, _, cx| s.drop_effort(cx)))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|s, _, _, cx| s.drop_effort(cx)));
 
         let reset = {
             let (id, default) = (setting.id.clone(), default.clone());
@@ -167,16 +223,15 @@ impl Workspace {
                     s.close_effort(cx);
                     let weak = cx.weak_entity();
                     let build: crate::menu::Builder = Rc::new(move |cx: &App| {
-                        weak.upgrade()
-                            .and_then(|w| w.read(cx).setting(Role::Model).map(|m| composer_view::choices(m, weak.clone(), false)))
-                            .unwrap_or_default()
+                        weak.upgrade().map(|w| w.read(cx).model_menu(weak.clone())).unwrap_or_default()
                     });
-                    s.open_popover("model", Point::default(), Corner::BottomRight, 300., None, build, window, cx);
+                    s.open_popover("model", Point::default(), Corner::BottomLeft, 320., Some("Filter models…"), build, window, cx);
                 }))
         });
         Some(
             col()
                 .id("effort-popover")
+                .debug_selector(|| "effort-popover".into())
                 .occlude()
                 .w(px(232.))
                 .px_2()
@@ -208,7 +263,7 @@ impl Workspace {
                                         .text_size(px(crate::theme::scaled_ui(13.)))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(colors.blue))
-                                        .child(setting.current_name().to_string()),
+                                        .child(shown_name),
                                 )
                                 .children(model_line),
                         )

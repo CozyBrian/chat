@@ -41,7 +41,13 @@ rand = "0.9"
 hex = "0.4"
 data-encoding = "2"
 qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "io-util", "macros", "fs"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "io-util", "macros", "fs", "net", "process"] }
+# The native ChatGPT provider: HTTPS to OpenAI, ID-token checks, URL building.
+# TLS runs on ring, which iroh already builds, rather than a second provider.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "system-proxy", "json", "form"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
+url = "2"
 wry = { package = "lb-wry", version = "0.53.3" }
 security-framework = "3"
 block = "0.1"
@@ -90,6 +96,7 @@ sha2.workspace = true
 hex.workspace = true
 qrcode.workspace = true
 wry.workspace = true
+libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libloading = { version = "0.8", optional = true }
@@ -106,6 +113,8 @@ objc2-web-kit.workspace = true
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 chat-widgets = { workspace = true, features = ["test-support"] }
+chat-core = { workspace = true, features = ["test-support"] }
+tokio.workspace = true
 
 [profile.dev]
 debug = 0

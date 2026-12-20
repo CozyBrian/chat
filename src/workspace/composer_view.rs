@@ -4,6 +4,7 @@ use super::ui::*;
 use super::*;
 use super::chat::{CHAT_DROP, COLUMN};
 use crate::{icons::Glyph, menu::{Entry, Item}};
+use crate::settings::KnownModels;
 use gpui_component::{IconName, tooltip::Tooltip};
 
 /// Chips for dropped or pasted paths, a space after each. A path `keep` copies
@@ -61,9 +62,10 @@ pub(super) fn replace_file_mentions(draft: &super::composer::Draft, mode: Mentio
 }
 
 /// A compact button in the composer toolbar.
-fn option(colors: Palette, id: &'static str, open: bool) -> Stateful<Div> {
+pub(super) fn option(colors: Palette, id: &'static str, open: bool) -> Stateful<Div> {
     row()
         .id(id)
+        .debug_selector(move || id.into())
         .h(px(24.))
         .px(px(7.))
         .gap(px(5.))
@@ -94,6 +96,106 @@ pub(super) fn choices(setting: &Setting, weak: WeakEntity<Workspace>, describe: 
 }
 
 impl Workspace {
+    /// An agent's models: live from a thread of it, else as it last offered
+    /// them, else, for OpenAI, the signed-in account's catalog.
+    fn agent_models(&self, agent: usize) -> Option<KnownModels> {
+        let of = |t: &Thread| {
+            t.settings.iter().find(|s| s.role == Role::Model).map(|m| KnownModels {
+                setting: m.id.clone(),
+                models: m.choices.iter().map(|c| (c.id.clone(), c.name.clone())).collect(),
+            })
+        };
+        let spec = self.settings.agents.get(agent)?;
+        let catalog = || {
+            let profile = self.chatgpt.active_profile().filter(|p| p.usable())?;
+            let models = self.chatgpt.cached_models(&profile.id)?;
+            Some(KnownModels { setting: "model".into(), models: models.iter().map(|m| (m.slug.clone(), m.name.clone())).collect() })
+        };
+        self.current_thread()
+            .filter(|t| t.agent == agent)
+            .and_then(of)
+            .or_else(|| self.projects.iter().flat_map(|p| &p.threads).filter(|t| t.agent == agent).find_map(of))
+            .or_else(|| self.settings.known_models.get(&spec.name).cloned())
+            .or_else(|| spec.is_chatgpt().then(catalog).flatten())
+            .filter(|known| !known.models.is_empty())
+    }
+
+    /// The model picker: favorites first, then each provider that is on (and
+    /// the thread's own, on or not) with its models. Picking another
+    /// provider's model moves the thread to it; one that has started is
+    /// handed off, as the agent picker used to.
+    pub(super) fn model_menu(&self, weak: WeakEntity<Workspace>) -> Vec<Entry> {
+        let Some(thread) = self.current_thread() else { return Vec::new() };
+        let (current, busy, started) = (thread.agent, thread.is_active(), !thread.blocks.is_empty());
+        let picked = thread.settings.iter().find(|s| s.role == Role::Model).map(|s| s.current.clone());
+        let groups: Vec<(usize, Option<KnownModels>)> = (0..self.settings.agents.len())
+            .filter(|&i| i == current || self.settings.agent_enabled(&self.settings.agents[i]))
+            .map(|i| (i, self.agent_models(i)))
+            .collect();
+        let item = |agent: usize, setting: &str, id: &str, name: &str| {
+            let spec = &self.settings.agents[agent];
+            let favorite = self.settings.is_agent_model_favorite(spec, id);
+            let label = name.strip_suffix(" (default)").unwrap_or(name).to_owned();
+            let pick = (weak.clone(), Some((setting.to_owned(), id.to_owned())));
+            let star = (weak.clone(), id.to_owned());
+            Item::new(label)
+                .checked(agent == current && picked.as_deref() == Some(id))
+                .disabled(busy && agent != current)
+                .accessory(Glyph::Star, Glyph::StarFilled, favorite, if favorite { "Remove from favorites" } else { "Add to favorites" }, move |_, cx| {
+                    let _ = star.0.update(cx, |s, cx| {
+                        let spec = s.settings.agents[agent].clone();
+                        s.settings.toggle_agent_model_favorite(&spec, &star.1);
+                        let _ = s.settings.save();
+                        cx.notify();
+                    });
+                })
+                .on_click(move |_, cx| {
+                    let _ = pick.0.update(cx, |s, cx| s.pick_model(agent, pick.1.clone(), cx));
+                })
+        };
+        let mut entries = Vec::new();
+        let favorites: Vec<Entry> = groups
+            .iter()
+            .filter_map(|(agent, known)| Some((*agent, known.as_ref()?)))
+            .flat_map(|(agent, known)| {
+                let spec = &self.settings.agents[agent];
+                known
+                    .models
+                    .iter()
+                    .filter(|(id, _)| self.settings.is_agent_model_favorite(spec, id))
+                    .map(move |(id, name)| Entry::Item(item(agent, &known.setting, id, name).icon(super::chrome::agent_glyph(Some(spec)))))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        if !favorites.is_empty() {
+            entries.push(Entry::Label("Favorites".into()));
+            entries.extend(favorites);
+        }
+        for (agent, known) in &groups {
+            let spec = &self.settings.agents[*agent];
+            // A started thread moving to another provider goes on in a new session there.
+            let label = if started && *agent != current { format!("{} · hands off", spec.name) } else { spec.name.clone() };
+            entries.push(Entry::Label(label.into()));
+            match known {
+                Some(known) => entries.extend(known.models.iter().map(|(id, name)| Entry::Item(item(*agent, &known.setting, id, name)))),
+                // Never connected: its models are listed once it has been, and until then it starts on its own default.
+                None => {
+                    let (weak, agent) = (weak.clone(), *agent);
+                    entries.push(Entry::Item(
+                        Item::new(format!("{} default", spec.name))
+                            .description("Its models are listed here once it has connected.")
+                            .checked(agent == current && picked.is_none())
+                            .disabled(busy && agent != current)
+                            .on_click(move |_, cx| {
+                                let _ = weak.update(cx, |s, cx| s.pick_model(agent, None, cx));
+                            }),
+                    ));
+                }
+            }
+        }
+        entries
+    }
+
     fn pick_attachments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(thread) = self.current_thread() else { return };
         let id = thread.id;
@@ -207,52 +309,25 @@ impl Workspace {
         )
     }
 
+    /// Whether `thread` belongs to a project opened as a folder, which is
+    /// where Chat's own provider has files to work with.
+    pub(super) fn in_project(&self, thread: &Thread) -> bool {
+        self.projects.iter().find(|p| p.threads.iter().any(|t| t.id == thread.id)).is_some_and(|p| p.path.is_some())
+    }
+
     pub(super) fn composer_view(&self, colors: Palette, thread: &Thread, window: &Window, cx: &mut Context<Self>) -> Div {
         let input = self.composer.read(cx);
         let empty = input.value().trim().is_empty();
         let focused = input.is_focused(window);
         let busy = thread.state.busy();
-        let has_model = thread.settings.iter().any(|s| s.role == Role::Model);
         let agent_name = self.agent_name(thread).to_string();
-        let agent_open = self.popover_open("agent");
-        // The composer sits low in the window, so its menus open upward.
-        let agent = self.popover_trigger(
-            "agent",
-            option(colors, "agent-button", agent_open)
-                .child(icon(self.agent_glyph(thread.agent)).size(px(13.)))
-                .when(!has_model, |s| s.child(div().max_w(px(100.)).truncate().child(agent_name.clone())))
-                .when(!agent_open, |s| s.tooltip(move |w, cx| Tooltip::new(format!("Agent · {agent_name}")).build(w, cx))),
-            Corner::BottomRight,
-            260.,
-            None,
-            |s, weak, _| {
-                // Switching a started thread hands it off with a digest of the
-                // conversation; not mid-turn, while the old agent still works.
-                let started = s.current_thread().is_some_and(|t| !t.blocks.is_empty());
-                let busy = s.current_thread().is_some_and(|t| t.is_active());
-                let current = s.current_thread().map(|t| t.agent);
-                let label = match (started, busy) {
-                    (true, true) => "Agent · hand off once this turn ends",
-                    (true, false) => "Hand off to",
-                    _ => "Agent",
-                };
-                let mut entries = vec![Entry::Label(label.into())];
-                for (i, spec) in s.settings.agents.iter().enumerate() {
-                    let weak = weak.clone();
-                    entries.push(Entry::Item(
-                        Item::new(spec.name.clone())
-                            .icon(super::chrome::agent_glyph(Some(spec)))
-                            .checked(current == Some(i))
-                            .disabled(busy && current != Some(i))
-                            .on_click(move |_, cx| {
-                                let _ = weak.update(cx, |s, cx| s.set_agent(i, cx));
-                            }),
-                    ));
-                }
-                entries
-            },
-            cx,
-        );
+        // Chat's own provider: its threads can be outside a project, with nothing to read files from.
+        let native = self.settings.agents.get(thread.agent).is_some_and(|a| a.is_chatgpt());
+        // How much room the controls have, from the last frame. They keep to one line whenever
+        // they can, the model's name truncating first, and wrap only in a composer too narrow
+        // for them at their smallest.
+        let width = self.composer_bounds.get().size.width;
+        let one_line = width <= px(0.) || width >= px(340.);
         // Whatever the agent lets a session change shows up here, and applies mid-thread.
         let mode = thread.settings.iter().find(|s| s.role == Role::Mode).map(|setting| {
             let open = self.popover_open("mode");
@@ -260,9 +335,15 @@ impl Workspace {
                 "mode",
                 option(colors, "mode-button", open)
                     .max_w(px(156.))
+                    .min_w(px(40.))
                     .child(icon(Glyph::ShieldCheck).size(px(13.)))
                     .child(div().truncate().child(setting.current_name().to_string()))
-                    .when(!open, |s| s.tooltip(|w, cx| Tooltip::new("How much the agent may do before asking").build(w, cx))),
+                    .when(!open, |s| {
+                        s.tooltip(move |w, cx| {
+                            Tooltip::new(if native { "Build works under your permission rules · Plan explores and plans without editing the project" } else { "How much the agent may do before asking" })
+                                .build(w, cx)
+                        })
+                    }),
                 Corner::BottomLeft,
                 300.,
                 None,
@@ -270,26 +351,37 @@ impl Workspace {
                 cx,
             )
         });
-        // Agent, model and effort share one pill. The model name does most of the labeling.
-        let model = thread.settings.iter().find(|s| s.role == Role::Model).map(|setting| {
-            let name = setting.current_name().trim();
-            let label = name.strip_suffix(" (default)").unwrap_or(name).to_owned();
-            let tip = format!("Model · {name}");
+        // The provider's mark and its model share one pill with the effort. The model picker
+        // lists every provider's models, so switching model can switch provider too.
+        let model = {
+            let setting = thread.settings.iter().find(|s| s.role == Role::Model);
+            let (label, tip) = match setting {
+                Some(setting) => {
+                    let name = setting.current_name().trim();
+                    (name.strip_suffix(" (default)").unwrap_or(name).to_owned(), format!("{agent_name} · {name}"))
+                }
+                None => (agent_name.clone(), format!("{agent_name} · Model")),
+            };
             let open = self.popover_open("model");
             self.popover_trigger(
                 "model",
                 option(colors, "model-button", open)
-                    .max_w(px(150.))
+                    .max_w(px(170.))
+                    .min_w(px(36.))
                     .text_color(rgb(colors.text))
-                    .child(div().truncate().child(label))
+                    .child(icon(self.agent_glyph(thread.agent)).size(px(13.)).flex_shrink_0())
+                    .child(div().min_w_0().truncate().child(label))
                     .when(!open, |s| s.tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))),
-                Corner::BottomRight,
-                300.,
-                (setting.choices.len() > 5).then_some("Filter models…"),
-                move |s, weak, _| s.setting(Role::Model).map(|setting| choices(setting, weak, false)).unwrap_or_default(),
+                Corner::BottomLeft,
+                320.,
+                Some("Filter models…"),
+                move |s, weak, _| s.model_menu(weak),
                 cx,
             )
-        });
+            // The model gives way first when room runs short: its name truncates, the rest stays whole.
+            .min_w_0()
+            .flex_shrink()
+        };
         // Effort is a scale, so it gets a slider rather than a list.
         let effort = thread.settings.iter().find(|s| s.role == Role::Effort).map(|setting| {
             self.anchor(
@@ -300,31 +392,48 @@ impl Workspace {
                     .bg(rgb(if self.effort_open { colors.hover } else { colors.panel }))
                     .border_1()
                     .border_color(rgb(colors.row_border))
-                    .child(icon(Glyph::Gauge).size(px(11.)))
-                    .child(div().truncate().child(setting.current_name().to_string()))
-                    .when(!self.effort_open, |s| s.tooltip(|w, cx| Tooltip::new("Reasoning effort").build(w, cx)))
+                    .min_w(px(40.))
+                    .child(icon(Glyph::Gauge).size(px(11.)).flex_shrink_0())
+                    .child(div().min_w_0().truncate().child(setting.current_name().to_string()))
+                    .when(!self.effort_open, |s| s.tooltip(|w, cx| Tooltip::new("Reasoning effort · ⌘⇧E, then ← →").build(w, cx)))
                     .on_click(cx.listener(|s, _, _, cx| {
                         if s.dismissed.take().is_some_and(|(a, at)| a == "effort" && at.elapsed() < Duration::from_millis(400)) {
                             return;
                         }
-                        s.effort_open = !s.effort_open;
-                        cx.notify();
+                        if s.effort_open {
+                            s.close_effort(cx);
+                        } else {
+                            s.open_effort(cx);
+                        }
                     })),
             )
         });
         let attach = row()
             .id("attach-files")
+            .debug_selector(|| "attach-files".into())
             .size(px(28.))
             .flex_shrink_0()
             .justify_center()
             .rounded_full()
             .bg(rgb(colors.hover))
             .text_color(rgb(colors.muted))
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(colors.selected)).text_color(rgb(colors.text)))
-            .child(icon(IconName::Plus).size(px(13.)))
-            .tooltip(|w, cx| Tooltip::new("Attach files or folders").build(w, cx))
-            .on_click(cx.listener(|s, _, w, cx| s.pick_attachments(w, cx)));
+            .child(icon(IconName::Plus).size(px(13.)));
+        // An OpenAI thread outside a project is a conversation: nothing reads
+        // a file for it, so attaching is off, and says why, rather than
+        // seeming to work. In a project it opens what is pointed at itself.
+        let text_only = native && !self.in_project(thread);
+        let attach = if text_only {
+            attach.opacity(0.45).tooltip(|w, cx| {
+                Tooltip::new("This thread isn't in a project, so OpenAI can't open files here. Paste the text you want it to read, or open a folder as a project.")
+                    .build(w, cx)
+            })
+        } else {
+            attach
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(colors.selected)).text_color(rgb(colors.text)))
+                .tooltip(|w, cx| Tooltip::new("Attach files or folders").build(w, cx))
+                .on_click(cx.listener(|s, _, w, cx| s.pick_attachments(w, cx)))
+        };
         let follow_up = self.settings.follow_up_mode;
         let supports_steering = thread.supports_steering;
         let stop = busy.then(|| {
@@ -358,6 +467,7 @@ impl Workspace {
         };
         let send = row()
             .id("send")
+            .debug_selector(|| "send".into())
             .h(px(28.))
             .min_w(px(28.))
             .gap(px(5.))
@@ -385,11 +495,14 @@ impl Workspace {
             .bg(rgb(colors.chrome))
             .border_1()
             .border_color(rgb(colors.row_border))
-            .child(agent)
-            .when_some(model, |s, model| s.child(dot()).child(model))
+            .min_w_0()
+            .flex_shrink()
+            .child(model)
             .when_some(effort, |s, effort| s.child(dot()).child(effort));
 
+        let bounds = self.composer_bounds.clone();
         let composer = col()
+            .relative()
             .min_h(px(90.))
             .rounded(px(16.))
             .border_1()
@@ -406,6 +519,20 @@ impl Workspace {
                 }
             }))
             .child(
+                canvas(
+                    move |at, window, _| {
+                        // The controls are laid out from this: draw again once it is known, or has changed.
+                        if bounds.get().size.width != at.size.width {
+                            bounds.set(at);
+                            window.refresh();
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(
                 div().key_context("Composer").flex_1().px(px(16.)).pt(px(14.)).pb(px(6.)).child(
                     self.composer.clone(),
                 ),
@@ -420,10 +547,13 @@ impl Workspace {
                         row()
                             .flex_1()
                             .min_w_0()
-                            .flex_wrap()
+                            .when(!one_line, |s| s.flex_wrap())
                             .gap(px(6.))
+                            // Every provider reads `[+] [mode] [model · effort]`.
                             .child(row().flex_shrink_0().gap(px(5.)).child(attach).children(mode))
                             .child(model_group)
+                            // Nothing at all for a connected account: no chip, no gap, no second row.
+                            .children(self.chatgpt_chip(colors, thread, cx))
                             .when(thread.session.is_some() && !thread.ready, |s| {
                                 s.child(row().h(px(28.)).gap(px(5.)).text_size(px(crate::theme::scaled_ui(11.5))).text_color(rgb(colors.quiet)).child(spinner(colors)).child("Connecting…"))
                             }),

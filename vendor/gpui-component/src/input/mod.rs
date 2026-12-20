@@ -1,4 +1,5 @@
 mod blink_cursor;
+mod caret_glide;
 mod change;
 mod clear_button;
 mod cursor;
@@ -19,6 +20,7 @@ mod state;
 mod text_wrapper;
 mod selection;
 
+pub use caret_glide::{CaretGlide, set_smooth_caret, smooth_caret};
 pub(crate) use clear_button::*;
 pub use cursor::*;
 pub use decorations::*;

@@ -265,6 +265,8 @@ pub struct InputState {
     pub(super) text_wrapper: TextWrapper,
     pub(super) history: History<Change>,
     pub(super) blink_cursor: Entity<BlinkCursor>,
+    /// (chat) The caret's glide, with smooth caret on.
+    pub(super) caret_glide: super::CaretGlide,
     pub(super) loading: bool,
     /// Range in UTF-8 length for the selected text.
     ///
@@ -373,6 +375,7 @@ impl InputState {
             text: "".into(),
             text_wrapper: TextWrapper::new(text_style.font(), window.rem_size(), None),
             blink_cursor,
+            caret_glide: Default::default(),
             history,
             selected_range: Selection::default(),
             search_panel: None,
@@ -626,6 +629,8 @@ impl InputState {
 
         // Move scroll to top
         self.scroll_handle.set_offset(point(px(0.), px(0.)));
+        // (chat) New text: the caret starts where it is, without a glide.
+        self.caret_glide.reset();
 
         cx.notify();
     }

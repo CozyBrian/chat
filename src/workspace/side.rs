@@ -187,8 +187,10 @@ impl Workspace {
         let Some(thread) = self.current_thread() else {
             return page.child(empty("Select a thread to see its integrations."));
         };
-        if !self.settings.agents.get(thread.agent).is_some_and(|agent| agent.uses_claude_adapter()) {
-            return page.child(empty("Integration reporting is available for Claude Code."));
+        let spec = self.settings.agents.get(thread.agent);
+        let native = spec.is_some_and(|agent| agent.is_chatgpt());
+        if !native && !spec.is_some_and(|agent| agent.uses_claude_adapter()) {
+            return page.child(empty("Integration reporting is available for Claude Code and OpenAI."));
         }
         let section = |title| col().gap_1().child(label(colors, title).font_weight(FontWeight::SEMIBOLD));
         let entry = |glyph: Icon, name: String, status: &str, color| {
@@ -198,10 +200,14 @@ impl Workspace {
                 .child(label(colors, status.to_owned()).text_color(rgb(color)).flex_shrink_0())
         };
         let mut servers = section("MCP Servers");
+        if native {
+            servers = self.native_servers(thread, servers, colors, &entry, &empty);
+        }
         // claude.ai's connectors come with the account, not the project: left out.
         let reported = thread.integrations.servers.as_deref().filter(|_| thread.ready)
             .map(|all| all.iter().filter(|server| !builtin_server(&server.name)).collect::<Vec<_>>());
         match reported.as_deref() {
+            _ if native => {}
             None => servers = servers.child(empty(if thread.ready {
                 "Claude Code reports server status when a turn starts."
             } else {
@@ -234,6 +240,33 @@ impl Workspace {
             skills = skills.child(empty("No skills loaded in this thread yet."));
         }
         page.child(servers).child(skills)
+    }
+
+    /// OpenAI's MCP servers, as the registry has them for the thread's project:
+    /// the ones Preferences → MCP lists, started when a thread there first works.
+    fn native_servers(&self, thread: &Thread, mut servers: Div, colors: Palette, entry: &dyn Fn(Icon, String, &str, u32) -> Div, empty: &dyn Fn(&'static str) -> Div) -> Div {
+        if !self.in_project(thread) {
+            return servers.child(empty("Open a folder as a project to use MCP servers with OpenAI."));
+        }
+        let listed = crate::mcp::statuses(self.mcp_project().as_deref());
+        let listed: Vec<_> = listed.into_iter().filter(|(spec, _)| spec.hidden_by.is_none()).collect();
+        if listed.is_empty() {
+            return servers.child(empty("No MCP servers configured. Add one in Settings → MCP."));
+        }
+        for (spec, running) in listed {
+            let (status, color) = match (&running, spec.needs_approval, spec.disabled) {
+                (_, true, _) => ("Needs approval".to_owned(), colors.amber),
+                (_, _, true) => ("Off".to_owned(), colors.muted),
+                (None, ..) => ("Starts with a turn".to_owned(), colors.muted),
+                (Some(server), ..) => match server.state() {
+                    crate::mcp::State::Starting => ("Connecting".to_owned(), colors.amber),
+                    crate::mcp::State::Ready { tools, .. } => (format!("{} tool{}", tools.len(), if tools.len() == 1 { "" } else { "s" }), colors.green),
+                    crate::mcp::State::Failed(_) => ("Failed".to_owned(), colors.red),
+                },
+            };
+            servers = servers.child(entry(Glyph::Plug.into(), spec.name.clone(), &status, color));
+        }
+        servers
     }
 
     fn context_page(&self, cx: &mut Context<Self>) -> Div {

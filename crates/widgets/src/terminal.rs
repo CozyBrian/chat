@@ -365,14 +365,16 @@ impl TerminalView {
         }
     }
 }
-fn paste(text: &str, bracketed: bool) -> String {
+pub fn paste(text: &str, bracketed: bool) -> String {
     if bracketed {
         format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', ""))
     } else {
         text.replace("\r\n", "\r").replace('\n', "\r")
     }
 }
-fn key_bytes(key: &Keystroke, app: bool) -> Option<Vec<u8>> {
+/// What a terminal is sent for `key`: control keys and their escapes. Ordinary
+/// text isn't here: it comes from the platform's text input.
+pub fn key_bytes(key: &Keystroke, app: bool) -> Option<Vec<u8>> {
     let modifiers = key.modifiers;
     let suffix = match key.key.as_str() {
         "up" => Some("A"),

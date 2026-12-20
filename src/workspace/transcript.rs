@@ -8,7 +8,13 @@ use crate::{
     icons::Glyph,
     model::{Ask, AskOutcome, Permission, Subagent, ToolCall},
 };
-use gpui_component::{Icon, IconName, scroll::ScrollableElement, input::Input, tooltip::Tooltip};
+use gpui_component::{
+    Icon, IconName, Sizable,
+    button::{Button, ButtonVariants},
+    input::Input,
+    scroll::ScrollableElement,
+    tooltip::Tooltip,
+};
 
 /// How much of a tool's output an opened tool call shows: the end, where results are.
 const TOOL_OUTPUT_LINES: usize = 200;
@@ -552,9 +558,11 @@ impl Workspace {
                         .hover(|s| s.bg(rgb(colors.hover)))
                         .child(mark(Glyph::Pencil.into()))
                         .child(div().text_color(rgb(colors.muted)).child(match (tool.status, diff.old.is_some()) {
+                            _ if tool.output == crate::native_tools::UNDONE => "Undid",
                             (Status::Pending, _) => "Wants to edit",
                             (Status::Failed, _) => "Didn't edit",
                             (_, false) => "Created",
+                            _ if diff.new.is_empty() => "Deleted",
                             _ => "Edited",
                         }))
                         .child(self.path_label(window, colors, &diff.path, px(COLUMN - 240.)))
@@ -564,6 +572,22 @@ impl Workspace {
                             cx.listener(move |s, e: &MouseDownEvent, window, cx| s.diff_menu(path.clone(), e.position, window, cx))
                         })
                         .on_click(cx.listener(move |s, _, _, cx| s.open(TabKind::Diff(path.clone()), cx))),
+                );
+            }
+            // A change OpenAI made can be taken back from its card, while its files are as it left them.
+            let native = self.thread_at(thread).and_then(|(p, t)| self.projects[p].threads.get(t)).and_then(|t| self.settings.agents.get(t.agent)).is_some_and(|a| a.is_chatgpt());
+            if native && tool.status == Status::Done && tool.output != crate::native_tools::UNDONE {
+                let id = tool.id.clone();
+                let tag = format!("undo-{}", tool.id);
+                lines = lines.child(
+                    row().justify_end().debug_selector(move || tag.clone()).child(
+                        Button::new(SharedString::from(format!("undo-{thread}-{index}")))
+                            .label("Undo")
+                            .ghost()
+                            .xsmall()
+                            .tooltip("Put these files back as they were before this change")
+                            .on_click(cx.listener(move |s, _, _, cx| s.undo_change(thread, &id, cx))),
+                    ),
                 );
             }
             return lines;
@@ -937,6 +961,9 @@ impl Workspace {
                         }
                     })
                     .child(name.clone())
+                    // The keys that do the same, for the first way to say yes and the first way to say no.
+                    .when(i == 0 && allow, |s| s.tooltip(|w, cx| Tooltip::new("Approve · ⌘↩").build(w, cx)))
+                    .when(!allow && !permission.answers[..i].iter().any(|a| !a.allow), |s| s.tooltip(|w, cx| Tooltip::new("Decline · ⌘.").build(w, cx)))
                     .on_click(cx.listener(move |s, _, _, cx| s.answer(scope, id, Some((answer.clone(), name.clone())), cx))),
             );
         }
@@ -952,7 +979,15 @@ impl Workspace {
                     .py(px(6.))
                     .gap_2()
                     .child(icon(Glyph::ShieldCheck).text_color(rgb(if waiting { colors.blue } else { colors.quiet })))
-                    .child(div().flex_1().min_w_0().truncate().when(!waiting, |s| s.text_color(rgb(colors.muted))).child(permission.title.clone()))
+                    // A question still waiting is read whole: what it covers, and what "always" would
+                    // save, is the point of it. Once answered it is a line of history.
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .map(|s| if waiting { s.line_height(relative(1.4)) } else { s.truncate().text_color(rgb(colors.muted)) })
+                            .child(permission.title.clone()),
+                    )
                     .map(|s| match &permission.chosen {
                         None => s.child(actions),
                         Some(chosen) => s.child(label(colors, chosen.clone()).pr_1()),
@@ -1236,7 +1271,8 @@ impl Workspace {
                 .text_color(rgb(colors.muted))
                 .child(row().h(px(19.)).child(icon(IconName::Info).size(px(13.)).text_color(rgb(colors.quiet))))
                 .child(div().flex_1().min_w_0().line_height(relative(1.5)).child(text.clone())),
-            Block::SignIn { agent, command } => self.sign_in_block(colors, scope, i, agent, command.as_deref()),
+            Block::SignIn { native: true, .. } => self.chatgpt_sign_in_block(colors, scope, i, cx),
+            Block::SignIn { agent, command, .. } => self.sign_in_block(colors, scope, i, agent, command.as_deref()),
             Block::Handoff { from, to, at, .. } => row()
                 .py(px(6.))
                 .gap_2()

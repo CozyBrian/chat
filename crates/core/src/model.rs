@@ -468,8 +468,15 @@ pub enum Block {
     Ask(Ask),
     /// Something the app has to say: a stop, a failure.
     Notice(String),
-    /// The agent isn't signed in, with the command that signs it in when there is one.
-    SignIn { agent: String, command: Option<String> },
+    /// The agent isn't signed in, with the command that signs it in when there
+    /// is one. `native` is an agent Chat signs in itself: ChatGPT, which gets
+    /// a button rather than a command.
+    SignIn {
+        agent: String,
+        command: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        native: bool,
+    },
     /// The close of an agent turn: when it ended and how long the agent worked.
     TurnEnded { at: i64, worked_ms: u64 },
     /// The thread moved to another agent. `brief` is the digest of everything
@@ -639,6 +646,12 @@ impl Thread {
     pub fn notice(&mut self, text: impl Into<String>) {
         self.blocks.push(Block::Notice(text.into()));
     }
+    /// Set what a tool call's card says, wherever in the thread it is.
+    pub fn mark_tool(&mut self, id: &str, output: &str) {
+        if let Some(tool) = find_tool(&mut self.blocks, id) {
+            tool.output = output.to_string();
+        }
+    }
     #[cfg(test)]
     fn prompt(&mut self, shown: impl Into<SharedString>, prompt: String) {
         self.prompt_from(Sender::Person, shown, prompt);
@@ -677,7 +690,8 @@ impl Thread {
         let start = self.blocks.iter().rposition(|block| matches!(block, Block::Handoff { .. })).map_or(0, |i| i + 1);
         tools(&self.blocks[start..]).into_iter()
             .filter(|tool| tool.status == Status::Done)
-            .filter_map(|tool| tool.title.strip_prefix("Load skill: "))
+            // Claude Code's `Load skill: name`; OpenAI's `Skill name`, or `Skill name · file` for one of its files.
+            .filter_map(|tool| tool.title.strip_prefix("Load skill: ").or_else(|| tool.title.strip_prefix("Skill ").map(|rest| rest.split(" · ").next().unwrap_or(rest))))
             .map(str::trim)
             .filter(|name| !name.is_empty())
             .collect()
@@ -1000,7 +1014,7 @@ impl Thread {
                     Err(failure) => {
                         self.settle_tools();
                         match failure {
-                            Failure::SignedOut { agent, command } => self.blocks.push(Block::SignIn { agent, command }),
+                            Failure::SignedOut { agent, command, native } => self.blocks.push(Block::SignIn { agent, command, native }),
                             Failure::Other(error) => self.notice(error),
                         }
                         ThreadState::Failed
@@ -1044,7 +1058,7 @@ impl Thread {
                 if reason.is_some() || interrupted {
                     match reason {
                         // How to sign in stays in the transcript; it outlasts the reconnect that clears a problem.
-                        Some(Failure::SignedOut { agent, command }) => self.blocks.push(Block::SignIn { agent, command }),
+                        Some(Failure::SignedOut { agent, command, native }) => self.blocks.push(Block::SignIn { agent, command, native }),
                         Some(Failure::Other(reason)) => self.problem = Some(format!("The agent stopped: {reason}")),
                         None => self.problem = Some("The agent exited.".into()),
                     }
@@ -1807,12 +1821,27 @@ mod tests {
     }
 
     #[test]
+    fn a_signed_out_chatgpt_turn_asks_for_its_own_sign_in_and_old_blocks_still_read() {
+        let mut t = Thread::new(1, 0);
+        t.prompt("hi", "hi".into());
+        t.apply(Event::TurnEnded(Err(Failure::SignedOut { agent: "ChatGPT".into(), command: None, native: true })));
+        assert!(matches!(&t.blocks[1], Block::SignIn { native: true, command: None, .. }));
+        assert!(t.state == ThreadState::Failed);
+        // It is saved as native, and a block saved before there was such a thing isn't.
+        let saved = serde_json::to_value(&t.blocks[1]).unwrap();
+        assert_eq!(saved, serde_json::json!({"SignIn": {"agent": "ChatGPT", "command": null, "native": true}}));
+        let old: Block = serde_json::from_str(r#"{"SignIn": {"agent": "Codex", "command": "npx -y @openai/codex login"}}"#).unwrap();
+        assert!(matches!(&old, Block::SignIn { native: false, command: Some(_), .. }));
+        assert_eq!(serde_json::to_string(&old).unwrap(), r#"{"SignIn":{"agent":"Codex","command":"npx -y @openai/codex login"}}"#);
+    }
+
+    #[test]
     fn a_signed_out_agent_leaves_how_to_sign_in() {
-        let signed_out = || Failure::SignedOut { agent: "Claude Code".into(), command: Some("claude auth login".into()) };
+        let signed_out = || Failure::SignedOut { agent: "Claude Code".into(), command: Some("claude auth login".into()), native: false };
         let mut t = Thread::new(0, 0);
         t.submit("hi", "hi".into(), false);
         t.apply(Event::TurnEnded(Err(signed_out())));
-        assert!(matches!(&t.blocks[1], Block::SignIn { agent, command: Some(_) } if agent == "Claude Code"));
+        assert!(matches!(&t.blocks[1], Block::SignIn { agent, command: Some(_), native: false } if agent == "Claude Code"));
         assert!(t.state == ThreadState::Failed && matches!(t.blocks.last(), Some(Block::TurnEnded { .. })));
         // Refused before the session opened: the same help, rather than a bare problem.
         let mut t = Thread::new(0, 0);

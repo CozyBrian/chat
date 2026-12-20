@@ -15,6 +15,8 @@ pub(super) const OPEN_DELAY: Duration = Duration::from_millis(150);
 pub(super) const CLOSE_GRACE: Duration = Duration::from_millis(250);
 /// How often the open list redraws, so the times keep up.
 const TICK: Duration = Duration::from_secs(1);
+/// How often a window looks whether it has a thread running, to keep the Mac awake.
+const KEEP_AWAKE_CHECK: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(super) struct Hover {
@@ -114,6 +116,32 @@ impl Workspace {
             .collect();
         entries.sort_by_key(|e| (!e.waiting, e.since.unwrap_or(i64::MAX)));
         entries
+    }
+
+    /// Keep the Mac from sleeping on its own while one of this window's
+    /// threads runs (not while it waits on the user), and the screen on too
+    /// if asked, unless that's turned off. Threads start and stop by many
+    /// paths, so this looks every few seconds; idle sleep is a minute away at
+    /// the soonest.
+    pub(super) fn keep_awake_while_running(&self, cx: &mut Context<Self>) {
+        let key = cx.entity_id().as_u64();
+        cx.spawn(async move |this, cx| {
+            while this.update(cx, |s, cx| s.sync_keep_awake(cx)).is_ok() {
+                cx.background_executor().timer(KEEP_AWAKE_CHECK).await;
+            }
+            // The window is gone.
+            crate::keep_awake::hold(key, None);
+        })
+        .detach();
+    }
+
+    /// Hold or let go of the Mac's wakefulness for this window, now.
+    pub(super) fn sync_keep_awake(&self, cx: &mut Context<Self>) {
+        use crate::keep_awake::Keep;
+        let running = self.settings.keep_awake != Some(false)
+            && self.projects.iter().flat_map(|p| &p.threads).any(|t| t.state == ThreadState::Running);
+        let keep = running.then_some(if self.settings.keep_screen_on { Keep::Display } else { Keep::System });
+        crate::keep_awake::hold(cx.entity_id().as_u64(), keep);
     }
 
     fn go_to_working(&mut self, project: usize, thread: usize, cx: &mut Context<Self>) {

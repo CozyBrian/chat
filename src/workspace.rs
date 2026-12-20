@@ -9,6 +9,9 @@ mod dev_servers;
 mod project_servers;
 mod served;
 mod chat;
+mod chatgpt_view;
+mod mcp_view;
+mod permissions_view;
 mod claude_sessions;
 mod ink_field;
 mod appearance;
@@ -96,6 +99,9 @@ actions!(
         NextTab,
         PreviousTab,
         Submit,
+        ApproveWaiting,
+        DeclineOrStop,
+        ToggleEffort,
         ShowContext,
         ShowChanges,
         ShowFiles,
@@ -425,6 +431,17 @@ pub struct Workspace {
     /// The settings page showing, the search across them, and the page's scroll.
     prefs_section: preferences::Section,
     prefs_search: Entity<InputState>,
+    /// Settings → Permissions: the pattern of the rule being written, its
+    /// action and effect, whether the page is on the project's rules rather
+    /// than everyone's, and which rule is being edited.
+    perm_resource: Entity<InputState>,
+    perm_action: String,
+    perm_effect: crate::native_tools::permission::Effect,
+    perm_scope: permissions_view::PermScope,
+    perm_editing: Option<usize>,
+    /// Settings → MCP: a new server's name, and its command line or URL.
+    mcp_name: Entity<InputState>,
+    mcp_target: Entity<InputState>,
     prefs_page_scroll: ScrollHandle,
     /// Installed font families, listed once when a font menu first opens.
     font_names: Rc<std::cell::OnceCell<Vec<String>>>,
@@ -521,7 +538,16 @@ pub struct Workspace {
     dashboard: Option<dashboard::Dashboard>,
     /// Where the effort slider's track was last painted, to map the pointer to a step.
     effort_track: Rc<std::cell::Cell<Bounds<Pixels>>>,
-    effort_dragging: bool,
+    /// Where the composer was last painted, so its controls can choose to
+    /// stay on one line and let a long model name give way.
+    composer_bounds: Rc<std::cell::Cell<Bounds<Pixels>>>,
+    /// While the effort thumb is held: the stop it is over. Only the stop it
+    /// is let go on is sent, so the agent's replies to stops passed on the way
+    /// can't pull the thumb back.
+    effort_drag: Option<String>,
+    /// Where the effort slider opened. It stays there while it is open, though
+    /// the button it came from widens and narrows with the level's name.
+    effort_at: std::cell::Cell<Option<Point<Pixels>>>,
     /// The project being renamed, and the field its new name is typed in.
     renaming: Option<ProjectId>,
     rename_input: Entity<InputState>,
@@ -585,6 +611,13 @@ pub struct Workspace {
     /// The usage limits each agent (by index) last reported, by window. They
     /// belong to the account, so any of the agent's threads updates them.
     limits: HashMap<usize, HashMap<String, agent::RateLimit>>,
+    /// The OpenAI provider's accounts, shared by every window: sign-in, tokens, models.
+    chatgpt: std::sync::Arc<crate::chatgpt::Service>,
+    /// The permission rules and saved approvals the OpenAI provider's tools
+    /// work under, shared by every window.
+    permissions: std::sync::Arc<crate::native_tools::permission::Store>,
+    /// The files with unsaved edits, as the tools were last told.
+    unsaved_told: Vec<PathBuf>,
     /// Other apps a file can be opened in, found once at startup.
     editors: Rc<crate::editors::Editors>,
     /// The mission in the mailbox and the streak; for the app, not a project.
@@ -670,8 +703,47 @@ impl Workspace {
             _ => {}
         })
         .detach();
+        // While the effort slider is open in this window, the arrow keys move it. Ahead of every
+        // binding, so the composer's caret doesn't take them first; and only then.
+        let (handle, weak) = (window.window_handle(), cx.weak_entity());
+        cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle() != handle {
+                return;
+            }
+            let Some(this) = weak.upgrade() else { return };
+            let m = event.keystroke.modifiers;
+            if !this.read(cx).effort_open || m.platform || m.control || m.alt || m.shift {
+                return;
+            }
+            let step = match event.keystroke.key.as_str() {
+                "left" | "down" => Some(effort::Step::By(-1)),
+                "right" | "up" => Some(effort::Step::By(1)),
+                "home" => Some(effort::Step::First),
+                "end" => Some(effort::Step::Last),
+                "enter" => None,
+                _ => return,
+            };
+            this.update(cx, |s, cx| match step {
+                Some(step) => s.step_effort(step, cx),
+                None => s.close_effort(cx),
+            });
+            cx.stop_propagation();
+        })
+        .detach();
+        let mcp_name = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
+        let mcp_target = cx.new(|cx| InputState::new(window, cx).placeholder("Command, such as npx -y @modelcontextprotocol/server-memory, or an https:// URL"));
+        cx.observe(&mcp_name, |_, _, cx| cx.notify()).detach();
+        cx.observe(&mcp_target, |_, _, cx| cx.notify()).detach();
         let prefs_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings…"));
         cx.observe(&prefs_search, |_, _, cx| cx.notify()).detach();
+        let perm_resource = cx.new(|cx| InputState::new(window, cx).placeholder("Pattern, such as git push * or *.env"));
+        cx.observe(&perm_resource, |_, _, cx| cx.notify()).detach();
+        cx.subscribe_in(&perm_resource, window, |s, _, e: &gpui_component::input::InputEvent, window, cx| {
+            if let gpui_component::input::InputEvent::PressEnter { .. } = e {
+                s.commit_permission_rule(window, cx);
+            }
+        })
+        .detach();
         let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("Project name"));
         cx.subscribe_in(&rename_input, window, |s, _, e: &gpui_component::input::InputEvent, window, cx| {
             if let gpui_component::input::InputEvent::PressEnter { .. } = e {
@@ -694,6 +766,8 @@ impl Workspace {
         let mut next_thread = 0;
         let store = store::Store::open();
         if let Some(store) = &store {
+            // An agent renamed by this launch takes its threads and usage with it.
+            store.rename_agents(&settings.agent_renames, &settings.agents);
             for project in &mut projects {
                 project.threads = store.load(project, &settings.agents, settings.agent, &mut next_thread);
             }
@@ -800,6 +874,13 @@ impl Workspace {
             snow_typing_u: None,
             prefs_section: Default::default(),
             prefs_search,
+            perm_resource,
+            perm_action: "shell".into(),
+            perm_effect: crate::native_tools::permission::Effect::Ask,
+            perm_scope: Default::default(),
+            perm_editing: None,
+            mcp_name,
+            mcp_target,
             prefs_page_scroll: ScrollHandle::new(),
             font_names: Rc::default(),
             instructions: HashMap::new(),
@@ -852,7 +933,9 @@ impl Workspace {
             working: Default::default(),
             dashboard: None,
             effort_track: Rc::default(),
-            effort_dragging: false,
+            composer_bounds: Rc::default(),
+            effort_drag: None,
+            effort_at: Default::default(),
             renaming: None,
             rename_input,
             creating: None,
@@ -887,6 +970,9 @@ impl Workspace {
             file_drop: None,
             file_drop_probe: Rc::default(),
             limits: HashMap::new(),
+            chatgpt: crate::chatgpt::shared(),
+            permissions: crate::native_tools::permission::shared(),
+            unsaved_told: Vec::new(),
             commit_height_unsaved: false,
             window_active: window.is_window_active(),
             editors: Rc::default(),
@@ -934,12 +1020,24 @@ impl Workspace {
             cx,
         );
         crate::theme::set_editor_font(workspace.settings.editor_font.as_deref(), workspace.settings.editor_font_size, cx);
+        gpui_component::input::set_smooth_caret(workspace.settings.smooth_caret);
         syntax::set_indentation(
             workspace.settings.tab_width.unwrap_or(syntax::DEFAULT_TAB_WIDTH),
             workspace.settings.indent_guides.unwrap_or(true),
         );
         // Before any agent starts, so each one is offered the worktree tool.
         workspace.listen_for_worktrees(cx);
+        workspace.watch_chatgpt(cx);
+        workspace.watch_mcp(cx);
+        // A window that closes takes its unsaved files off the list with it,
+        // and stops keeping the Mac awake for its threads.
+        let window_key = cx.entity_id().as_u64();
+        cx.on_release(move |_, _| {
+            crate::native_tools::unsaved().set(window_key, []);
+            crate::keep_awake::hold(window_key, None);
+        })
+        .detach();
+        workspace.keep_awake_while_running(cx);
         workspace.recover_tasks(cx);
         workspace.watch_prototypes(cx);
         workspace.watch_thread_servers(cx);
@@ -1502,9 +1600,14 @@ impl Workspace {
 
     /// Start the thread's agent and fold its events into the thread as they arrive.
     fn connect(&mut self, project: usize, thread: usize, cx: &mut Context<Self>) {
-        let cwd = self.projects[project].path.clone().unwrap_or_else(Settings::scratch);
+        // The folder the project was opened as, when it was opened as one.
+        let opened = self.projects[project].path.clone();
+        let cwd = opened.clone().unwrap_or_else(Settings::scratch);
         let extra = self.projects[project].folders.clone();
         let roots = self.projects[project].roots();
+        let key = self.projects[project].key();
+        let permissions = self.permissions.clone();
+        let worktrees = self.projects[project].threads[thread].worktrees.clone();
         let t = &mut self.projects[project].threads[thread];
         let Some(spec) = self.settings.agents.get(t.agent).cloned() else {
             return;
@@ -1518,11 +1621,45 @@ impl Workspace {
         let id = t.id;
         // Capture the latest choices before clearing the controls for reconnect.
         t.picks = t.current_picks();
-        let tool = crate::worktree_tool::socket().map(|s| crate::worktree_tool::args(s, t.id, &roots));
         let tag = side::thread_tag(t.id);
         let reopen = if t.linked_session { agent::Reopen::Linked } else { agent::Reopen::Normal };
-        let (commands, mut events, run) = agent::connect_with(spec, cwd, extra, t.session_id.clone(), t.picks.clone(), tool, Some(tag), reopen);
-        let driver = cx.background_executor().spawn(run);
+        // OpenAI is driven by Chat itself: no process, working folder or
+        // tool server. The same channels and driver task come back either way.
+        let (commands, mut events, driver) = if spec.is_chatgpt() {
+            // Tools work in the project this thread belongs to, and only in
+            // one that was opened as a folder: the scratch folder a loose
+            // chat runs in was never anyone's to hand over.
+            let workspace = opened.as_deref().and_then(|primary| crate::native_tools::Workspace::open(primary, &extra)).map(|mut workspace| {
+                workspace.buffers = Some(std::sync::Arc::new(crate::native_tools::unsaved().clone()));
+                workspace.thread = Some(tag.clone());
+                workspace.thread_id = Some(id);
+                // The project's permission rules and saved approvals, under the
+                // same key its threads and picks are filed under.
+                workspace.project = key;
+                workspace.permissions = Some(permissions.clone());
+                // The MCP servers configured for it: Chat's, Claude Code's and OpenCode's.
+                workspace.mcp = Some(crate::mcp::Scope::real());
+                // The worktrees it said it works in, each a root of its own again.
+                let workspace = worktrees.iter().fold(workspace, |w, (folder, tree)| w.with_worktree(folder, Some(tree)));
+                // Plan's own folder for plan files, outside the project, one per project.
+                match Settings::dir_for_plans(&workspace.project) {
+                    Some(plans) => workspace.with_plans(&plans),
+                    None => workspace,
+                }
+            });
+            let open = crate::chatgpt::Open {
+                previous: t.session_id.clone(),
+                picks: t.picks.clone(),
+                history: self.store.as_ref().map(|s| s.chatgpt_history()),
+                workspace,
+            };
+            let (commands, events, run) = crate::chatgpt::connect(self.chatgpt.clone(), open);
+            (commands, events, cx.background_executor().spawn(run))
+        } else {
+            let tool = crate::worktree_tool::socket().map(|s| crate::worktree_tool::args(s, id, &roots));
+            let (commands, events, run) = agent::connect_with(spec, cwd, extra, t.session_id.clone(), t.picks.clone(), tool, Some(tag), reopen);
+            (commands, events, cx.background_executor().spawn(run))
+        };
         let listener = cx.spawn(async move |this, cx| {
             while let Some(event) = events.next().await {
                 if this.update(cx, |s, cx| s.on_event(id, event, cx)).is_err() {
@@ -1767,7 +1904,21 @@ impl Workspace {
                 let _ = self.settings.save();
             }
         }
+        let offers = matches!(event, Event::Settings(_) | Event::Ready { .. });
         thread.apply(event);
+        // What the agent offers is noted, for the model picker to list while it's away.
+        if offers
+            && let Some(name) = self.settings.agents.get(thread.agent).map(|a| a.name.clone())
+            && let Some(model) = thread.settings.iter().find(|s| s.role == agent::Role::Model)
+        {
+            let known = crate::settings::KnownModels {
+                setting: model.id.clone(),
+                models: model.choices.iter().map(|c| (c.id.clone(), c.name.clone())).collect(),
+            };
+            if self.settings.note_models(&name, known) {
+                let _ = self.settings.save();
+            }
+        }
         // Kept so the thread can be ranked while its session is stopped.
         if let Some(mode) = thread.settings.iter().find(|s| s.role == agent::Role::Mode) {
             thread.last_mode = Some(mode.current.clone());
@@ -1819,15 +1970,40 @@ impl Workspace {
     /// hands; a started one is handed off: the new agent opens a fresh session
     /// and gets a digest of the conversation with the next message. Not while
     /// a turn runs, since the old agent is still at work.
+    #[cfg(test)]
     fn set_agent(&mut self, agent: usize, cx: &mut Context<Self>) {
+        self.set_agent_on(agent, None, cx);
+    }
+    /// Pick a model from the model picker: one of the thread's own agent's is
+    /// a setting change; another agent's moves the thread to that agent, on
+    /// that model. `model` is the setting it is picked with, then its id;
+    /// none means the agent's own default.
+    pub(super) fn pick_model(&mut self, agent: usize, model: Option<(String, String)>, cx: &mut Context<Self>) {
+        if self.current_thread().is_some_and(|t| t.agent == agent) {
+            if let Some((setting, choice)) = model {
+                self.set_setting(setting, choice, cx);
+            }
+            return;
+        }
+        self.set_agent_on(agent, model, cx);
+    }
+    fn set_agent_on(&mut self, agent: usize, model: Option<(String, String)>, cx: &mut Context<Self>) {
         self.settings.agent = agent;
+        let key = self.picks_key(self.project);
         if let Some(name) = self.settings.agents.get(agent).map(|a| a.name.clone()) {
-            let key = self.picks_key(self.project);
-            self.settings.project_agents.insert(key, name);
+            self.settings.project_agents.insert(key.clone(), name);
+        }
+        let (project, index) = (self.project, self.thread);
+        let mut picks = self.starting_picks(project, agent);
+        if let Some((setting, choice)) = model {
+            picks.retain(|(id, _)| *id != setting);
+            picks.push((setting, choice));
+            // The next thread here starts on it too.
+            if let Some(name) = self.settings.agents.get(agent).map(|a| a.name.clone()) {
+                self.settings.project_picks.entry(key).or_default().insert(name, picks.clone());
+            }
         }
         let _ = self.settings.save();
-        let (project, index) = (self.project, self.thread);
-        let picks = self.starting_picks(project, agent);
         let to = self.settings.agents.get(agent).map(|a| a.name.clone());
         let from = self.current_thread().and_then(|t| self.settings.agents.get(t.agent)).map(|a| a.name.clone());
         let Some(thread) = self.current_thread_mut() else { return cx.notify() };
@@ -1872,7 +2048,8 @@ impl Workspace {
     /// there, else the one its latest thread used, else the last picked anywhere.
     fn starting_agent(&self, project: usize) -> usize {
         let agents = &self.settings.agents;
-        self.settings
+        let agent = self
+            .settings
             .project_agents
             .get(&self.picks_key(project))
             .and_then(|name| agents.iter().position(|a| &a.name == name))
@@ -1884,7 +2061,16 @@ impl Workspace {
                     .max_by_key(|t| t.active_at.or(t.created_at))
                     .map(|t| t.agent)
             })
-            .unwrap_or(self.settings.agent)
+            .unwrap_or(self.settings.agent);
+        self.enabled_agent(agent)
+    }
+    /// `agent`, unless its provider is turned off: then the first agent that is on.
+    pub(super) fn enabled_agent(&self, agent: usize) -> usize {
+        let agents = &self.settings.agents;
+        if agents.get(agent).is_some_and(|a| self.settings.agent_enabled(a)) {
+            return agent;
+        }
+        agents.iter().position(|a| self.settings.agent_enabled(a)).unwrap_or(agent)
     }
     /// The model and effort a new thread in `project` starts on: those last
     /// picked there, else what the agent began on before any pick, if it keeps
@@ -1911,6 +2097,34 @@ impl Workspace {
         }
         self.settings.project_picks.entry(key).or_default().insert(name, picks);
         let _ = self.settings.save();
+    }
+    /// The question the thread on screen is waiting on, if it is waiting on
+    /// one: its thread, its id, and the answer that says yes or the one that says no.
+    fn waiting_question(&self, allow: bool) -> Option<(usize, u64, Option<(String, String)>)> {
+        let thread = self.current_thread()?;
+        let waiting = thread.blocks.iter().rev().find_map(|block| match block {
+            Block::Permission(p) if p.chosen.is_none() => Some(p),
+            _ => None,
+        })?;
+        let answer = waiting.answers.iter().find(|a| a.allow == allow).map(|a| (a.id.clone(), a.name.clone()));
+        // A yes is only ever one the agent offered; a no with no such answer is a dismissal.
+        (answer.is_some() || !allow).then_some((thread.id, waiting.id, answer))
+    }
+    /// ⌘↩: say yes to what the thread is asking, once.
+    fn approve_waiting(&mut self, _: &ApproveWaiting, _: &mut Window, cx: &mut Context<Self>) {
+        match self.waiting_question(true) {
+            Some((thread, id, answer)) => self.answer(thread, id, answer, cx),
+            // Nothing asked: the keys are someone else's, a question card's say.
+            None => cx.propagate(),
+        }
+    }
+    /// ⌘.: say no to what the thread is asking; with nothing asked, stop the turn.
+    fn decline_or_stop(&mut self, _: &DeclineOrStop, _: &mut Window, cx: &mut Context<Self>) {
+        match self.waiting_question(false) {
+            Some((thread, id, answer)) => self.answer(thread, id, answer, cx),
+            None if self.current_thread().is_some_and(|t| t.state.busy() && !t.awaiting_user()) => self.stop(cx),
+            None => cx.propagate(),
+        }
     }
     /// Answer permission request `id` of the thread with in-memory id `thread`.
     fn answer(&mut self, thread: usize, id: u64, answer: Option<(String, String)>, cx: &mut Context<Self>) {
@@ -1953,11 +2167,17 @@ impl Workspace {
         let title = composer_view::replace_file_mentions(&draft, composer_view::Mentions::Names);
         let shown = composer_view::replace_file_mentions(&draft, composer_view::Mentions::Chips);
         let text = composer_view::replace_file_mentions(&draft, composer_view::Mentions::Paths);
+        // Files dropped, pasted or mentioned: named one way, sent another.
+        let mentions_files = title != text;
         let (project, index) = (self.project, self.thread);
         let mode = self.settings.follow_up_mode;
         let Some(thread) = self.current_thread() else {
             return;
         };
+        let chatgpt = self.settings.agents.get(thread.agent).is_some_and(|a| a.is_chatgpt());
+        // An OpenAI thread reads files only in a project, and then only that project's.
+        let text_only = chatgpt && self.projects[project].path.is_none();
+        let beyond_reach = if chatgpt && !text_only { chatgpt_view::beyond_reach(&draft, &self.projects[project].roots()) } else { Vec::new() };
         // Nothing typed on a cut-off thread: pick it back up.
         let (shown, text) = if text.is_empty() && thread.interrupted() {
             ("Continue".to_string(), "Continue where you left off.".to_string())
@@ -1981,6 +2201,18 @@ impl Workspace {
         }
         let (id, row) = (thread.id, thread.stored);
         thread.submit(shown, text, mode == FollowUpMode::Steer);
+        // Outside a project OpenAI has no tools to open a file with. The
+        // message still goes, whole; what the model won't see is said rather
+        // than dropped.
+        if mentions_files && text_only {
+            thread.notice("This thread isn't in a project, so the files in this message were sent as their paths, not their contents. Paste the text you want read, or open a folder as a project.");
+        }
+        if !beyond_reach.is_empty() {
+            thread.notice(format!(
+                "OpenAI can open files in this project only, and only as text. It was sent the path but can't read: {}.",
+                beyond_reach.join(", ")
+            ));
+        }
         if let Some(row) = row {
             self.resume_children(row, cx);
         }
@@ -2611,6 +2843,7 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.watch_project_servers(cx);
+        self.note_unsaved(cx);
         crate::hot_reload::render(|| self.render_workspace(window, cx))
     }
 }
@@ -2737,6 +2970,9 @@ impl Workspace {
             .on_action(cx.listener(Self::new_window))
             .on_action(cx.listener(Self::add_project))
             .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::approve_waiting))
+            .on_action(cx.listener(|s, _: &ToggleEffort, _, cx| s.toggle_effort(cx)))
+            .on_action(cx.listener(Self::decline_or_stop))
             .on_action(cx.listener(Self::add_to_chat))
             .on_action(cx.listener(|s, _: &ToggleThreads, window, cx| s.toggle_threads(window, cx)))
             .on_action(cx.listener(|s, _: &ToggleSide, _, cx| s.set_side_open(!s.side_open, cx)))
@@ -2905,7 +3141,11 @@ impl Workspace {
             )
             .child(self.status(cx))
             .when_some(self.effort_open.then(|| self.effort_view(cx)).flatten(), |root, view| {
-                let at = self.anchors.borrow().get("effort").map(|b| b.top_right() - point(px(0.), px(6.)));
+                let at = self.effort_at.get().or_else(|| {
+                    let at = self.anchors.borrow().get("effort").map(|b| b.top_right() - point(px(0.), px(6.)));
+                    self.effort_at.set(at);
+                    at
+                });
                 root.child(
                     deferred(
                         anchored()

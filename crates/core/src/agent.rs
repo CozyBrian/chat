@@ -1,7 +1,7 @@
 //! Talks to a coding agent over the Agent Client Protocol: one subprocess and one
 //! session per thread. The protocol's types stop here; the rest of the app sees
-//! only the plain commands and events below, so another transport could feed
-//! the same model.
+//! only the plain commands and events below, so another transport can feed
+//! the same model. One does: `crate::chatgpt` drives ChatGPT with them directly.
 use agent_client_protocol::{
     AcpAgent, AcpAgentConfig, Agent, Client, ErrorCode, JsonRpcMessage, JsonRpcNotification, LineDirection, UntypedMessage,
     schema::ProtocolVersion,
@@ -38,13 +38,38 @@ use std::{
 const CODEX_ACP_PACKAGE: &str = "@agentclientprotocol/codex-acp";
 const CLAUDE_ACP_PACKAGE: &str = "@agentclientprotocol/claude-agent-acp";
 
-/// How to start an agent that speaks ACP on its stdio.
+/// What runs an agent. Saved with it, so nothing depends on the name it goes
+/// by, which can be edited.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Backend {
+    /// A command that speaks ACP on its stdio. What settings saved before
+    /// there was a choice mean.
+    #[default]
+    Acp,
+    /// OpenAI on the person's own ChatGPT plan, spoken to directly: see
+    /// [`crate::chatgpt`]. Saved as `chatgpt`, which is what it was first called.
+    Chatgpt,
+}
+impl Backend {
+    fn is_acp(&self) -> bool {
+        *self == Backend::Acp
+    }
+}
+
+/// An agent a thread can run: how to start one that speaks ACP on its stdio,
+/// or which of Chat's own drivers stands in for one.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AgentSpec {
     pub name: String,
+    /// Empty for a backend that starts no process. Always written, since
+    /// builds from before `backend` require it.
+    #[serde(default)]
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Backend::is_acp")]
+    pub backend: Backend,
 }
 impl AgentSpec {
     fn new(name: &str, command: &str, args: &[&str]) -> Self {
@@ -52,18 +77,30 @@ impl AgentSpec {
             name: name.into(),
             command: command.into(),
             args: args.iter().map(|a| a.to_string()).collect(),
+            backend: Backend::Acp,
         }
     }
-    /// Claude Code and Codex, through their ACP adapters.
+    /// Claude Code and Codex, through their ACP adapters, then OpenAI itself.
     pub fn defaults() -> Vec<Self> {
         vec![
             Self::new("Claude Code", "npx", &["-y", CLAUDE_ACP_PACKAGE]),
             Self::new("Codex", "npx", &["-y", CODEX_ACP_PACKAGE]),
+            Self::chatgpt(crate::chatgpt::AGENT),
         ]
+    }
+    /// OpenAI on the person's ChatGPT plan, under `name`.
+    pub fn chatgpt(name: &str) -> Self {
+        Self { name: name.into(), command: String::new(), args: Vec::new(), backend: Backend::Chatgpt }
+    }
+    pub fn is_chatgpt(&self) -> bool {
+        self.backend == Backend::Chatgpt
     }
 
     /// Which known agent this is, by its name or the adapter it runs, for its icon.
     pub fn brand(&self) -> Option<crate::icons::Glyph> {
+        if self.is_chatgpt() {
+            return Some(crate::icons::Glyph::OpenAi);
+        }
         let hay = std::iter::once(&self.name).chain(std::iter::once(&self.command)).chain(&self.args).map(|s| s.to_lowercase());
         for s in hay {
             if s.contains("claude") {
@@ -92,18 +129,19 @@ impl AgentSpec {
     /// that one is told apart so the thread can say what to do about it.
     fn failure(&self, error: agent_client_protocol::Error) -> Failure {
         if error.code == ErrorCode::AUTH_REQUIRED {
-            Failure::SignedOut { agent: self.name.clone(), command: self.sign_in() }
+            Failure::SignedOut { agent: self.name.clone(), command: self.sign_in(), native: false }
         } else {
             Failure::Other(error.to_string())
         }
     }
 
     pub fn uses_claude_adapter(&self) -> bool {
-        Path::new(&self.command).file_name() == Some(OsStr::new("claude-agent-acp"))
+        self.backend == Backend::Acp
+            && (Path::new(&self.command).file_name() == Some(OsStr::new("claude-agent-acp"))
             || self.args.iter().any(|arg| {
                 arg == CLAUDE_ACP_PACKAGE
                     || arg.strip_prefix(CLAUDE_ACP_PACKAGE).is_some_and(|suffix| suffix.starts_with('@'))
-            })
+            }))
     }
 
     /// Whether a pick made in one session becomes the agent's default for the
@@ -113,11 +151,12 @@ impl AgentSpec {
     }
 
     pub(crate) fn uses_codex_adapter(&self) -> bool {
-        Path::new(&self.command).file_name() == Some(OsStr::new("codex-acp"))
-            || self.args.iter().any(|arg| {
-                arg == CODEX_ACP_PACKAGE
-                    || arg.strip_prefix(CODEX_ACP_PACKAGE).is_some_and(|suffix| suffix.starts_with('@'))
-            })
+        self.backend == Backend::Acp
+            && (Path::new(&self.command).file_name() == Some(OsStr::new("codex-acp"))
+                || self.args.iter().any(|arg| {
+                    arg == CODEX_ACP_PACKAGE
+                        || arg.strip_prefix(CODEX_ACP_PACKAGE).is_some_and(|suffix| suffix.starts_with('@'))
+                }))
     }
 }
 
@@ -486,8 +525,9 @@ fn capitalize(s: &str) -> String {
 /// Why a turn or a connection failed.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Failure {
-    /// The agent isn't signed in. `command` signs it in from a terminal, when Chat knows one.
-    SignedOut { agent: String, command: Option<String> },
+    /// The agent isn't signed in. `command` signs it in from a terminal, when
+    /// Chat knows one; `native` is an agent Chat signs in itself (ChatGPT).
+    SignedOut { agent: String, command: Option<String>, native: bool },
     Other(String),
 }
 
@@ -724,7 +764,15 @@ pub fn connect_with(
 /// is given no tools of Chat's and every permission it asks for is refused,
 /// so it can only answer from the prompt. The agent stops once it has replied.
 pub async fn ask_once(spec: AgentSpec, cwd: PathBuf, prompt: String) -> Result<String, String> {
-    let (commands, mut events, run) = connect(spec, cwd, Vec::new(), None, Vec::new(), None, None);
+    type Run = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+    let (commands, mut events, run): (_, _, Run) = if spec.is_chatgpt() {
+        // Chat's own driver, on the account in use; nothing of this one question is kept.
+        let (commands, events, run) = crate::chatgpt::connect(crate::chatgpt::shared(), Default::default());
+        (commands, events, Box::pin(run))
+    } else {
+        let (commands, events, run) = connect(spec, cwd, Vec::new(), None, Vec::new(), None, None);
+        (commands, events, Box::pin(run))
+    };
     // Commands wait until the session is ready.
     let _ = commands.unbounded_send(Command::Prompt(prompt));
     let collect = async move {
@@ -751,7 +799,7 @@ pub async fn ask_once(spec: AgentSpec, cwd: PathBuf, prompt: String) -> Result<S
     };
     // A reply drops the connection, which stops the agent; a connection that
     // ends first has queued why, for the collector to read.
-    match futures::future::select(Box::pin(run), Box::pin(collect)).await {
+    match futures::future::select(run, Box::pin(collect)).await {
         futures::future::Either::Left(((), collect)) => collect.await,
         futures::future::Either::Right((reply, _)) => reply,
     }
@@ -759,8 +807,8 @@ pub async fn ask_once(spec: AgentSpec, cwd: PathBuf, prompt: String) -> Result<S
 
 fn failure_text(failure: Failure) -> String {
     match failure {
-        Failure::SignedOut { agent, command: Some(command) } => format!("{agent} isn't signed in. Run `{command}`"),
-        Failure::SignedOut { agent, command: None } => format!("{agent} isn't signed in"),
+        Failure::SignedOut { agent, command: Some(command), .. } => format!("{agent} isn't signed in. Run `{command}`"),
+        Failure::SignedOut { agent, command: None, .. } => format!("{agent} isn't signed in"),
         Failure::Other(message) => message,
     }
 }
@@ -1859,8 +1907,29 @@ mod tests {
     }
 
     #[test]
+    fn chatgpt_is_told_by_its_backend_and_saved_agents_stay_acp() {
+        let [claude, codex, chatgpt] = AgentSpec::defaults().try_into().unwrap();
+        assert!(chatgpt.is_chatgpt() && !claude.is_chatgpt() && !codex.is_chatgpt());
+        assert_eq!((chatgpt.name.as_str(), chatgpt.brand()), ("OpenAI", Some(crate::icons::Glyph::OpenAi)));
+        // It runs no adapter, whatever anyone renames it or types into its command.
+        let renamed = AgentSpec { name: "Codex".into(), command: "codex-acp".into(), args: vec![CLAUDE_ACP_PACKAGE.into()], ..chatgpt.clone() };
+        assert!(renamed.is_chatgpt() && !renamed.uses_codex_adapter() && !renamed.uses_claude_adapter() && !renamed.saves_picks());
+        // An agent merely called ChatGPT is still a command to run.
+        let named: AgentSpec = serde_json::from_str(r#"{"name": "ChatGPT", "command": "my-agent"}"#).unwrap();
+        assert!(!named.is_chatgpt() && named.backend == Backend::Acp);
+        // Settings from before backends read as ACP, and are written back as they were.
+        let old = r#"{"name":"Codex","command":"npx","args":["-y","@agentclientprotocol/codex-acp"]}"#;
+        let spec: AgentSpec = serde_json::from_str(old).unwrap();
+        assert_eq!(spec, codex);
+        assert_eq!(serde_json::to_string(&spec).unwrap(), old);
+        let saved = serde_json::to_string(&chatgpt).unwrap();
+        assert_eq!(saved, r#"{"name":"OpenAI","command":"","args":[],"backend":"chatgpt"}"#, "the name changed; what it is saved as did not");
+        assert_eq!(serde_json::from_str::<AgentSpec>(&saved).unwrap(), chatgpt);
+    }
+
+    #[test]
     fn the_session_prompt_carries_the_thread_rules() {
-        let [claude, codex] = AgentSpec::defaults().try_into().unwrap();
+        let [claude, codex, _chatgpt] = AgentSpec::defaults().try_into().unwrap();
         let meta = session_meta(&claude).expect("Claude gets a session prompt");
         let prompt = meta["systemPrompt"]["append"].as_str().unwrap();
         assert!(prompt.contains("only when the user asks for a new thread"), "{prompt}");
@@ -2027,13 +2096,13 @@ mod tests {
     /// Drive the stand-in agent through a model switch and a steer during a permission request.
     #[test]
     fn a_signed_out_agent_is_told_apart_with_its_sign_in_command() {
-        let [claude, codex] = AgentSpec::defaults().try_into().unwrap();
+        let [claude, codex, _chatgpt] = AgentSpec::defaults().try_into().unwrap();
         let refused = || agent_client_protocol::Error::from(ErrorCode::AUTH_REQUIRED);
-        let Failure::SignedOut { agent, command } = claude.failure(refused()) else { panic!() };
+        let Failure::SignedOut { agent, command, native: false } = claude.failure(refused()) else { panic!() };
         assert_eq!((agent.as_str(), command.as_deref()), ("Claude Code", Some("npx -y @agentclientprotocol/claude-agent-acp --cli auth login")));
         assert!(matches!(codex.failure(refused()), Failure::SignedOut { command: Some(c), .. } if c.contains("codex login")));
         let other = AgentSpec::new("Mock", "python3", &["mock-agent.py"]);
-        assert_eq!(other.failure(refused()), Failure::SignedOut { agent: "Mock".into(), command: None });
+        assert_eq!(other.failure(refused()), Failure::SignedOut { agent: "Mock".into(), command: None, native: false });
         let broken = agent_client_protocol::Error::from(ErrorCode::INTERNAL_ERROR);
         assert!(matches!(claude.failure(broken), Failure::Other(_)));
     }
@@ -2215,7 +2284,7 @@ mod tests {
         assert_eq!(next(), Event::SteerEnded(Ok(SteerOutcome::PromptRequired)));
 
         commands.unbounded_send(Command::Prompt("sign in".into())).unwrap();
-        assert_eq!(next(), Event::TurnEnded(Err(Failure::SignedOut { agent: "Mock".into(), command: None })));
+        assert_eq!(next(), Event::TurnEnded(Err(Failure::SignedOut { agent: "Mock".into(), command: None, native: false })));
     }
 
     #[test]

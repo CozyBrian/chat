@@ -35,6 +35,19 @@ pub struct Item {
     submenu: Option<Builder>,
     /// Made from the search text, so the search doesn't filter it out.
     query: bool,
+    /// A small button at the row's end, such as a favorite's star.
+    accessory: Option<Accessory>,
+}
+
+/// A button at the end of a menu row that does something besides picking the
+/// row, and leaves the menu open. While it is off it shows only on the
+/// highlighted row.
+struct Accessory {
+    icon: Icon,
+    on_icon: Icon,
+    on: bool,
+    tooltip: SharedString,
+    handler: Handler,
 }
 impl Item {
     pub fn new(label: impl Into<SharedString>) -> Self {
@@ -52,7 +65,21 @@ impl Item {
             dot: None,
             submenu: None,
             query: false,
+            accessory: None,
         }
+    }
+    /// A button at the row's end: `icon` while off, `on_icon` while `on`.
+    /// Clicking it runs `f` and leaves the menu open, the row unpicked.
+    pub fn accessory(
+        mut self,
+        icon: impl Into<Icon>,
+        on_icon: impl Into<Icon>,
+        on: bool,
+        tooltip: impl Into<SharedString>,
+        f: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.accessory = Some(Accessory { icon: icon.into(), on_icon: on_icon.into(), on, tooltip: tooltip.into(), handler: Rc::new(f) });
+        self
     }
     pub fn dot(mut self, color: u32) -> Self {
         self.dot = Some(color);
@@ -164,6 +191,19 @@ impl Menu {
         (labels, self.sub.as_ref().map(|(_, m)| m.read(cx).labels(cx).0))
     }
 
+    /// Section labels (as `# label`) and item labels, in order, an item that is
+    /// on (its accessory, such as a favorite's star) marked `*`.
+    pub fn outline(&self, cx: &App) -> Vec<String> {
+        (self.build)(cx)
+            .into_iter()
+            .filter_map(|e| match e {
+                Entry::Label(text) => Some(format!("# {text}")),
+                Entry::Item(item) => Some(format!("{}{}", item.label, if item.accessory.as_ref().is_some_and(|a| a.on) { " *" } else { "" })),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Pick the item labelled `label`, as a click on it would; whether it could be picked.
     pub fn pick(&mut self, label: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let index = self.visible(cx).iter().position(|e| matches!(e, Entry::Item(i) if i.label.as_ref() == label && !i.disabled));
@@ -250,8 +290,16 @@ impl Menu {
         if query.is_empty() {
             return entries.collect();
         }
-        entries
-            .filter(|e| match e {
+        // A section's label stays above whatever in it matches, so a match
+        // still says which section it is from.
+        let mut label = None;
+        let mut shown = Vec::new();
+        for e in entries {
+            let matches = match &e {
+                Entry::Label(_) => {
+                    label = Some(e);
+                    continue;
+                }
                 Entry::Item(i) if i.query => true,
                 Entry::Item(i) => {
                     i.label.to_lowercase().contains(&query)
@@ -263,8 +311,13 @@ impl Menu {
                             .is_some_and(|d| d.to_lowercase().contains(&query))
                 }
                 _ => false,
-            })
-            .collect()
+            };
+            if matches {
+                shown.extend(label.take());
+                shown.push(e);
+            }
+        }
+        shown
     }
     fn selectable(entries: &[Entry]) -> Vec<usize> {
         entries
@@ -515,6 +568,27 @@ impl Menu {
                                     )
                                 }),
                         )
+                        .when_some(item.accessory.filter(|a| a.on || highlighted), |s, accessory| {
+                            let Accessory { icon, on_icon, on, tooltip, handler } = accessory;
+                            s.child(
+                                div()
+                                    .id(("menu-accessory", i))
+                                    .flex_shrink_0()
+                                    .p(px(3.))
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .text_color(rgb(if on { colors.amber } else { colors.muted }))
+                                    .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(if on { colors.amber } else { colors.text })))
+                                    .child(if on { on_icon } else { icon }.size(px(13.)))
+                                    .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(w, cx))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(move |_, _, w, cx| {
+                                        cx.stop_propagation();
+                                        handler(w, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                        })
                         .when(item.checked, |s| {
                             s.child(
                                 Icon::new(IconName::Check)

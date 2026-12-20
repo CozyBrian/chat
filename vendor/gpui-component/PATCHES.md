@@ -80,3 +80,15 @@ and typing wait behind.
 `actions` is public, so the chat composer (its own text element) can handle
 `SelectLeft`, `SelectRight`, `SelectUp` and `SelectDown`, which the input's
 key bindings dispatch from there.
+
+## Smooth caret: `src/input/caret_glide.rs` (new), `element.rs`, `state.rs`
+
+`CaretGlide` slides a caret from where it was to where it belongs over 100ms,
+when `set_smooth_caret(true)` (the app's "Smooth cursor" setting) is on. It's
+exported from `input` so the chat composer glides with the same one.
+
+- `InputState::caret_glide`, reset by `set_value` so new text doesn't glide.
+- `prepaint` runs it on the caret's place with the scroll and the input's
+  origin taken out, and keeps the offset in `PrepaintState::caret_glide`;
+  `paint` adds it to the caret it draws. `last_layout.cursor_bounds` (the IME
+  and ghost text use it) stays where the caret belongs.

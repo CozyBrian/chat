@@ -1,12 +1,14 @@
 // The non-UI half lives in crates/core; re-exported here so `crate::agent`
 // and friends keep resolving across the app.
 use chat_core::{
-    agent, canvas, copy, editors, git, git_watch, graph, icons, lsp, missions, model, notify, pasteboard, project_icon, rank, reap, remote,
+    agent, canvas, chatgpt, copy, editors, git, git_watch, graph, icons, lsp, mcp, missions, model, native_tools, notify, pasteboard, project_icon, rank, reap,
+    remote,
     settings, stats, store, task, thread_tool, worktree_tool,
 };
 use chat_widgets::{menu, theme};
 mod dialog;
 mod hot_reload;
+mod keep_awake;
 mod workspace;
 use gpui::*;
 use gpui_component::{Root, TitleBar};
@@ -35,6 +37,13 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-shift-t", OpenTerminal, None),
         KeyBinding::new("cmd-shift-b", OpenBrowser, None),
         KeyBinding::new("enter", Submit, Some("Composer > Input")),
+        // What an agent is waiting to be told: yes, or no. With nothing asked, ⌘. stops the turn.
+        KeyBinding::new("cmd-enter", ApproveWaiting, None),
+        KeyBinding::new("cmd-enter", ApproveWaiting, Some("Composer > Input")),
+        KeyBinding::new("cmd-.", DeclineOrStop, None),
+        KeyBinding::new("cmd-shift-e", ToggleEffort, None),
+        KeyBinding::new("cmd-shift-e", ToggleEffort, Some("Composer > Input")),
+        KeyBinding::new("cmd-.", DeclineOrStop, Some("Composer > Input")),
         KeyBinding::new(
             "shift-enter",
             gpui_component::input::Enter { secondary: false },
@@ -129,6 +138,8 @@ fn main() {
         reap::on_signals();
         cx.on_app_quit(|_| {
             worktree_tool::cleanup();
+            chat_core::mcp::registry().shutdown();
+            native_tools::stop_jobs();
             reap::all();
             async {}
         })

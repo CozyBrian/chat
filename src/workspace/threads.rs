@@ -238,9 +238,15 @@ impl Workspace {
         }
         let agents = &self.settings.agents;
         let agent = match spec.agent.as_deref().map(str::trim) {
-            Some(name) => agents.iter().position(|a| a.name.eq_ignore_ascii_case(name)).ok_or_else(|| {
-                format!("No agent {name}. Use one of: {}.", agents.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", "))
-            })?,
+            Some(name) => {
+                let on = || agents.iter().filter(|a| self.settings.agent_enabled(a)).map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
+                let found = agents.iter().position(|a| a.name.eq_ignore_ascii_case(name)).ok_or_else(|| format!("No agent {name}. Use one of: {}.", on()))?;
+                // A provider turned off in Preferences isn't started, unless it is the caller's own.
+                if found != me.agent && !self.settings.agent_enabled(&agents[found]) {
+                    return Err(format!("{} is turned off in Preferences. Use one of: {}.", agents[found].name, on()));
+                }
+                found
+            }
             None => me.agent,
         };
         let (Some(caller_spec), Some(target)) = (agents.get(me.agent), agents.get(agent)) else {

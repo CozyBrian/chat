@@ -207,7 +207,7 @@ fn servers_open_in_the_sidebar(cx: &mut TestAppContext) {
     let _guard = E2E.lock().unwrap_or_else(|e| e.into_inner());
     let (project, config) = fixture();
     std::fs::create_dir_all(project.join(".chat")).unwrap();
-    std::fs::write(project.join(".chat/servers.json"), r#"{"Web":"sleep 30"}"#).unwrap();
+    std::fs::write(project.join(".chat/servers.json"), r#"{"Web":"read line; echo got:$line; sleep 30"}"#).unwrap();
     let mut d = boot(cx, &config);
     d.act(|s, cx| {
         s.select_project(1, cx);
@@ -239,6 +239,10 @@ fn servers_open_in_the_sidebar(cx: &mut TestAppContext) {
     let log = d.cx.debug_bounds("server-log-window").expect("the log in a window over the app");
     assert!(log.size.width > sidebar.size.width * 2. && log.left() < sidebar.left(), "the window is wider than the sidebar");
     assert!(d.read(|s| s.run_log.is_open()));
+    // Keys typed over the window go to the server, as at its terminal.
+    assert!(d.cx.debug_bounds("server-log-typing").is_some(), "the window says typing reaches the server");
+    d.keys("h i enter");
+    d.wait("the server to read the typed line", 5, |d| d.read(|s| s.run_log_text().is_some_and(|t| t.contains("got:hi"))));
     d.keys("escape");
     assert!(d.read(|s| !s.run_log.is_open()));
     // (The harness keeps a drawn element's bounds after it's gone: the state is what says it went.)
@@ -4335,6 +4339,622 @@ fn interrupt_stops_the_turn(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
+/// An OpenAI thread in a project builds: it reads a file for the model and
+/// makes the edit with nothing to click, shows the change on its card, and
+/// asks only when one of the person's rules says to. A question is answered
+/// from the keyboard as from the mouse, Plan changes nothing, the composer
+/// carries no usage chip or approval notice, and all of it is kept with the
+/// thread.
+#[gpui::test]
+fn an_openai_thread_builds_without_a_click_and_asks_only_when_a_rule_says_to(cx: &mut TestAppContext) {
+    use crate::agent::{Role, Status};
+    use crate::chatgpt::testing::{self, Fixture, call, message, output_stream};
+    use crate::model::{Block, ThreadState, tools};
+    use crate::native_tools::permission::{Effect, Rule, Store};
+    use serde_json::json;
+    const MATH: &str = "pub fn add(a: i32, b: i32) -> i32 {\n    a - b\n}\n";
+    const RESPONSES: &str = "/v1/responses";
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let math = project.join("src/math.rs");
+    std::fs::write(&math, MATH).unwrap();
+    // OpenAI's part is played on this machine: an account signed in on its plan, and a model that fixes the sign.
+    let openai = testing::block_on(Fixture::start());
+    let (service, _secrets, _accounts) = testing::block_on(openai.signed_in("e2e-build"));
+    openai.answer("POST", RESPONSES, |request| {
+        let body = request.json();
+        let input = body["input"].as_array().unwrap();
+        let said = input.iter().rposition(|item| item["role"] == "user").unwrap();
+        let done: Vec<serde_json::Value> =
+            input[said + 1..].iter().filter(|item| item["type"] == "function_call_output").map(|item| serde_json::from_str(item["output"].as_str().unwrap()).unwrap()).collect();
+        match done.len() {
+            0 => output_stream(&[call("read", "read_file", json!({"root": null, "path": "src/math.rs", "start_line": null, "line_count": null}))]),
+            1 => {
+                let edit = json!({"root": null, "path": "src/math.rs", "expected_revision": done[0]["revision"], "old_text": "a - b", "new_text": "a + b"});
+                output_stream(&[message("I'll fix the sign."), call("edit", "edit_file", edit)])
+            }
+            _ => output_stream(&[message(&format!("The edit came back {}.", done[1]["status"].as_str().unwrap()))]),
+        }
+    });
+
+    let mut d = boot(cx, &config);
+    d.settle();
+    let ws = d.ws.clone();
+    let say = |d: &mut Driver, text: &str| {
+        d.cx.update(|window, cx| {
+            ws.update(cx, |s, cx| {
+                s.composer.update(cx, |c, cx| c.set_value(text, window, cx));
+                s.submit(&super::Submit, window, cx);
+            })
+        });
+    };
+    // The person's rules, as the app keeps them: none yet, so Chat's defaults.
+    let rules = Store::memory();
+    let (signed_in, kept) = (service.clone(), rules.clone());
+    d.act(move |s, _| {
+        s.chatgpt = signed_in;
+        s.permissions = kept;
+    });
+    d.cx.dispatch_action(super::NewThread);
+    d.settle();
+    d.act(|s, cx| s.set_agent(1, cx));
+    d.wait("the OpenAI session", 10, |d| d.read(|s| s.current_thread().is_some_and(|t| t.ready && t.settings.iter().any(|x| x.role == Role::Model))));
+    let mode = |d: &mut Driver| d.read(|s| s.current_thread().unwrap().settings.iter().find(|x| x.role == Role::Mode).cloned());
+    let offered = mode(&mut d).unwrap();
+    assert_eq!(offered.current, "build", "a new thread in a project builds");
+    assert_eq!(offered.choices.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Build", "Plan"], "and there are exactly two modes");
+    assert_eq!(d.read(|s| s.agent_name(s.current_thread().unwrap()).to_string()), "OpenAI");
+    // A connected account that is working has nothing beside the picker: no plan chip, no notice, no usage link.
+    for gone in ["chatgpt-chip-plan", "chatgpt-chip-mode-build", "chatgpt-chip-mode-code", "chatgpt-chip-usage", "chatgpt-chip-sign-in", "chatgpt-chip-trouble"] {
+        assert!(d.cx.debug_bounds(gone).is_none(), "{gone}");
+    }
+
+    // What is waiting to be answered: its id, what it asks, the call it is about, and the answers on offer.
+    let asked = |d: &mut Driver| {
+        d.read(|s| {
+            s.current_thread().unwrap().blocks.iter().rev().find_map(|b| match b {
+                Block::Permission(p) if p.chosen.is_none() => Some((p.id, p.title.clone(), p.tool.clone(), p.answers.iter().map(|a| a.name.clone()).collect::<Vec<_>>())),
+                _ => None,
+            })
+        })
+    };
+    let questions = |d: &mut Driver| d.read(|s| s.current_thread().unwrap().blocks.iter().filter(|b| matches!(b, Block::Permission(_))).count());
+    let edit_card = |d: &mut Driver| {
+        d.read(|s| tools(&s.current_thread().unwrap().blocks).into_iter().rev().find(|t| t.id == "edit").map(|t| (t.title.clone(), t.status, t.diffs.clone())))
+    };
+    let last_said = |d: &mut Driver| {
+        d.read(|s| s.current_thread().unwrap().blocks.iter().rev().find_map(|b| if let Block::Text(text) = b { Some(text.to_string()) } else { None }).unwrap_or_default())
+    };
+    let done = |d: &mut Driver| d.read(|s| s.current_thread().is_some_and(|t| t.state == ThreadState::Done));
+
+    // Asked for a fix, it reads the file and makes the edit. Nothing is asked: not before the first
+    // message, not before the read, not before the write.
+    say(&mut d, "Fix add");
+    d.wait("the turn to finish", 20, |d| done(d) && last_said(d).starts_with("The edit came back"));
+    assert_eq!(std::fs::read_to_string(&math).unwrap(), MATH.replace("a - b", "a + b"), "the edit was made");
+    assert_eq!((last_said(&mut d).as_str(), questions(&mut d)), ("The edit came back ok.", 0));
+    let (card_title, status, diffs) = edit_card(&mut d).unwrap();
+    assert_eq!((card_title.as_str(), status, diffs.len()), ("Edit src/math.rs", Status::Done, 1), "and its card shows what changed");
+    assert_eq!((diffs[0].path.as_path(), diffs[0].old.as_deref(), diffs[0].new.as_str()), (math.as_path(), Some(MATH), MATH.replace("a - b", "a + b").as_str()));
+    let read = d.read(|s| tools(&s.current_thread().unwrap().blocks).into_iter().find(|t| t.id == "read").map(|t| (t.title.clone(), t.status)));
+    assert_eq!(read, Some(("Read src/math.rs".to_string(), Status::Done)));
+
+    // The change can be taken back from its card: the file is as it was, and the thread says so.
+    let undo = d.cx.debug_bounds("undo-edit").expect("an Undo on the applied edit's card");
+    // The button sits at the row's right end.
+    d.cx.simulate_click(point(undo.right() - px(16.), undo.center().y), Modifiers::none());
+    d.settle();
+    assert_eq!(std::fs::read_to_string(&math).unwrap(), MATH, "undone");
+    let noticed = d.read(|s| s.current_thread().unwrap().blocks.iter().rev().find_map(|b| if let Block::Notice(n) = b { Some(n.clone()) } else { None }));
+    assert!(noticed.is_some_and(|n| n.starts_with("Undid “Edit src/math.rs”: 1 file put back")));
+    // The card now reads as undone, so it offers no Undo (GPUI keeps old frames' debug bounds, so this is read from the thread).
+    let card = d.read(|s| crate::model::tools(&s.current_thread().unwrap().blocks).into_iter().find(|t| t.id == "edit").map(|t| t.output.clone()));
+    assert_eq!(card.as_deref(), Some(crate::native_tools::UNDONE));
+    // And asked again, it changes nothing: the file is no longer as the edit left it.
+    let thread_id = d.read(|s| s.current_thread().unwrap().id);
+    d.act(move |s, cx| s.undo_change(thread_id, "edit", cx));
+    assert_eq!(std::fs::read_to_string(&math).unwrap(), MATH);
+    let noticed = d.read(|s| s.current_thread().unwrap().blocks.iter().rev().find_map(|b| if let Block::Notice(n) = b { Some(n.clone()) } else { None }));
+    assert!(noticed.is_some_and(|n| n.contains("Couldn't undo") && n.contains("has changed since")));
+
+    // The person adds a rule: ask before any edit. Now the same request waits, with the whole change on its card.
+    rules.set_rules(None, vec![Rule::new("edit", "*", Effect::Ask)]);
+    std::fs::write(&math, MATH).unwrap();
+    say(&mut d, "Fix add again");
+    d.wait("the edit to be asked about", 20, |d| asked(d).is_some_and(|(_, _, tool, _)| tool == "edit"));
+    let (_, title, _, answers) = asked(&mut d).unwrap();
+    assert_eq!(title, "Change `src/math.rs`? “Allow always” saves edit `src/math.rs` for this project.");
+    assert_eq!(answers, ["Allow once", "Allow always", "Reject"]);
+    let (_, status, diffs) = edit_card(&mut d).unwrap();
+    assert_eq!((status, diffs.len()), (Status::Pending, 1));
+    assert_eq!(std::fs::read_to_string(&math).unwrap(), MATH, "nothing is written while the question stands");
+    assert!(d.read(|s| s.current_thread().unwrap().state == ThreadState::Waiting));
+    // No, from the keyboard: nothing changes, and as in OpenCode the no ends the turn.
+    d.cx.dispatch_action(super::DeclineOrStop);
+    d.wait("the declined turn to end", 20, |d| d.read(|s| !s.current_thread().unwrap().state.busy()));
+    assert_eq!(std::fs::read_to_string(&math).unwrap(), MATH);
+    assert_eq!(edit_card(&mut d).unwrap().1, Status::Failed, "a declined edit doesn't read as applied");
+
+    // Asked again and told yes, with the mouse, on the button the question offers.
+    say(&mut d, "Go on then");
+    d.wait("the edit to be asked about again", 20, |d| asked(d).is_some_and(|(_, _, tool, _)| tool == "edit"));
+    let thread = d.read(|s| s.current_thread().unwrap().id);
+    let button: &'static str = Box::leak(format!("permission-allow-{thread}").into_boxed_str());
+    let allow = d.cx.debug_bounds(button).expect("the question's first answer is a button to say yes with");
+    d.cx.simulate_click(allow.center(), Modifiers::none());
+    d.wait("the allowed turn to finish", 20, |d| done(d) && last_said(d) == "The edit came back ok.");
+    assert_eq!(std::fs::read_to_string(&math).unwrap(), MATH.replace("a - b", "a + b"), "what was shown is what was written");
+    // And yes for good, from the keyboard's "approve": the first answer is once, so nothing is saved by it.
+    assert!(rules.saved().projects.is_empty(), "once is once");
+
+    // Switched to Plan: the same thread, the same request, and nothing changes or is asked.
+    rules.set_rules(None, Vec::new());
+    std::fs::write(&math, MATH).unwrap();
+    d.act(|s, cx| s.set_setting("mode".into(), "plan".into(), cx));
+    d.wait("the mode to change", 5, |d| mode(d).is_some_and(|m| m.current == "plan"));
+    let before = questions(&mut d);
+    say(&mut d, "Fix add in plan");
+    d.wait("the plan's reply", 20, |d| done(d) && last_said(d) == "The edit came back denied.");
+    assert_eq!((std::fs::read_to_string(&math).unwrap().as_str(), questions(&mut d)), (MATH, before));
+    let sent = openai.last("POST", RESPONSES).json();
+    assert!(sent["instructions"].as_str().unwrap().contains("Plan mode"));
+    let offered: Vec<&str> = sent["tools"][0]["tools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
+    // As in OpenCode, Plan's edit tools stay on offer for its plans folder, and its rules refuse edits elsewhere.
+    assert!(offered.contains(&"read_file") && offered.contains(&"edit_file"), "{offered:?}");
+    let plans = sent["instructions"].as_str().unwrap();
+    assert!(plans.contains("write them only in the `plans` root"), "{plans}");
+    assert!(sent["input"].as_array().unwrap().len() > 10, "the thread's earlier turns go along: switching modes keeps the thread");
+
+    // The thread keeps its mode and its session, and the app's own database holds what was sent and came back.
+    let (session, picks) = d.read(|s| {
+        let t = s.current_thread().unwrap();
+        (t.session_id.clone().unwrap(), t.current_picks())
+    });
+    assert!(picks.contains(&("mode".to_string(), "plan".to_string())), "{picks:?}");
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let kept = d.read(|s| s.store.as_ref().unwrap().chatgpt_history().load(&session).unwrap());
+    assert_eq!(kept.profile, service.active_profile().map(|p| p.id));
+    let calls: Vec<String> = kept.items.iter().filter_map(|item| item.call()).map(|call| call.name).collect();
+    assert_eq!(calls, ["read_file", "edit_file"].repeat(4));
+    let results = kept.items.iter().filter(|item| matches!(item, crate::chatgpt::Item::Result { .. })).count();
+    assert_eq!(results, 8, "every call has its result on disk");
+    drop(d);
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// An OpenAI thread reaches the project's other threads through the app,
+/// as every agent does: it can list them, and the app, not the model,
+/// refuses to let a thread in Plan start one that builds.
+#[gpui::test]
+fn an_openai_thread_uses_the_apps_thread_tools_under_the_apps_rules(cx: &mut TestAppContext) {
+    use crate::agent::Role;
+    use crate::chatgpt::testing::{self, Fixture, call, message, output_stream};
+    use crate::model::ThreadState;
+    use serde_json::json;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let openai = testing::block_on(Fixture::start());
+    let (service, _secrets, _accounts) = testing::block_on(openai.signed_in("e2e-threads"));
+    openai.answer("POST", "/v1/responses", |request| {
+        let body = request.json();
+        let offered: Vec<String> = body["tools"][0]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
+        let input = body["input"].as_array().unwrap();
+        let said = input.iter().rposition(|item| item["role"] == "user").unwrap();
+        let done: Vec<serde_json::Value> =
+            input[said + 1..].iter().filter(|item| item["type"] == "function_call_output").map(|item| serde_json::from_str(item["output"].as_str().unwrap()).unwrap()).collect();
+        match done.len() {
+            0 => {
+                assert!(offered.contains(&"thread_list".to_string()) && offered.contains(&"thread_launch".to_string()), "{offered:?}");
+                output_stream(&[call("list", "thread_list", json!({"limit": 10}))])
+            }
+            1 => output_stream(&[call("launch", "thread_launch", json!({"message": "Implement it", "mode": "build"}))]),
+            _ => output_stream(&[message(&format!("list={} launch={}: {}", done[0]["status"], done[1]["status"], done[1]["message"].as_str().unwrap_or("")))]),
+        }
+    });
+    let mut d = boot(cx, &config);
+    d.settle();
+    let signed_in = service.clone();
+    d.act(move |s, _| s.chatgpt = signed_in);
+    d.cx.dispatch_action(super::NewThread);
+    d.settle();
+    d.act(|s, cx| s.set_agent(1, cx));
+    d.wait("the OpenAI session", 10, |d| d.read(|s| s.current_thread().is_some_and(|t| t.ready && t.settings.iter().any(|x| x.role == Role::Model))));
+    d.act(|s, cx| s.set_setting("mode".into(), "plan".into(), cx));
+    d.wait("Plan", 5, |d| d.read(|s| s.setting(Role::Mode).is_some_and(|m| m.current == "plan")));
+    let threads_before = d.read(|s| s.projects[s.project].threads.len());
+    let ws = d.ws.clone();
+    d.cx.update(|window, cx| {
+        ws.update(cx, |s, cx| {
+            s.composer.update(cx, |c, cx| c.set_value("Hand the implementation to another thread", window, cx));
+            s.submit(&super::Submit, window, cx);
+        })
+    });
+    let said = |d: &mut Driver| {
+        d.read(|s| s.current_thread().unwrap().blocks.iter().rev().find_map(|b| if let crate::model::Block::Text(t) = b { Some(t.to_string()) } else { None }).unwrap_or_default())
+    };
+    d.wait("the turn", 30, |d| d.read(|s| s.current_thread().is_some_and(|t| t.state == ThreadState::Done)) && said(d).starts_with("list="));
+    let said = said(&mut d);
+    assert!(said.starts_with("list=\"ok\" launch=\"error\""), "{said}");
+    assert!(said.contains("mode_escalation_denied") || said.contains("allow more than your own mode"), "the app's own refusal: {said}");
+    assert_eq!(d.read(|s| s.projects[s.project].threads.len()), threads_before, "no thread was started");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// The composer of an OpenAI thread reads `[OpenAI · model · effort] [Build]`
+/// and nothing more, legible with a long model name in a narrow window and a
+/// wide one. The effort slider opens and moves from the keyboard, and what it
+/// shows is what the next request sends.
+#[gpui::test]
+fn the_composer_names_openai_its_model_and_effort_and_the_slider_works_from_the_keyboard(cx: &mut TestAppContext) {
+    use crate::agent::Role;
+    use crate::chatgpt::testing::{self, Fixture};
+    use serde_json::json;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let openai = testing::block_on(Fixture::start());
+    let (service, _secrets, _accounts) = testing::block_on(openai.signed_in("e2e-effort"));
+    let levels = json!([{"effort": "low"}, {"effort": "medium"}, {"effort": "high"}, {"effort": "xhigh"}]);
+    openai.on(
+        "GET",
+        "/v1/models",
+        testing::json(200, json!({"models": [
+            {"slug": "gpt-long", "display_name": "GPT Extremely Long Model Name For Testing Truncation", "visibility": "list", "context_window": 200000,
+             "supported_reasoning_levels": levels, "default_reasoning_level": "medium"},
+        ]})),
+    );
+    let account = service.active_profile().unwrap().id;
+    testing::block_on(service.models(&account, true)).unwrap();
+    openai.on("POST", "/v1/responses", testing::reply_stream(&["Done."]));
+
+    let mut d = boot(cx, &config);
+    d.settle();
+    let signed_in = service.clone();
+    d.act(move |s, _| s.chatgpt = signed_in);
+    d.cx.dispatch_action(super::NewThread);
+    d.settle();
+    d.act(|s, cx| s.set_agent(1, cx));
+    d.wait("the OpenAI session", 10, |d| d.read(|s| s.current_thread().is_some_and(|t| t.ready && t.settings.iter().any(|x| x.role == Role::Effort))));
+    let effort = |d: &mut Driver| d.read(|s| s.setting(Role::Effort).map(|e| (e.current.clone(), e.current_name().to_string())));
+    assert_eq!(effort(&mut d), Some(("default".to_string(), "Default".to_string())));
+
+    // Every control is on one line, inside the composer, each wide enough to read, from a narrow
+    // window to a wide one. Narrower still, with the sidebars open, the model's name gives way and
+    // nothing spills.
+    for size in [gpui::size(px(1000.), px(700.)), gpui::size(px(1600.), px(1000.))] {
+        d.cx.simulate_resize(size);
+        d.settle();
+        let composer = d.cx.debug_bounds("composer").expect("the composer");
+        let pills: Vec<_> = ["attach-files", "mode-button", "model-button", "effort-button", "send"]
+            .into_iter()
+            .map(|id| (id, d.cx.debug_bounds(id).unwrap_or_else(|| panic!("{id} at {size:?}"))))
+            .collect();
+        for (id, at) in &pills {
+            assert!(at.left() >= composer.left() && at.right() <= composer.right(), "{id} {at:?} outside {composer:?} at {size:?}");
+            assert!(at.size.width >= px(24.), "{id} is too narrow to read at {size:?}: {at:?}");
+        }
+        let row = pills[0].1.center().y;
+        for (id, at) in &pills[1..] {
+            assert!((at.center().y - row).abs() < px(4.), "{id} isn't on the controls' line at {size:?}: {pills:?} in {composer:?}");
+        }
+        // Left to right, as for every provider: the mode, then the model (with the provider's
+        // mark) and its effort. There's no provider picker: the model picker lists them all.
+        let x = |id: &str| pills.iter().find(|(name, _)| *name == id).unwrap().1.left();
+        assert!(x("mode-button") < x("model-button") && x("model-button") < x("effort-button"));
+        assert!(d.cx.debug_bounds("agent-button").is_none());
+        for gone in ["chatgpt-chip-plan", "chatgpt-chip-usage", "chatgpt-chip-sign-in"] {
+            assert!(d.cx.debug_bounds(gone).is_none(), "{gone}");
+        }
+    }
+    d.cx.simulate_resize(gpui::size(px(760.), px(640.)));
+    d.settle();
+    let composer = d.cx.debug_bounds("composer").expect("the composer");
+    for id in ["attach-files", "mode-button", "model-button", "effort-button", "send"] {
+        let at = d.cx.debug_bounds(id).unwrap_or_else(|| panic!("{id} when narrow"));
+        assert!(at.left() >= composer.left() && at.right() <= composer.right() && at.bottom() <= composer.bottom(), "{id} {at:?} spills out of {composer:?}");
+    }
+    d.cx.simulate_resize(gpui::size(px(1000.), px(700.)));
+    d.settle();
+    assert_eq!(d.read(|s| s.agent_name(s.current_thread().unwrap()).to_string()), "OpenAI");
+
+    // ⌘⇧E opens the slider; → moves a stop at a time, End and Home go to the ends, ↩ closes it.
+    let ws = d.ws.clone();
+    d.cx.update(|window, cx| {
+        let input = ws.read(cx).composer.clone();
+        input.update(cx, |input, cx| input.focus(window, cx));
+    });
+    d.settle();
+    d.keys("cmd-shift-e");
+    assert!(d.read(|s| s.effort_open));
+    d.keys("right right");
+    assert_eq!(effort(&mut d).unwrap().0, "medium");
+    d.keys("end");
+    assert_eq!(effort(&mut d).unwrap(), ("xhigh".to_string(), "Extra high".to_string()));
+    d.keys("left");
+    assert_eq!(effort(&mut d).unwrap().0, "high");
+    d.keys("enter");
+    assert!(!d.read(|s| s.effort_open));
+    let typed = d.cx.update(|_, cx| ws.read(cx).composer.read(cx).value().to_string());
+    assert_eq!(typed, "", "the keys moved the slider, not the caret, and typed nothing");
+    d.wait("the pick to be said back", 5, |d| d.read(|s| s.current_thread().unwrap().settings.iter().any(|x| x.role == Role::Effort && x.current == "high")));
+    // The composer shows it, and the next message sends it.
+    let ws = d.ws.clone();
+    d.cx.update(|window, cx| {
+        ws.update(cx, |s, cx| {
+            s.composer.update(cx, |c, cx| c.set_value("Think about it", window, cx));
+            s.submit(&super::Submit, window, cx);
+        })
+    });
+    d.wait("the reply", 10, |d| d.read(|s| s.current_thread().is_some_and(|t| t.state == crate::model::ThreadState::Done)));
+    assert_eq!(openai.last("POST", "/v1/responses").json()["reasoning"], json!({"effort": "high"}));
+    // And it is what new threads in this project start on.
+    let picks = d.read(|s| s.settings.project_picks.values().flat_map(|by| by.get("OpenAI").cloned()).next());
+    assert!(picks.is_some_and(|p| p.contains(&("reasoning_effort".to_string(), "high".to_string()))));
+    d.keys("cmd-shift-e");
+    d.keys("home");
+    assert_eq!(effort(&mut d).unwrap().0, "default");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// Settings saved before the OpenAI provider existed gain it beside the agents already
+/// there, which work as they did. A thread switched to it, with nobody signed
+/// in, offers the sign-in by the composer; a message sent starts no process
+/// and reaches no network, and the transcript gives the button rather than a
+/// terminal command. Settings has the page it all lives on.
+#[gpui::test]
+fn an_openai_thread_offers_sign_in_beside_the_agents_that_were_there(cx: &mut TestAppContext) {
+    use crate::model::{Block, ThreadState};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let ws = d.ws.clone();
+    let agents = d.read(|s| s.settings.agents.iter().map(|a| (a.name.clone(), a.is_chatgpt())).collect::<Vec<_>>());
+    assert_eq!(agents, [("Mock".to_string(), false), ("OpenAI".to_string(), true)], "the saved agent keeps its place");
+    let say = |d: &mut Driver, text: &str| {
+        d.cx.update(|window, cx| {
+            ws.update(cx, |s, cx| {
+                s.composer.update(cx, |c, cx| c.set_value(text, window, cx));
+                s.submit(&super::Submit, window, cx);
+            })
+        });
+    };
+    // The ACP agent answers as before, and has no sign-in chip.
+    say(&mut d, "explain it");
+    d.wait("the stand-in agent's reply", 60, |d| d.read(|s| s.current_thread().is_some_and(|t| t.state == ThreadState::Done)));
+    assert!(d.read(|s| s.current_thread().unwrap().blocks.iter().any(|b| matches!(b, Block::Text(_)))));
+    assert!(d.cx.debug_bounds("chatgpt-chip-sign-in").is_none());
+
+    // A new thread on OpenAI: its session opens at once, with no model to pick and the sign-in offered.
+    d.cx.dispatch_action(super::NewThread);
+    d.settle();
+    d.act(|s, cx| s.set_agent(1, cx));
+    d.wait("the OpenAI session", 10, |d| d.read(|s| s.current_thread().is_some_and(|t| t.ready)));
+    // A thread in a project has its modes to choose from whoever is signed in; the model comes with an account.
+    let roles = d.read(|s| s.current_thread().unwrap().settings.iter().map(|x| x.role).collect::<Vec<_>>());
+    assert_eq!(roles, [crate::agent::Role::Mode], "no model picker without a usable account");
+    assert!(d.read(|s| s.current_thread().unwrap().session_id.as_deref().is_some_and(|id| id.starts_with("chatgpt-"))));
+    assert!(d.cx.debug_bounds("chatgpt-chip-sign-in").is_some(), "the composer offers Continue with ChatGPT");
+
+    say(&mut d, "Remember the word marigold");
+    d.wait("the turn to end", 10, |d| d.read(|s| s.current_thread().is_some_and(|t| t.state == ThreadState::Failed)));
+    let blocks = d.read(|s| {
+        s.current_thread().unwrap().blocks.iter().map(|b| match b {
+            Block::User(_) => "user",
+            Block::SignIn { native: true, command: None, .. } => "sign in with ChatGPT",
+            Block::TurnEnded { .. } => "ended",
+            _ => "other",
+        }).collect::<Vec<_>>()
+    });
+    assert_eq!(blocks, ["user", "sign in with ChatGPT", "ended"]);
+    assert!(d.read(|s| s.current_thread().unwrap().problem.is_none()), "the session stays open to try again once signed in");
+    assert!(d.read(|s| s.current_thread().unwrap().session.is_some()));
+
+    // Settings has the OpenAI page, with the sign-in on it, and a page for the permission rules.
+    d.act(|s, cx| {
+        s.prefs_open = true;
+        s.prefs_motion = s.prefs_motion.toward(true, 0);
+        s.prefs_section = super::preferences::Section::ChatGpt;
+        cx.notify();
+    });
+    d.wait("Settings to settle", 2, |d| d.read(|s| s.prefs_motion.finished()));
+    assert!(d.cx.debug_bounds("pref-row:Continue with ChatGPT").is_some());
+    assert!(d.cx.debug_bounds("pref-row:Sign in with ChatGPT").is_none());
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// Settings → OpenAI draws the accounts from the accounts file alone: who is
+/// signed in, which is in use, and what each needs. Nothing here reads a token.
+#[gpui::test]
+fn settings_list_the_openai_accounts(cx: &mut TestAppContext) {
+    use crate::chatgpt::AccountStatus;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    // As two sign-ins would leave it: one in use on its plan, one signed out.
+    let profile = |id: &str, email: &str, scopes: &[&str], link: &str| {
+        serde_json::json!({
+            "id": id, "client_id": format!("oaiapp_{id}"), "issuer": "https://auth.openai.com", "subject": format!("user-{id}"),
+            "email": email, "scopes": scopes, "link": link,
+        })
+    };
+    let accounts = serde_json::json!({
+        "host_id": "urn:uuid:11111111-2222-4333-8444-555555555555",
+        "active": "aaa",
+        "profiles": [
+            profile("aaa", "ada@example.com", &["openid", "chatgpt.tokens.use.direct"], "connected"),
+            profile("bbb", "grace@example.com", &["openid", "chatgpt.tokens.use.direct"], "signed_out"),
+            profile("ccc", "edsger@example.com", &["openid", "profile", "email"], "connected"),
+        ],
+    });
+    std::fs::write(config.join("chatgpt.json"), accounts.to_string()).unwrap();
+    let mut d = boot(cx, &config);
+    d.settle();
+    d.act(|s, cx| {
+        // The app shares one service for its whole life; this one reads the file just written.
+        s.chatgpt = std::sync::Arc::new(crate::chatgpt::Service::open());
+        s.prefs_open = true;
+        s.prefs_motion = s.prefs_motion.toward(true, 0);
+        s.prefs_section = super::preferences::Section::ChatGpt;
+        cx.notify();
+    });
+    d.wait("Settings to settle", 2, |d| d.read(|s| s.prefs_motion.finished()));
+    let snapshot = d.read(|s| s.chatgpt.snapshot());
+    let shown: Vec<_> = snapshot.accounts.iter().map(|a| (a.label.as_str(), a.status, a.active)).collect();
+    assert_eq!(
+        shown,
+        [
+            ("ada@example.com", AccountStatus::Connected, true),
+            ("grace@example.com", AccountStatus::SignedOut, false),
+            ("edsger@example.com", AccountStatus::PlanDisabled, false),
+        ]
+    );
+    assert!(snapshot.signing_in.is_none());
+
+    // The page drew: its sign-in row, then a row for each account, one under
+    // the other, each inside the dialog and wide enough to read.
+    let dialog = d.cx.debug_bounds("preferences-dialog").expect("the settings dialog");
+    let top = d.cx.debug_bounds("pref-row:Continue with ChatGPT").expect("the sign-in row");
+    let rows: Vec<_> = ["chatgpt-account-aaa", "chatgpt-account-bbb", "chatgpt-account-ccc"]
+        .into_iter()
+        .map(|row| d.cx.debug_bounds(row).expect("an account's row"))
+        .collect();
+    let mut above = top.bottom();
+    for row in &rows {
+        assert!(row.top() >= above, "rows don't overlap: {row:?} starts above {above:?}");
+        assert!(row.left() >= dialog.left() && row.right() <= dialog.right(), "{row:?} is outside {dialog:?}");
+        assert!(row.size.width > px(400.) && row.size.height > px(30.), "{row:?}");
+        above = row.bottom();
+    }
+    assert!(rows[0].bottom() <= dialog.bottom(), "the account in use shows without scrolling");
+
+    // Opening the page signed nobody in or out, and the accounts file is as it was: the same
+    // registrations under the same ids, whatever the provider is called now.
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(config.join("chatgpt.json")).unwrap()).unwrap();
+    assert_eq!(saved["host_id"], accounts["host_id"], "the host id is kept as it was");
+    assert_eq!((&saved["active"], saved["profiles"].as_array().unwrap().len()), (&accounts["active"], 3));
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// Settings → MCP lists the servers configured for the project with where
+/// each came from, starts them on request, and holds a repository's own
+/// server back until it is approved.
+#[gpui::test]
+fn settings_list_mcp_servers_start_them_and_hold_a_repositorys_back(cx: &mut TestAppContext) {
+    use crate::mcp::{
+        State,
+        config::{Own, Source},
+    };
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    // Nowhere near the person's own servers: an empty home, and Chat's own list with a stand-in.
+    let home = project.parent().unwrap().join("mcp-home");
+    std::fs::create_dir_all(&home).unwrap();
+    // SAFETY: tests that read settings from disk hold `E2E` while they do.
+    unsafe { std::env::set_var("CHAT_MCP_HOME", &home) };
+    let script = project.parent().unwrap().join("stand-in.pl");
+    std::fs::write(&script, crate::mcp::client::tests_server()).unwrap();
+    let own = serde_json::json!({"servers": {"stand-in": {"type": "stdio", "command": "perl", "args": [script.to_string_lossy()]}}});
+    std::fs::write(config.join("mcp.json"), own.to_string()).unwrap();
+    std::fs::write(project.join(".mcp.json"), serde_json::json!({"mcpServers": {"repo-tool": {"command": "./not-run"}}}).to_string()).unwrap();
+    let mut d = boot(cx, &config);
+    d.settle();
+    d.act(|s, cx| {
+        s.prefs_open = true;
+        s.prefs_motion = s.prefs_motion.toward(true, 0);
+        s.prefs_section = super::preferences::Section::Mcp;
+        cx.notify();
+    });
+    d.wait("Settings to settle", 2, |d| d.read(|s| s.prefs_motion.finished()));
+    assert!(d.cx.debug_bounds("mcp-server-stand-in").is_some() && d.cx.debug_bounds("mcp-server-repo-tool").is_some());
+    let main = d.read(|s| s.mcp_project());
+    let listed = crate::mcp::statuses(main.as_deref());
+    let shown: Vec<(&str, Source, bool, bool)> = listed.iter().map(|(spec, running)| (spec.name.as_str(), spec.source, spec.needs_approval, running.is_some())).collect();
+    assert_eq!(shown, [("stand-in", Source::Chat, false, false), ("repo-tool", Source::ProjectFile, true, false)], "looking starts nothing");
+    // Started, the stand-in runs; the repository's server doesn't, until approved.
+    crate::mcp::start(main.as_deref());
+    d.wait("the stand-in to start", 20, |_| crate::mcp::statuses(main.as_deref()).iter().any(|(spec, running)| spec.name == "stand-in" && running.as_ref().is_some_and(|r| matches!(r.state(), State::Ready { .. }))));
+    assert!(crate::mcp::statuses(main.as_deref()).iter().all(|(spec, running)| spec.name != "repo-tool" || running.is_none()));
+    let approval = Own::approval(main.as_deref().unwrap(), "repo-tool");
+    d.act(|s, cx| s.change_mcp(|own| own.approved.push(approval), cx));
+    let after = crate::mcp::statuses(main.as_deref());
+    assert!(after.iter().any(|(spec, _)| spec.name == "repo-tool" && spec.usable()), "approved for this project");
+    assert!(Own::load().approved.iter().any(|a| a.ends_with("::repo-tool")));
+    crate::mcp::registry().shutdown();
+    unsafe { std::env::remove_var("CHAT_MCP_HOME") };
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// Settings → Permissions shows the rules in the order they apply, takes a
+/// new one, and lists what "Allow always" has saved for the project on show.
+#[gpui::test]
+fn settings_show_and_edit_the_permission_rules(cx: &mut TestAppContext) {
+    use crate::native_tools::permission::{Effect, Rule, Store};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let rules = Store::memory();
+    let kept = rules.clone();
+    d.act(move |s, cx| {
+        s.permissions = kept;
+        s.prefs_open = true;
+        s.prefs_motion = s.prefs_motion.toward(true, 0);
+        s.prefs_section = super::preferences::Section::Permissions;
+        cx.notify();
+    });
+    d.wait("Settings to settle", 2, |d| d.read(|s| s.prefs_motion.finished()));
+    // OpenCode's defaults, and nothing else: four rows, none of them the person's.
+    let shown = |d: &mut Driver| (0..12).take_while(|i| d.cx.debug_bounds(Box::leak(format!("perm-rule-{i}").into_boxed_str())).is_some()).count();
+    assert_eq!(shown(&mut d), 4);
+    assert!(d.cx.debug_bounds("perm-grant-0").is_none());
+
+    // A rule written into the page's own controls is kept, for every project, after the defaults.
+    d.cx.update(|window, cx| {
+        d.ws.update(cx, |s, cx| {
+            s.perm_action = "shell".into();
+            s.perm_effect = Effect::Deny;
+            s.perm_resource.update(cx, |input, cx| input.set_value("git push *", window, cx));
+            s.commit_permission_rule(window, cx);
+        })
+    });
+    d.settle();
+    assert_eq!(rules.saved().rules, [Rule::new("shell", "git push *", Effect::Deny)]);
+    assert_eq!(shown(&mut d), 5);
+    // For the project on show: its own rules come last, and its saved approvals are listed to take back.
+    let key = d.read(|s| s.projects[s.project].key());
+    rules.grant(&key, &[("shell".into(), "cargo test *".into())]);
+    d.cx.update(|window, cx| {
+        d.ws.update(cx, |s, cx| {
+            s.perm_scope = super::permissions_view::PermScope::Project;
+            s.perm_action = "edit".into();
+            s.perm_effect = Effect::Ask;
+            s.perm_resource.update(cx, |input, cx| input.set_value("vendor/*", window, cx));
+            s.commit_permission_rule(window, cx);
+        })
+    });
+    d.settle();
+    let saved = rules.saved();
+    assert_eq!(saved.rules.len(), 1, "everyone's rules are as they were");
+    assert_eq!(saved.projects[&key].rules, [Rule::new("edit", "vendor/*", Effect::Ask)]);
+    assert_eq!(shown(&mut d), 6);
+    assert!(d.cx.debug_bounds("perm-grant-0").is_some() && d.cx.debug_bounds("perm-grant-1").is_none());
+    // The rules in force for a thread in that project are these, in this order.
+    let policy = rules.policy(&key);
+    assert_eq!((policy.evaluate("shell", "git push origin").0, policy.evaluate("edit", "vendor/x.rs").0, policy.evaluate("shell", "cargo test").0), (Effect::Deny, Effect::Ask, Effect::Allow));
+    // Web search is asked about at the first search until it's turned on or off here; off denies it over every rule.
+    assert_eq!(rules.websearch(), None);
+    d.act(|s, cx| {
+        s.prefs_page_scroll.scroll_to_bottom();
+        cx.notify();
+    });
+    d.settle();
+    let off = d.cx.debug_bounds("perm-websearch-2").expect("the web search choices");
+    d.cx.simulate_click(off.center(), Modifiers::none());
+    d.settle();
+    assert_eq!(rules.websearch(), Some(false));
+    assert!(rules.policy(&key).is_action_denied("websearch"));
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
 /// An agent named `name` whose command is a file called `file`, so Chat takes
 /// it for the adapter of that name, but which runs the stand-in agent.
 fn stand_in(d: &mut Driver, project: &Path, name: &str, file: &str) -> usize {
@@ -4347,7 +4967,7 @@ fn stand_in(d: &mut Driver, project: &Path, name: &str, file: &str) -> usize {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut at = 0;
     d.act(|s, _| {
-        s.settings.agents.push(crate::agent::AgentSpec { name: name.into(), command: path.to_string_lossy().into(), args: Vec::new() });
+        s.settings.agents.push(crate::agent::AgentSpec { name: name.into(), command: path.to_string_lossy().into(), args: Vec::new(), backend: Default::default() });
         at = s.settings.agents.len() - 1;
     });
     at
@@ -5466,4 +6086,111 @@ fn draws_markdown_and_svg_beside_their_source(cx: &mut TestAppContext) {
             assert!(diagram.size.height > px(30.), "{diagram:?}");
         }
     }
+}
+
+/// The model picker lists every provider's models under its name, favorites
+/// first; a provider turned off leaves it; and picking another provider's
+/// model moves a blank thread there, on that model.
+#[gpui::test]
+fn the_model_picker_groups_every_providers_models_with_favorites_first(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    d.act(|s, _| s.settings.agents.clear());
+    let claude = stand_in(&mut d, &project, "Claude Code", "claude-agent-acp");
+    let codex = stand_in(&mut d, &project, "Codex", "codex-acp");
+    d.act(|s, _| {
+        s.settings.agent = claude;
+        // Codex hasn't connected this run; what it offered last time is listed.
+        let known = crate::settings::KnownModels { setting: "model".into(), models: vec![("gpt-5".into(), "GPT-5".into()), ("gpt-5-mini".into(), "GPT-5 mini".into())] };
+        s.settings.known_models.insert("Codex".into(), known);
+    });
+    d.cx.dispatch_action(super::NewThread);
+    d.settle();
+    d.wait("Claude's session", 10, |d| d.read(|s| s.current_thread().is_some_and(|t| t.ready && t.settings.iter().any(|x| x.role == crate::agent::Role::Model))));
+    assert_eq!(d.read(|s| s.current_thread().unwrap().agent), claude);
+    assert!(d.cx.debug_bounds("agent-button").is_none(), "no provider picker");
+
+    let ws = d.ws.clone();
+    let outline = |d: &mut Driver| {
+        let ws = ws.clone();
+        d.cx.update(|_, cx| ws.read(cx).popup.clone().map(|m| m.read(cx).outline(cx))).unwrap_or_default()
+    };
+    let open = |d: &mut Driver| {
+        let at = d.cx.debug_bounds("model-button").expect("the model button").center();
+        d.cx.simulate_click(at, Modifiers::none());
+        d.settle();
+    };
+    open(&mut d);
+    assert_eq!(outline(&mut d), ["# Claude Code", "Mock Large", "Mock Small", "# Codex", "GPT-5", "GPT-5 mini"]);
+
+    // A favorite is listed first as well, with its star on, wherever it's from.
+    d.act(|s, _| {
+        let spec = s.settings.agents[codex].clone();
+        assert!(s.settings.toggle_agent_model_favorite(&spec, "gpt-5-mini"));
+    });
+    d.settle();
+    assert_eq!(outline(&mut d), ["# Favorites", "GPT-5 mini *", "# Claude Code", "Mock Large", "Mock Small", "# Codex", "GPT-5", "GPT-5 mini *"]);
+
+    // Turned off, Codex leaves the picker, favorites and all; the thread's own provider can't go.
+    d.act(|s, _| assert!(s.settings.set_provider_enabled(crate::settings::ProviderId::Codex, false)));
+    d.settle();
+    assert_eq!(outline(&mut d), ["# Claude Code", "Mock Large", "Mock Small"]);
+    d.act(|s, _| assert!(!s.settings.set_provider_enabled(crate::settings::ProviderId::ClaudeCode, false), "the last provider on stays on"));
+    d.act(|s, _| assert!(s.settings.set_provider_enabled(crate::settings::ProviderId::Codex, true)));
+    d.settle();
+
+    // Picking Codex's model hands the blank thread to Codex, starting on that model; the next
+    // thread in the project starts there too.
+    let picked = d.cx.update(|window, cx| {
+        let menu = ws.read(cx).popup.clone().expect("the model picker");
+        menu.update(cx, |m, cx| m.pick("GPT-5", window, cx))
+    });
+    assert!(picked);
+    d.settle();
+    let (agent, picks) = d.read(|s| s.current_thread().map(|t| (t.agent, t.picks.clone())).unwrap());
+    assert_eq!(agent, codex);
+    assert!(picks.contains(&("model".into(), "gpt-5".into())), "{picks:?}");
+    assert_eq!(d.read(|s| s.starting_agent(s.project)), codex);
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// Dragging the effort thumb sends only the stop it is let go on, and the
+/// popover stays where it opened while the button's label changes under it.
+#[gpui::test]
+fn dragging_the_effort_thumb_sends_only_where_it_lands(cx: &mut TestAppContext) {
+    use crate::agent::Role;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    d.act(|s, _| s.settings.agents.clear());
+    let claude = stand_in(&mut d, &project, "Claude Code", "claude-agent-acp");
+    d.act(|s, _| s.settings.agent = claude);
+    d.cx.dispatch_action(super::NewThread);
+    d.settle();
+    d.wait("the session", 10, |d| d.read(|s| s.current_thread().is_some_and(|t| t.ready && t.settings.iter().any(|x| x.role == Role::Effort))));
+    let effort = |d: &mut Driver| d.read(|s| s.setting(Role::Effort).map(|e| e.current.clone()).unwrap());
+    assert_eq!(effort(&mut d), "high");
+    d.act(|s, cx| s.toggle_effort(cx));
+    d.settle();
+    let popover = d.cx.debug_bounds("effort-popover").expect("the slider");
+    let track = d.cx.debug_bounds("effort-track").expect("its track");
+    let (start, end) = (point(track.left() + px(4.), track.center().y), point(track.right() - px(4.), track.center().y));
+    d.cx.simulate_mouse_down(end, MouseButton::Left, Modifiers::none());
+    d.cx.simulate_mouse_move(start, Some(MouseButton::Left), Modifiers::none());
+    d.settle();
+    // Held at the first stop: shown there, nothing sent yet.
+    assert_eq!(d.read(|s| s.effort_drag.clone()), Some("low".to_string()));
+    assert_eq!(effort(&mut d), "high");
+    d.cx.simulate_mouse_move(track.center(), Some(MouseButton::Left), Modifiers::none());
+    d.cx.simulate_mouse_up(track.center(), MouseButton::Left, Modifiers::none());
+    d.settle();
+    assert_eq!(d.read(|s| s.effort_drag.clone()), None);
+    d.wait("the agent to take medium", 10, |d| d.read(|s| s.setting(Role::Effort).is_some_and(|e| e.current == "medium")));
+    d.settle();
+    let after = d.cx.debug_bounds("effort-popover").expect("still open");
+    assert_eq!(after.origin, popover.origin, "the slider stays put while the button's label changes");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }

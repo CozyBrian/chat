@@ -17,7 +17,7 @@ use gpui_component::{
     ActiveTheme as _,
     actions::{SelectDown, SelectLeft, SelectRight, SelectUp},
     input::{
-        Backspace, Copy, Cut, Delete, DeleteToBeginningOfLine, DeleteToEndOfLine, DeleteToNextWordEnd, DeleteToPreviousWordStart,
+        Backspace, CaretGlide, Copy, Cut, Delete, DeleteToBeginningOfLine, DeleteToEndOfLine, DeleteToNextWordEnd, DeleteToPreviousWordStart,
         Enter, InputEvent, MoveDown, MoveEnd, MoveHome, MoveLeft, MovePageDown, MovePageUp, MoveRight, MoveToEnd, MoveToEndOfLine,
         MoveToNextWord, MoveToPreviousWord, MoveToStart, MoveToStartOfLine, MoveUp, Paste, Redo, SelectAll, SelectToEnd,
         SelectToEndOfLine, SelectToNextWordEnd, SelectToPreviousWordStart, SelectToStart, SelectToStartOfLine, ShowCharacterPalette,
@@ -74,6 +74,8 @@ pub struct Composer {
     drag: Option<Range<usize>>,
     caret_on: bool,
     blink_epoch: usize,
+    /// The caret's glide, with smooth caret on.
+    glide: CaretGlide,
     /// Whether the composer has focus, so the caret blinks only then.
     focused: bool,
     /// Each chip's box as last painted, in the window, by its index.
@@ -149,6 +151,7 @@ impl Composer {
             drag: None,
             caret_on: true,
             blink_epoch: 0,
+            glide: CaretGlide::default(),
             focused: false,
             chip_boxes: Vec::new(),
             hovered: None,
@@ -217,6 +220,8 @@ impl Composer {
     pub fn set_content(&mut self, content: Draft, cx: &mut Context<Self>) {
         self.doc.set(content);
         self.scroll = px(0.);
+        // Another draft, not typing: the caret starts there without a glide.
+        self.glide.reset();
         self.changed(cx);
     }
 
@@ -958,12 +963,18 @@ impl Element for ComposerElement {
         let mut layout_style = gpui::Style::default();
         layout_style.size.width = relative(1.).into();
         let id = window.request_measured_layout(layout_style, move |known, available, window, cx| {
-            let width = match (known.width, available.width) {
-                (Some(w), _) | (None, AvailableSpace::Definite(w)) => w,
+            let (width, claimed) = match (known.width, available.width) {
+                (Some(w), _) => (w, w),
                 // Asked how wide it would like to be, before its width is
-                // known: no wider than it's given. Claiming all the width
-                // there is starved the panel beside the chat of its own, and
-                // the commit field there was laid out 0px wide.
+                // known: its rows are counted at the width it's offered, but
+                // it claims none of it. It is as wide as its box in the end;
+                // claiming the width offered made that box wider than the
+                // composer whenever the controls under it kept to one line,
+                // and its pointer area then covered the panel beside the chat.
+                (None, AvailableSpace::Definite(w)) => (w, px(0.)),
+                // No wider than it's given. Claiming all the width there is
+                // starved the panel beside the chat of its own, and the commit
+                // field there was laid out 0px wide.
                 _ => return size(px(0.), style.line_height * min as f32),
             };
             let rows = composer.update(cx, |c, _| {
@@ -971,7 +982,7 @@ impl Element for ComposerElement {
                 c.layout_for(key, window).rows.len()
             });
             let rows = rows.clamp(min, max);
-            size(width, style.line_height * rows as f32)
+            size(claimed, style.line_height * rows as f32)
         });
         (id, ())
     }
@@ -1092,9 +1103,16 @@ impl Element for ComposerElement {
                         painted.selection.push(Bounds::from_corners(point(origin.x + left, top), point(origin.x + right, top + l.line_height)));
                     }
                 }
-            } else if focused && c.caret_on {
+                c.glide.reset();
+            } else if focused {
+                // Followed through the blink's dark half too, so it comes back where it's going.
                 let (x, y) = l.point_of(c.doc.cursor());
-                painted.caret = Some(Bounds { origin: origin + point(x, y), size: size(px(1.5), l.line_height) });
+                let at = c.glide.at(point(x, y), window);
+                if c.caret_on {
+                    painted.caret = Some(Bounds { origin: origin + at, size: size(px(1.5), l.line_height) });
+                }
+            } else {
+                c.glide.reset();
             }
             painted
         })
