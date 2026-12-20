@@ -633,7 +633,7 @@ self.diff_rows(source)?.lines.get(row).map(|l| l.text.clone().into())
         // Away from the composer, so Escape and F12 reach the workspace.
         // The editor keeps the keys it has; elsewhere, Escape and F12 reach the workspace.
         if !self.editor_focused(window, cx) {
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
         }
         let Some(range) = at.and_then(|ix| word_at(line, ix)) else {
             if self.symbol.take().is_some() {
@@ -901,7 +901,7 @@ self.diff_rows(source)?.lines.get(row).map(|l| l.text.clone().into())
     fn look(&mut self, look: Look, source: LineSource, row: usize, line: &str, at: Option<usize>, point: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         // The editor keeps the keys it has; elsewhere, Escape and F12 reach the workspace.
         if !self.editor_focused(window, cx) {
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
         }
         let Some(range) = at.and_then(|ix| word_at(line, ix)) else { return };
         let word = line[range.clone()].to_string();
@@ -995,7 +995,7 @@ self.diff_rows(source)?.lines.get(row).map(|l| l.text.clone().into())
                     entries
                 });
                 let search = (n > 8).then_some("Filter…");
-                self.open_popover(LOCATIONS, point, gpui::Corner::TopLeft, 460., search, build, window, cx);
+                self.open_popover(LOCATIONS, point, gpui::Anchor::TopLeft, 460., search, build, window, cx);
             }
         }
     }
@@ -1162,7 +1162,7 @@ self.diff_rows(source)?.lines.get(row).map(|l| l.text.clone().into())
                         .on_hover(cx.listener(|s, hovered: &bool, _, cx| s.card_hovered(*hovered, cx)))
                         .on_mouse_down(MouseButton::Left, cx.listener(|s, e: &MouseDownEvent, window, cx| {
                             if s.servers.card_selection.borrow_mut().press(e.position, e.click_count, e.modifiers.shift) {
-                                s.focus.focus(window);
+                                s.focus.focus(window, cx);
                             }
                             cx.notify();
                         }))

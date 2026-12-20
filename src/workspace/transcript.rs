@@ -1094,7 +1094,7 @@ impl Workspace {
                                 )
                                 .on_click(cx.listener(move |s, _, window, cx| {
                                     s.ask_cursor = Some((thread, id, qi, n));
-                                    s.ask_focus.focus(window);
+                                    s.ask_focus.focus(window, cx);
                                     s.pick(thread, id, field.clone(), value.clone(), cx)
                                 })),
                         );
@@ -1123,7 +1123,7 @@ impl Workspace {
                                 .child(name)
                                 .on_click(cx.listener(move |s, _, window, cx| {
                                     s.ask_cursor = Some((thread, id, qi, n));
-                                    s.ask_focus.focus(window);
+                                    s.ask_focus.focus(window, cx);
                                     s.pick(thread, id, field.clone(), value.into(), cx)
                                 })),
                         );

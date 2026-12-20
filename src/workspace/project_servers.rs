@@ -616,7 +616,7 @@ impl Workspace {
         log.open = true;
         log.motion = log.motion.toward(true, 170);
         log.scroll.scroll_to_bottom();
-        log.focus.focus(window);
+        log.focus.focus(window, cx);
         cx.notify();
     }
 
@@ -626,7 +626,7 @@ impl Workspace {
         }
         self.run_log.open = false;
         self.run_log.motion = self.run_log.motion.closing(120);
-        self.run_log.return_focus.take().unwrap_or_else(|| self.focus.clone()).focus(window);
+        self.run_log.return_focus.take().unwrap_or_else(|| self.focus.clone()).focus(window, cx);
         cx.notify();
     }
 
@@ -679,7 +679,7 @@ impl Workspace {
         let active = status.active();
 
         // Follow the process until the reader scrolls up to earlier lines.
-        if log.scroll.max_offset().height + log.scroll.offset().y <= px(2.) {
+        if log.scroll.max_offset().y + log.scroll.offset().y <= px(2.) {
             log.scroll.scroll_to_bottom();
         }
         let bytes = run.output.lock().unwrap().iter().copied().collect::<Vec<_>>();
@@ -1123,11 +1123,11 @@ impl ProjectServers {
                         return;
                     }
                     let mut state = swipe.get();
-                    let mine = state.take(matches!(e.touch_phase, TouchPhase::Started), Instant::now(), can_move(log.offset().y, log.max_offset().height, delta));
+                    let mine = state.take(matches!(e.touch_phase, TouchPhase::Started), Instant::now(), can_move(log.offset().y, log.max_offset().y, delta));
                     swipe.set(state);
                     let list = if mine { &log } else { &page };
                     let at = list.offset();
-                    list.set_offset(point(at.x, (at.y + delta).clamp(-list.max_offset().height, px(0.))));
+                    list.set_offset(point(at.x, (at.y + delta).clamp(-list.max_offset().y, px(0.))));
                     cx.notify(view);
                     cx.stop_propagation();
                 });
@@ -1136,7 +1136,7 @@ impl ProjectServers {
         .absolute()
         .inset_0();
         // Follow the process until the reader scrolls up to inspect earlier lines.
-        if scroll.max_offset().height + scroll.offset().y <= px(2.) {
+        if scroll.max_offset().y + scroll.offset().y <= px(2.) {
             scroll.scroll_to_bottom();
         }
         let bytes = run.output.lock().unwrap().iter().copied().collect::<Vec<_>>();

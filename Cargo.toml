@@ -11,9 +11,14 @@ rust-version = "1.88"
 [workspace.dependencies]
 chat-core = { path = "crates/core" }
 chat-widgets = { path = "crates/widgets" }
-gpui = "=0.2.2"
-gpui-component = { version = "=0.5.0", features = ["tree-sitter-languages", "webview"] }
-gpui-component-assets = "=0.5.0"
+gpui = "=0.3.0"
+# As gpui-kit builds it. Shaders compile at launch: precompiling needs Xcode's
+# Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`).
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
+gpui-component = { version = "=1.0.0", features = ["tree-sitter-languages"] }
+gpui-kit-assets = "=1.0.0"
+# The editor and the input actions live here since gpui-component 1.0.
+gpui-base = "=1.0.0"
 similar = "2"
 unicode-segmentation = "1"
 markdown = "=1.0.0"
@@ -79,7 +84,9 @@ dioxus-devtools = { version = "=0.7.10", optional = true }
 chat-core.workspace = true
 chat-widgets.workspace = true
 gpui.workspace = true
+gpui_platform.workspace = true
 gpui-component.workspace = true
+gpui-base.workspace = true
 similar.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
@@ -128,7 +135,11 @@ lto = "thin"
 codegen-units = 1
 strip = true
 
-# The editor, with hooks the file pane needs (gutter, decorations, inline
-# rows). Patched from 0.5.0; see vendor/gpui-component/PATCHES.md.
+# gpui-kit (gpui-component, gpui-base and friends) from the fork in
+# vendor/gpui-kit, a submodule on its `chat` branch: v1.0.0 plus the hooks the
+# file pane needs (gutter, decorations, inline rows). See PATCHES.md there.
 [patch.crates-io]
-gpui-component = { path = "vendor/gpui-component" }
+gpui-component = { path = "vendor/gpui-kit/crates/component" }
+gpui-base = { path = "vendor/gpui-kit/crates/base" }
+gpui-component-macros = { path = "vendor/gpui-kit/crates/component-macros" }
+gpui-kit-assets = { path = "vendor/gpui-kit/crates/assets" }

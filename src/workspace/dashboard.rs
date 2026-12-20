@@ -844,13 +844,13 @@ fn mix_section(colors: Palette, s: &Stats) -> Div {
     }
     let bar = row().h(px(24.)).gap(px(2.)).children(shown.iter().enumerate().map(|(i, (name, v, hue))| {
         let tip = format!("{name} · {:.0}% · {} output tokens", *v as f64 / total as f64 * 100., fmt_tokens(*v));
-        div().id(("dash-model", i)).h_full().w(relative(*v as f32 / total as f32)).min_w(px(3.)).flex_shrink().rounded(px(4.)).bg(rgb(*hue)).tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+        div().id(("dash-model", i)).h_full().w(relative(*v as f32 / total as f32)).min_w(px(3.)).flex_shrink(1.).rounded(px(4.)).bg(rgb(*hue)).tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
     }));
     let labels = row().mt(px(8.)).gap(px(2.)).items_start().children(shown.iter().map(|(name, v, hue)| {
         let share = *v as f32 / total as f32;
         col()
             .w(relative(share.max(0.2)))
-            .flex_shrink()
+            .flex_shrink(1.)
             .min_w_0()
             .overflow_hidden()
             .child(div().text_size(small(13.)).font_weight(FontWeight::SEMIBOLD).child(format!("{:.0}%", share * 100.)))
@@ -944,7 +944,7 @@ fn trio(colors: Palette, s: &Stats) -> Div {
     let read_share = c.cache_read as f32 / input_all as f32;
     let seg = |id: &'static str, v: u64, color: Rgba, name: &'static str| {
         let tip = format!("{name} · {} tokens", fmt_tokens(v));
-        div().id(id).h_full().w(relative(v as f32 / input_all as f32)).flex_shrink().rounded(px(2.)).bg(color).tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+        div().id(id).h_full().w(relative(v as f32 / input_all as f32)).flex_shrink(1.).rounded(px(2.)).bg(color).tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
     };
     let kv = |k: &str, v: String| row().justify_between().mt(px(3.)).text_size(small(11.)).text_color(rgb(colors.muted)).child(k.to_string()).child(div().text_color(rgb(colors.text)).child(v));
     let cache = cell(false)

@@ -21,6 +21,8 @@ thread_local! {
         RefCell::new((SYSTEM_UI.into(), DEFAULT_MONO.into(), UI_SIZE, MONO_SIZE, FontWeight::NORMAL));
     /// The editor's own font and size, for open files and diffs; unset follows the code font.
     static EDITOR: RefCell<(Option<SharedString>, Option<f32>)> = const { RefCell::new((None, None)) };
+    /// The terminal's own font and size; unset follows the code font.
+    static TERMINAL: RefCell<(Option<SharedString>, Option<f32>)> = const { RefCell::new((None, None)) };
     static MONOSPACE_UI: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -233,6 +235,23 @@ pub fn editor_line_height() -> f32 {
     (editor_size() * 1.6).round().max(19.)
 }
 
+/// The font terminals are set in: the terminal's own, else the code font.
+pub fn terminal_family() -> SharedString {
+    TERMINAL.with_borrow(|t| t.0.clone()).unwrap_or_else(mono)
+}
+pub fn terminal_size() -> f32 {
+    TERMINAL.with_borrow(|t| t.1).unwrap_or_else(mono_size)
+}
+/// The terminal's font at the code font's weight, for shaping text runs.
+pub fn terminal_font() -> Font {
+    Font { weight: mono_weight(), ..font(terminal_family()) }
+}
+/// A terminal row, growing with the terminal's size; never tighter than the
+/// 20px it has at the default.
+pub fn terminal_line_height() -> f32 {
+    (terminal_size() * 5. / 3.).round().max(20.)
+}
+
 /// Set an element in the code font, at its chosen weight.
 pub trait MonoText: Styled + Sized {
     fn mono_font(self) -> Self {
@@ -271,6 +290,12 @@ pub fn set_fonts(ui: Option<&str>, mono: Option<&str>, ui_size: Option<f32>, mon
 /// Switch the editor's font and size; `None` follows the code font.
 pub fn set_editor_font(family: Option<&str>, size: Option<f32>, cx: &mut App) {
     EDITOR.with_borrow_mut(|e| *e = (family.map(|f| SharedString::from(f.to_string())), size));
+    cx.refresh_windows();
+}
+
+/// Switch the terminal's font and size; `None` follows the code font.
+pub fn set_terminal_font(family: Option<&str>, size: Option<f32>, cx: &mut App) {
+    TERMINAL.with_borrow_mut(|t| *t = (family.map(|f| SharedString::from(f.to_string())), size));
     cx.refresh_windows();
 }
 

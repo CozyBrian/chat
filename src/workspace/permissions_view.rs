@@ -274,7 +274,7 @@ impl Workspace {
                 .border_color(rgb(colors.row_border))
                 .child(div().flex_1().truncate().child(action_name(&self.perm_action)))
                 .child(icon(IconName::ChevronDown).size(px(11.))),
-            Corner::TopLeft,
+            Anchor::TopLeft,
             200.,
             None,
             |s, weak, _| {

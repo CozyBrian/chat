@@ -1,0 +1,3 @@
+[submodule "vendor/gpui-kit"]
+	path = vendor/gpui-kit
+	url = git@github.com:blackmann/gpui-kit.git

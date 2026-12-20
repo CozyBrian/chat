@@ -225,7 +225,7 @@ impl Workspace {
                     let build: crate::menu::Builder = Rc::new(move |cx: &App| {
                         weak.upgrade().map(|w| w.read(cx).model_menu(weak.clone())).unwrap_or_default()
                     });
-                    s.open_popover("model", Point::default(), Corner::BottomLeft, 320., Some("Filter models…"), build, window, cx);
+                    s.open_popover("model", Point::default(), Anchor::BottomLeft, 320., Some("Filter models…"), build, window, cx);
                 }))
         });
         Some(

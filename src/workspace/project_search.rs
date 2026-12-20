@@ -277,7 +277,7 @@ impl Workspace {
         let seed = match self.tabs.get(self.active).map(|t| &t.kind) {
             Some(TabKind::File(path)) => self.edits.get(path).and_then(|edit| {
                 let input = edit.input.read(cx);
-                let range = input.selected_bytes();
+                let range = input.selected_range();
                 let value = input.value();
                 let text = value.get(range)?;
                 (!text.is_empty() && !text.contains('\n')).then(|| text.to_string())
@@ -445,7 +445,7 @@ impl Workspace {
                 let start: usize = text.split_inclusive('\n').take(number).map(str::len).sum();
                 let range = start + first.start..start + first.end;
                 if text.get(range.clone()).is_some() {
-                    s.select_bytes(range, cx);
+                    s.set_selected_range(range, cx);
                 }
             });
         }
@@ -766,7 +766,7 @@ impl Workspace {
             }),
         )
         .size_full()
-        .track_scroll(search.scroll.clone());
+        .track_scroll(&search.scroll.clone());
         div().flex_1().min_h_0().child(list).into_any_element()
     }
 }

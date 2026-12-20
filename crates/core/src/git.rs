@@ -18,6 +18,40 @@ pub struct Entry {
     /// tree (index → working tree); `None` for binaries or no change on that side.
     pub staged_stat: Option<(u32, u32)>,
     pub unstaged_stat: Option<(u32, u32)>,
+    /// Set when the path is a submodule: what changed in it.
+    pub submodule: Option<Submodule>,
+}
+/// A changed submodule, from status's `S<c><m><u>` field and the commits recorded for it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Submodule {
+    /// Files edited inside it, and files Git doesn't track there yet.
+    pub modified: bool,
+    pub untracked: bool,
+    /// Commits its checkout has that the parent's `HEAD` doesn't record, and the reverse.
+    pub ahead: usize,
+    pub behind: usize,
+    /// Whether its checkout is at another commit than the parent's index records:
+    /// a pointer move left to stage.
+    pub unstaged_commit: bool,
+}
+impl Submodule {
+    /// What changed, as a row says it: "3 new commits · changes inside".
+    pub fn summary(&self) -> String {
+        let plural = |n: usize| if n == 1 { "" } else { "s" };
+        let mut parts = Vec::new();
+        match (self.ahead, self.behind) {
+            (0, 0) => {}
+            (a, 0) => parts.push(format!("{a} new commit{}", plural(a))),
+            (0, b) => parts.push(format!("{b} commit{} back", plural(b))),
+            (a, b) => parts.push(format!("{a} ahead, {b} behind")),
+        }
+        if self.modified {
+            parts.push("changes inside".into());
+        } else if self.untracked {
+            parts.push("untracked files inside".into());
+        }
+        if parts.is_empty() { "pointer moved".into() } else { parts.join(" · ") }
+    }
 }
 impl Entry {
     pub fn conflict(&self) -> bool {
@@ -48,6 +82,11 @@ impl Entry {
     }
     pub fn unstaged(&self) -> bool {
         self.conflict() || self.worktree != b' '
+    }
+    /// Whether staging this side does anything: a submodule with only edits
+    /// inside has no new commit for the parent to record.
+    pub fn can_stage(&self) -> bool {
+        self.submodule.as_ref().is_none_or(|s| s.unstaged_commit)
     }
     /// A rename already recorded in the index has no old path left to add.
     pub fn stage_paths(&self) -> Vec<PathBuf> {
@@ -93,6 +132,13 @@ pub struct Snapshot {
     pub stashes: Vec<Stash>,
     /// Local branches, most recently committed to first.
     pub local_branches: Vec<String>,
+    /// `HEAD` is at a commit rather than a branch: `branch` holds its short hash.
+    pub detached: bool,
+    /// Submodules checked out in this tree, by absolute path, in `.gitmodules` order.
+    pub submodules: Vec<PathBuf>,
+    /// When detached, the branches whose tip is `HEAD`, to check one out
+    /// without moving: local ones, then remote ones with no local branch of the name.
+    pub head_branches: Vec<String>,
     /// Remote-tracking branches (`origin/main`), by name.
     pub remote_branches: Vec<String>,
 }
@@ -375,6 +421,7 @@ fn path(bytes: &[u8]) -> PathBuf {
 /// changed file (a rename's record is followed by its old path).
 struct Status {
     branch: String,
+    detached: bool,
     entries: Vec<Entry>,
     upstream: Option<String>,
     ahead: usize,
@@ -410,6 +457,7 @@ fn parse_status(bytes: &[u8]) -> Status {
                     worktree: b'?',
                     staged_stat: None,
                     unstaged_stat: None,
+                    submodule: None,
                 });
                 continue;
             }
@@ -420,12 +468,18 @@ fn parse_status(bytes: &[u8]) -> Status {
         };
         let mut parts = record.splitn(fields + 1, |b| *b == b' ');
         let xy = parts.nth(1).unwrap_or_default();
-        let Some(name) = parts.nth(fields - 2) else { continue };
+        let sub = parts.next().unwrap_or_default();
+        let Some(name) = parts.nth(fields - 3) else { continue };
         if xy.len() != 2 {
             continue;
         }
         // v2 marks an unchanged side with '.', v1 (and the rest of the app) with ' '.
         let letter = |b: u8| if b == b'.' { b' ' } else { b };
+        // `S<c><m><u>` for a submodule, `N...` otherwise; ahead and behind are counted later.
+        let submodule = match sub {
+            [b'S', _, m, u] => Some(Submodule { modified: *m == b'M', untracked: *u == b'U', ..Submodule::default() }),
+            _ => None,
+        };
         entries.push(Entry {
             path: path(name),
             original: if record[0] == b'2' { records.next().map(path) } else { None },
@@ -433,14 +487,16 @@ fn parse_status(bytes: &[u8]) -> Status {
             worktree: letter(xy[1]),
             staged_stat: None,
             unstaged_stat: None,
+            submodule,
         });
     }
     // Detached: the commit, shortened as `rev-parse --short` would.
+    let detached = head.as_deref() == Some("(detached)");
     let branch = match head.as_deref() {
         Some("(detached)") | None => oid.map(|o| o.chars().take(7).collect()).unwrap_or_default(),
         Some(name) => name.to_owned(),
     };
-    Status { branch, entries, upstream, ahead, behind }
+    Status { branch, detached, entries, upstream, ahead, behind }
 }
 pub fn snapshot(folder: &Path) -> Result<Snapshot, String> {
     let dirs = run(folder, &["rev-parse", "--show-toplevel", "--absolute-git-dir"])?;
@@ -448,7 +504,7 @@ pub fn snapshot(folder: &Path) -> Result<Snapshot, String> {
     let (Some(root), Some(git_dir)) = (dirs.next().map(path), dirs.next().map(path)) else {
         return Err("Not a working tree.".into());
     };
-    let Status { branch, mut entries, upstream, ahead, behind } = parse_status(&run(
+    let Status { branch, detached, mut entries, upstream, ahead, behind } = parse_status(&run(
         &root,
         &["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"],
     )?);
@@ -465,7 +521,10 @@ pub fn snapshot(folder: &Path) -> Result<Snapshot, String> {
     // the rest go without a count rather than read gigabytes on every refresh.
     let mut counted = 0;
     for entry in &mut entries {
-        if entry.untracked() {
+        if let Some(submodule) = &mut entry.submodule {
+            // Its diff is two `Subproject commit` lines: no count worth showing.
+            *submodule = submodule_commits(&root, &entry.path, submodule.clone());
+        } else if entry.untracked() {
             if counted < MAX_COUNTED {
                 counted += 1;
                 entry.unstaged_stat = line_count(&root.join(&entry.path)).map(|n| (n, 0));
@@ -482,11 +541,73 @@ pub fn snapshot(folder: &Path) -> Result<Snapshot, String> {
         Some(LastCommit { message: message.trim_end().to_owned(), has_parent: !parents.trim().is_empty(), files: Vec::new() })
     });
     let last_commit = last_commit.map(|c| LastCommit { files: commit_files(&root), ..c });
-    let worktrees = run(&root, &["worktree", "list", "--porcelain"]).map(|out| parse_worktrees(&out)).unwrap_or_default();
+    let mut worktrees = run(&root, &["worktree", "list", "--porcelain"]).map(|out| parse_worktrees(&out)).unwrap_or_default();
+    // A submodule's main checkout is listed at its git directory
+    // (`.git/modules/…`), not the folder it's checked out in.
+    if let Some(main) = worktrees.first_mut().filter(|w| w.path == git_dir) {
+        main.path = root.clone();
+    }
     let stashes = run(&root, &["stash", "list", "--format=%gd%x1f%gs%x1f%cr"]).map(|out| parse_stashes(&out)).unwrap_or_default();
     let (local_branches, remote_branches) = branch_lists(&root);
     let state = in_progress(&git_dir);
-    Ok(Snapshot { root, git_dir, branch, entries, upstream, ahead, behind, state, last_commit, worktrees, stashes, local_branches, remote_branches })
+    let submodules = submodules(&root);
+    let head_branches = if detached { head_branches(&root, &local_branches) } else { Vec::new() };
+    Ok(Snapshot { root, git_dir, branch, entries, upstream, ahead, behind, state, last_commit, worktrees, stashes, local_branches, remote_branches, detached, submodules, head_branches })
+}
+/// Branches pointing at `HEAD`: local, then remote-tracking ones no local branch shares a name with.
+fn head_branches(root: &Path, local: &[String]) -> Vec<String> {
+    let Ok(out) = run(root, &["for-each-ref", "--points-at", "HEAD", "--format=%(refname)", "refs/heads", "refs/remotes"]) else { return Vec::new() };
+    let out = String::from_utf8_lossy(&out);
+    let (mut heads, mut remotes) = (Vec::new(), Vec::new());
+    for r in out.lines().filter(|r| !r.ends_with("/HEAD")) {
+        if let Some(name) = r.strip_prefix("refs/heads/") {
+            heads.push(name.to_owned());
+        } else if let Some(name) = r.strip_prefix("refs/remotes/") {
+            let short = name.split_once('/').map_or(name, |(_, b)| b);
+            if !local.iter().any(|l| l == short) {
+                remotes.push(name.to_owned());
+            }
+        }
+    }
+    heads.extend(remotes);
+    heads
+}
+/// The submodules `.gitmodules` lists that are checked out (have a `.git` of their own).
+fn submodules(root: &Path) -> Vec<PathBuf> {
+    if !root.join(".gitmodules").is_file() {
+        return Vec::new();
+    }
+    // `-z`: each record is the key, a newline, then the path.
+    let Ok(out) = run(root, &["config", "-z", "-f", ".gitmodules", "--get-regexp", r"^submodule\..*\.path$"]) else { return Vec::new() };
+    out.split(|b| *b == 0)
+        .filter_map(|record| record.splitn(2, |b| *b == b'\n').nth(1))
+        .filter(|p| !p.is_empty())
+        .map(|p| root.join(path(p)))
+        .filter(|p| p.join(".git").exists())
+        .collect()
+}
+/// How far a submodule's checkout is from the commits its parent records:
+/// ahead and behind `HEAD`'s, and whether it differs from the index's.
+fn submodule_commits(root: &Path, relative: &Path, mut submodule: Submodule) -> Submodule {
+    let dir = root.join(relative);
+    let recorded = |tree: &str| {
+        let spec = format!("{tree}:{}", relative.to_string_lossy());
+        run(root, &["rev-parse", "-q", "--verify", &spec]).ok().map(|o| String::from_utf8_lossy(&o).trim().to_owned())
+    };
+    let Some(head) = run(&dir, &["rev-parse", "-q", "--verify", "HEAD"]).ok().map(|o| String::from_utf8_lossy(&o).trim().to_owned()) else {
+        return submodule;
+    };
+    // `:path` is the index's entry; a new submodule has none in `HEAD`.
+    submodule.unstaged_commit = recorded("").is_none_or(|index| index != head);
+    if let Some(base) = recorded("HEAD").filter(|base| *base != head) {
+        let range = format!("{base}...{head}");
+        if let Ok(out) = run(&dir, &["rev-list", "--left-right", "--count", &range]) {
+            let out = String::from_utf8_lossy(&out);
+            let mut counts = out.split_whitespace().map(|n| n.parse().unwrap_or(0));
+            (submodule.behind, submodule.ahead) = (counts.next().unwrap_or(0), counts.next().unwrap_or(0));
+        }
+    }
+    submodule
 }
 /// Local branches, most recently committed to first, then remote-tracking ones by name.
 fn branch_lists(root: &Path) -> (Vec<String>, Vec<String>) {
@@ -1376,7 +1497,9 @@ pub fn operate(root: &Path, operation: Operation) -> Result<(), String> {
 /// drop from the index, and files to move to the Trash once Git lets go.
 fn discard(root: &Path, entries: &[Entry], staged: bool) -> Result<(), String> {
     let (mut from_index, mut from_head, mut untrack, mut trash) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for e in entries.iter().filter(|e| !e.conflict()) {
+    // A submodule's checkout is its own repository's to discard; only a staged
+    // pointer move (back to `HEAD`'s commit) is undone from here.
+    for e in entries.iter().filter(|e| !e.conflict() && (e.submodule.is_none() || (staged && e.index == b'M'))) {
         let side = if staged { e.index } else { e.worktree };
         if e.untracked() {
             trash.push(e.path.clone());
@@ -2012,6 +2135,70 @@ mod tests {
     fn status_reads_behind() {
         let status = parse_status(b"# branch.oid abc\0# branch.head main\0# branch.upstream origin/main\0# branch.ab +2 -13\0");
         assert_eq!((status.ahead, status.behind), (2, 13));
+    }
+    #[test]
+    fn status_reads_submodule_field() {
+        let status = parse_status(b"# branch.oid abc\0# branch.head (detached)\x001 .M SCM. 160000 160000 160000 aaa aaa vendor/kit\x001 .M N... 100644 100644 100644 bbb bbb src/a b.rs\0");
+        assert!(status.detached);
+        let sub = status.entries[0].submodule.as_ref().unwrap();
+        assert!(sub.modified && !sub.untracked);
+        assert_eq!(status.entries[0].path, PathBuf::from("vendor/kit"));
+        assert_eq!((status.entries[1].path.as_path(), status.entries[1].submodule.as_ref()), (Path::new("src/a b.rs"), None));
+    }
+    #[test]
+    fn snapshot_reads_submodules() {
+        let (parent, child) = (Repo::new(), Repo::new());
+        child.write("a", "one\n");
+        child.stage("a");
+        child.commit();
+        parent.write("top", "x\n");
+        parent.stage("top");
+        let added = Command::new("git")
+            .args(["-c", "protocol.file.allow=always", "-C"])
+            .arg(&parent.0)
+            .args(["submodule", "add", "-q"])
+            .arg(&child.0)
+            .arg("kit")
+            .output()
+            .unwrap();
+        assert!(added.status.success(), "{}", String::from_utf8_lossy(&added.stderr));
+        parent.commit();
+        let kit = Repo(parent.0.join("kit"));
+        run(&kit.0, &["config", "user.name", "Test"]).unwrap();
+        run(&kit.0, &["config", "user.email", "test@example.com"]).unwrap();
+        run(&kit.0, &["config", "commit.gpgsign", "false"]).unwrap();
+        let s = snapshot(&parent.0).unwrap();
+        assert_eq!(s.submodules, vec![s.root.join("kit")]);
+        assert!(s.entries.is_empty());
+        // Two commits in the submodule and an edit: a pointer to stage, and changes inside.
+        for text in ["two\n", "three\n"] {
+            kit.write("a", text);
+            kit.stage("a");
+            kit.commit();
+        }
+        kit.write("a", "edited\n");
+        let s = snapshot(&parent.0).unwrap();
+        let entry = &s.entries[0];
+        let sub = entry.submodule.as_ref().unwrap();
+        assert_eq!((sub.ahead, sub.behind, sub.modified, sub.unstaged_commit), (2, 0, true, true));
+        assert_eq!(sub.summary(), "2 new commits · changes inside");
+        assert!(entry.can_stage() && entry.staged_stat.is_none());
+        // Staged, the pointer is the index's: nothing more to stage, though the edit remains.
+        parent.stage("kit");
+        let s = snapshot(&parent.0).unwrap();
+        assert!(!s.entries[0].submodule.as_ref().unwrap().unstaged_commit);
+        assert!(s.entries[0].staged() && !s.entries[0].can_stage());
+        // Discarding the staged pointer leaves the submodule's own files be.
+        operate(&parent.0, Operation::Discard { entries: s.entries.clone(), staged: true }).unwrap();
+        assert_eq!(std::fs::read_to_string(kit.0.join("a")).unwrap(), "edited\n");
+        assert!(!snapshot(&parent.0).unwrap().entries[0].staged());
+        // Detached at a branch's tip, as `git submodule update` leaves it: that branch is offered.
+        run(&kit.0, &["checkout", "-q", "--detach"]).unwrap();
+        let k = snapshot(&kit.0).unwrap();
+        assert!(k.detached);
+        assert_eq!(k.worktrees[0].path, k.root, "the main checkout is the submodule's folder, not its git directory");
+        assert_eq!(k.head_branches.len(), 1);
+        std::mem::forget(kit);
     }
     #[test]
     fn splits_and_settles_conflicts() {

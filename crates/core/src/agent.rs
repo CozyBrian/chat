@@ -1450,6 +1450,48 @@ pub fn local_image(url: &str) -> Option<PathBuf> {
     (path.is_absolute() && is_image(&path.to_string_lossy())).then_some(path)
 }
 
+/// `text` with link and image targets that are local paths with spaces in
+/// them put in `<…>`. Agents write `![a](/Users/me/Library/Application
+/// Support/a.png)`, which markdown doesn't read as an image: a target with a
+/// space must be bracketed. Fenced code is left as written.
+pub fn bracket_spaced_paths(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("](") {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut fence: Option<&str> = None;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let marker = ["```", "~~~"].into_iter().find(|m| trimmed.starts_with(m));
+        match (fence, marker) {
+            (None, Some(m)) => fence = Some(m),
+            (Some(f), Some(m)) if f == m && trimmed.trim_start_matches(m.chars().next().unwrap()).trim().is_empty() => fence = None,
+            _ => {}
+        }
+        if fence.is_some() || marker.is_some() {
+            out.push_str(line);
+            continue;
+        }
+        let mut rest = line;
+        while let Some(at) = rest.find("](") {
+            let (head, tail) = rest.split_at(at + 2);
+            out.push_str(head);
+            rest = tail;
+            let Some(end) = rest.find(')') else { break };
+            let target = &rest[..end];
+            let local = target.starts_with('/') || target.starts_with("~/") || target.starts_with("file://");
+            if local && target.contains(' ') && !target.contains(['"', '<', '(']) && !target.ends_with(' ') {
+                out.push('<');
+                out.push_str(target);
+                out.push('>');
+                rest = &rest[end..];
+            }
+        }
+        out.push_str(rest);
+    }
+    if out == text { text.into() } else { out.into() }
+}
+
 /// Images past this size are left where they are rather than copied.
 const MAX_KEPT_IMAGE: u64 = 32 * 1024 * 1024;
 
@@ -1485,6 +1527,8 @@ fn keep_images_in(text: &str, dir: &Path) -> Option<String> {
     if !text.contains("![") {
         return None;
     }
+    let bracketed = bracket_spaced_paths(text);
+    let text = bracketed.as_ref();
     let markdown::mdast::Node::Root(root) = markdown::to_mdast(text, &markdown::ParseOptions::gfm()).ok()? else {
         return None;
     };
@@ -1987,6 +2031,16 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn spaced_targets_are_bracketed() {
+        use super::bracket_spaced_paths as b;
+        assert_eq!(b("![s](/Users/a/Library/Application Support/s.jpg)."), "![s](</Users/a/Library/Application Support/s.jpg>).");
+        assert_eq!(b("[x](~/My Files/a.md) and [y](/a/b.md)"), "[x](<~/My Files/a.md>) and [y](/a/b.md)");
+        for same in ["![s](</a b/s.jpg>)", "[w](https://x.dev/a b)", "[t](/a.png \"a title\")", "```\n![s](/a b/s.jpg)\n```\n", "no links here"] {
+            assert_eq!(b(same), same);
+        }
+        assert_eq!(b("```md\n[x](/a b)\n```\n[x](/a b)"), "```md\n[x](/a b)\n```\n[x](</a b>)");
+    }
     #[test]
     fn local_images_are_kept_in_the_images_folder() {
         let root = std::env::temp_dir().join(format!("chat-keep-{}", std::process::id()));

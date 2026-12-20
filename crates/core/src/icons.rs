@@ -49,6 +49,8 @@ pub enum Glyph {
     FileKey,
     Database,
     Package,
+    /// A repository checked out inside another: a folder holding a commit.
+    Submodule,
     /// Language servers.
     Zap,
     /// Missions, in the status bar.
@@ -97,7 +99,7 @@ const PREFIX: &str = "app-icons/";
 
 impl Glyph {
     #[cfg(test)]
-    pub const ALL: [Glyph; 68] = [
+    pub const ALL: [Glyph; 69] = [
         Self::Message,
         Self::Compose,
         Self::Branch,
@@ -138,6 +140,7 @@ impl Glyph {
         Self::FileKey,
         Self::Database,
         Self::Package,
+        Self::Submodule,
         Self::Zap,
         Self::Mail,
         Self::Flame,
@@ -209,6 +212,7 @@ impl Glyph {
             Self::FileKey => "file-key.svg",
             Self::Database => "database.svg",
             Self::Package => "package.svg",
+            Self::Submodule => "folder-git.svg",
             Self::Zap => "zap.svg",
             Self::Mail => "mail.svg",
             Self::Flame => "flame.svg",
@@ -384,6 +388,8 @@ fn svg(file: &str) -> Option<&'static str> {
         "zap.svg" => {
             r#"<path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/>"#
         }
+        // Lucide's folder-git.
+        "folder-git.svg" => r#"<circle cx="12" cy="13" r="2"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/><path d="M14 13h3"/><path d="M7 13h3"/>"#,
         "package.svg" => r#"<path d="M11 21.73a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73z"/><path d="M12 22V12"/><path d="m3.3 7 7.703 4.734a2 2 0 0 0 1.994 0L20.7 7"/><path d="m7.5 4.27 9 5.15"/>"#,
         _ => return None,
     })
@@ -414,11 +420,11 @@ impl AssetSource for Assets {
                 .into_bytes(),
             )));
         }
-        gpui_component_assets::Assets.load(path)
+        gpui_kit_assets::AllAssets.load(path)
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
-        gpui_component_assets::Assets.list(path)
+        gpui_kit_assets::AllAssets.list(path)
     }
 }
 

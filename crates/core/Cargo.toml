@@ -12,7 +12,7 @@ test-support = []
 [dependencies]
 gpui.workspace = true
 gpui-component.workspace = true
-gpui-component-assets.workspace = true
+gpui-kit-assets.workspace = true
 similar.workspace = true
 markdown.workspace = true
 agent-client-protocol.workspace = true

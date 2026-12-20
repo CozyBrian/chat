@@ -4,6 +4,7 @@ mod ask;
 mod saved_tabs;
 mod browser;
 mod browser_agent;
+mod webview;
 mod canvas_view;
 mod dev_servers;
 mod project_servers;
@@ -77,9 +78,9 @@ use crate::{
 };
 use futures::StreamExt;
 use gpui::{prelude::FluentBuilder, *};
-use gpui_component::{input::InputState, resizable::ResizableState};
+use gpui_component::{input::{InputState, Textarea, TextareaState}, resizable::ResizableState};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
@@ -89,6 +90,7 @@ use std::{
 actions!(
     chat,
     [
+        About,
         Quit,
         ToggleThreads,
         ToggleSide,
@@ -272,6 +274,12 @@ pub struct Workspace {
     /// Whether the window has focus: a thread that finishes while it doesn't
     /// hasn't been seen, even if it's the one showing.
     window_active: bool,
+    /// Set while drawing when something on show breathes (an agent at work, a
+    /// mission due), so `tick_pulses` keeps frames coming for it.
+    pulsing: Cell<bool>,
+    pulse_ticker: Option<Task<()>>,
+    /// Where every pulse's beat is counted from, so they breathe together.
+    pulse_epoch: Instant,
     settings: Settings,
     projects: Vec<Project>,
     project: usize,
@@ -388,7 +396,7 @@ pub struct Workspace {
     tasks: Vec<crate::task::Task>,
     subagent_scroll: ScrollHandle,
     /// The composers of open child tabs, by the child's saved id.
-    child_inputs: HashMap<i64, Entity<InputState>>,
+    child_inputs: HashMap<i64, Entity<TextareaState>>,
     child_scroll: ScrollHandle,
     /// Keep the transcript pinned to its end as output streams in. Scrolling up
     /// lets go; scrolling back to the end, sending, or switching threads takes hold again.
@@ -401,10 +409,10 @@ pub struct Workspace {
     popup: Option<Entity<Menu>>,
     popup_position: Point<Pixels>,
     /// The popover's corner that sits at `popup_position`: menus low in the window open upward.
-    popup_corner: Corner,
+    popup_corner: Anchor,
     popup_anchor: Option<&'static str>,
     /// The editor the code menu was opened over, which gets focus back when it closes.
-    menu_editor: Option<Entity<gpui_component::input::InputState>>,
+    menu_editor: Option<Entity<gpui_component::input::EditorState>>,
     popup_motion: Motion,
     /// The outgoing menu, retained only for its fade.
     popup_closing: Option<Entity<Menu>>,
@@ -487,7 +495,7 @@ pub struct Workspace {
     /// Worktrees picked in the Changes page, by thread and project folder. They
     /// win over what the thread's agent reported until it reports again.
     git_picks: HashMap<(Option<usize>, PathBuf), PathBuf>,
-    commit_message: Entity<InputState>,
+    commit_message: Entity<TextareaState>,
     clear_commit_message: Option<String>,
     /// An undone commit's message, to put back in an empty commit box.
     restore_commit_message: Option<String>,
@@ -699,7 +707,7 @@ impl Workspace {
         let history_search = cx.new(|cx| InputState::new(window, cx).placeholder("Find commits"));
         cx.subscribe(&history_search, |s, _, e: &gpui_component::input::InputEvent, cx| match e {
             gpui_component::input::InputEvent::Change => cx.notify(),
-            gpui_component::input::InputEvent::PressEnter { secondary } => s.next_commit_match(*secondary, cx),
+            gpui_component::input::InputEvent::PressEnter { secondary, .. } => s.next_commit_match(*secondary, cx),
             _ => {}
         })
         .detach();
@@ -854,7 +862,7 @@ impl Workspace {
             side_width: px(300.),
             popup: None,
             popup_position: Point::default(),
-            popup_corner: Corner::TopLeft,
+            popup_corner: Anchor::TopLeft,
             popup_anchor: None,
             menu_editor: None,
             popup_motion: Motion::opening(0),
@@ -975,6 +983,9 @@ impl Workspace {
             unsaved_told: Vec::new(),
             commit_height_unsaved: false,
             window_active: window.is_window_active(),
+            pulsing: Cell::new(false),
+            pulse_ticker: None,
+            pulse_epoch: Instant::now(),
             editors: Rc::default(),
             missions: crate::missions::Missions::from_saved(store.as_ref().map(|s| s.load_missions()).unwrap_or_default()),
             tasks: store.as_ref().map(|s| s.load_tasks()).unwrap_or_default(),
@@ -1021,6 +1032,7 @@ impl Workspace {
         );
         crate::theme::set_editor_font(workspace.settings.editor_font.as_deref(), workspace.settings.editor_font_size, cx);
         gpui_component::input::set_smooth_caret(workspace.settings.smooth_caret);
+        crate::theme::set_terminal_font(workspace.settings.terminal_font.as_deref(), workspace.settings.terminal_font_size, cx);
         syntax::set_indentation(
             workspace.settings.tab_width.unwrap_or(syntax::DEFAULT_TAB_WIDTH),
             workspace.settings.indent_guides.unwrap_or(true),
@@ -1057,6 +1069,8 @@ impl Workspace {
         workspace.find_own_repo(cx);
         cx.observe_window_activation(window, |s, window, cx| {
             s.window_active = window.is_window_active();
+            // Pulses hold still behind other windows and breathe again on return.
+            cx.notify();
             // Leaving the window is a change of focus too.
             if !s.window_active && s.settings.save_mode == SaveMode::FocusChange {
                 s.save_all_edits(cx);
@@ -2335,23 +2349,33 @@ impl Workspace {
     }
     /// Read an open file's gutter marks and blame off the main thread.
     pub(super) fn load_file_git(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.load_files_git(vec![path], cx);
+    }
+    /// The same for several files, read one after another in a single task:
+    /// each read runs a few git processes, and a refresh with many tabs open
+    /// reading them all at once ran out of file descriptors.
+    pub(super) fn load_files_git(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
         cx.spawn(async move |this, cx| {
-            let read = path.clone();
-            let info = cx.background_executor().spawn(async move { crate::git::file_info(&read) }).await;
+            let infos = cx.background_executor().spawn(async move { paths.into_iter().map(|p| { let info = crate::git::file_info(&p); (p, info) }).collect::<Vec<_>>() }).await;
             let _ = this.update(cx, |s, cx| {
-                // The tab may have closed meanwhile.
-                if !s.files.contains_key(&path) {
-                    return;
+                for (path, info) in infos {
+                    // The tab may have closed meanwhile.
+                    if !s.files.contains_key(&path) {
+                        continue;
+                    }
+                    // Changes still there stay open; the rest close.
+                    if let Some(open) = s.hunks_open.get_mut(&path) {
+                        let hunks = info.as_ref().map(|i| i.hunks.as_slice()).unwrap_or_default();
+                        open.retain(|start| hunks.iter().any(|h| h.new.start == *start && !h.old.is_empty()));
+                    }
+                    match info {
+                        Some(info) => s.file_git.insert(path, Rc::new(info)),
+                        None => s.file_git.remove(&path),
+                    };
                 }
-                // Changes still there stay open; the rest close.
-                if let Some(open) = s.hunks_open.get_mut(&path) {
-                    let hunks = info.as_ref().map(|i| i.hunks.as_slice()).unwrap_or_default();
-                    open.retain(|start| hunks.iter().any(|h| h.new.start == *start && !h.old.is_empty()));
-                }
-                match info {
-                    Some(info) => s.file_git.insert(path, Rc::new(info)),
-                    None => s.file_git.remove(&path),
-                };
                 cx.notify();
             });
         })
@@ -2406,7 +2430,7 @@ impl Workspace {
             }
             entries
         });
-        self.open_popover(TERMINAL_BUTTON, Point::default(), Corner::TopRight, 240., None, build, window, cx);
+        self.open_popover(TERMINAL_BUTTON, Point::default(), Anchor::TopRight, 240., None, build, window, cx);
     }
     fn close(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.tabs.get(index).is_none_or(Tab::fixed) {
@@ -2646,7 +2670,7 @@ impl Workspace {
         &mut self,
         anchor: &'static str,
         fallback: Point<Pixels>,
-        corner: Corner,
+        corner: Anchor,
         width: f32,
         search: Option<&str>,
         build: popover::Builder,
@@ -2670,12 +2694,12 @@ impl Workspace {
                 s.prefs_search.update(cx, |input, cx| input.focus(window, cx));
             } else if s.main_window.is_some_and(|main| main != window.window_handle()) {
                 // A detached file's window: back to its code.
-                s.focus.focus(window);
+                s.focus.focus(window, cx);
             } else if s.renaming.is_some() || s.creating.is_some() {
                 // The menu's item has just put the caret in the name field.
             } else if s.dismissed.is_some_and(|(a, _)| a == lsp::LOCATIONS) {
                 // Back to the code the list was opened from.
-                s.focus.focus(window);
+                s.focus.focus(window, cx);
             } else {
                 s.composer.update(cx, |c, cx| c.focus(window, cx));
             }
@@ -2692,10 +2716,12 @@ impl Workspace {
             .get(anchor)
             .filter(|_| painted_here)
             .map(|b| match corner {
-                Corner::TopLeft => b.bottom_left() + point(px(0.), px(4.)),
-                Corner::TopRight => b.bottom_right() + point(px(0.), px(4.)),
-                Corner::BottomLeft => b.origin - point(px(0.), px(4.)),
-                Corner::BottomRight => b.top_right() - point(px(0.), px(4.)),
+                Anchor::TopLeft => b.bottom_left() + point(px(0.), px(4.)),
+                Anchor::TopRight => b.bottom_right() + point(px(0.), px(4.)),
+                Anchor::BottomLeft => b.origin - point(px(0.), px(4.)),
+                Anchor::BottomRight => b.top_right() - point(px(0.), px(4.)),
+                // Menus open from a corner; the edge centres aren't used.
+                _ => b.bottom_left() + point(px(0.), px(4.)),
             })
             .unwrap_or(fallback);
         self.popup_motion = Motion::opening(140);
@@ -2840,6 +2866,45 @@ impl Workspace {
     }
 }
 
+/// How often a pulse is redrawn. Each frame redraws the whole window, so
+/// following the display (up to 120Hz) would keep the CPU busy for as long as
+/// an agent works; 30 frames a second still reads as a smooth breath.
+const PULSE_FRAME: Duration = Duration::from_millis(33);
+
+impl Workspace {
+    /// How far through a beat of `period` the pulses are, from 0 to 1, or
+    /// `None` when they should hold still: behind other windows nobody is
+    /// watching, and redrawing for them would only drain the battery.
+    fn pulse_phase(&self, period: Duration) -> Option<f32> {
+        if !self.window_active {
+            return None;
+        }
+        self.pulsing.set(true);
+        let beat = period.as_secs_f32();
+        Some(self.pulse_epoch.elapsed().as_secs_f32() % beat / beat)
+    }
+
+    /// Keeps frames coming, at `PULSE_FRAME`, while a pulse was drawn this
+    /// frame, and stops them once none is.
+    fn tick_pulses(&mut self, cx: &mut Context<Self>) {
+        if !self.pulsing.get() {
+            self.pulse_ticker = None;
+            return;
+        }
+        if self.pulse_ticker.is_some() {
+            return;
+        }
+        self.pulse_ticker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PULSE_FRAME).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.watch_project_servers(cx);
@@ -2851,6 +2916,7 @@ impl Render for Workspace {
 impl Workspace {
     fn render_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         use gpui_component::resizable::{h_resizable, resizable_panel};
+        self.pulsing.set(false);
         self.main_window.get_or_insert(window.window_handle());
         if self.main_window == Some(window.window_handle()) {
             self.sync_browsers(cx);
@@ -2865,7 +2931,7 @@ impl Workspace {
         browser::reclaim_keys(window);
         // With nothing focused, keys would stop at the window root; the workspace takes them instead.
         if window.focused(cx).is_none() {
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
         }
         self.prepare_ask_inputs(window, cx);
         if std::mem::take(&mut self.focus_ask) {
@@ -2957,7 +3023,7 @@ impl Workspace {
         } else {
             body
         };
-        ui::col()
+        let root = ui::col()
             .relative()
             .size_full()
             .bg(if colors.glass() { colors.glass_window_bg().into() } else { colors.surface_bg() })
@@ -3149,7 +3215,7 @@ impl Workspace {
                 root.child(
                     deferred(
                         anchored()
-                            .anchor(Corner::BottomRight)
+                            .anchor(Anchor::BottomRight)
                             .position(at.unwrap_or_default())
                             .snap_to_window_with_margin(px(8.))
                             .child(view),
@@ -3162,7 +3228,7 @@ impl Workspace {
                 root.child(
                     deferred(
                         anchored()
-                            .anchor(Corner::BottomLeft)
+                            .anchor(Anchor::BottomLeft)
                             .position(at.unwrap_or_default())
                             .snap_to_window_with_margin(px(8.))
                             .child(self.remote_view(cx)),
@@ -3175,7 +3241,7 @@ impl Workspace {
                 root.child(
                     deferred(
                         anchored()
-                            .anchor(Corner::BottomRight)
+                            .anchor(Anchor::BottomRight)
                             .position(at.unwrap_or_default())
                             .snap_to_window_with_margin(px(8.))
                             .child(view),
@@ -3188,7 +3254,7 @@ impl Workspace {
                 root.child(
                     deferred(
                         anchored()
-                            .anchor(Corner::BottomRight)
+                            .anchor(Anchor::BottomRight)
                             .position(at.unwrap_or_default())
                             .snap_to_window_with_margin(px(8.))
                             .child(view),
@@ -3200,7 +3266,7 @@ impl Workspace {
                 root.child(
                     deferred(
                         anchored()
-                            .anchor(Corner::TopLeft)
+                            .anchor(Anchor::TopLeft)
                             .position(self.create_position)
                             .snap_to_window_with_margin(px(8.))
                             .child(view),
@@ -3212,7 +3278,7 @@ impl Workspace {
                 root.child(
                     deferred(
                         anchored()
-                            .anchor(Corner::TopLeft)
+                            .anchor(Anchor::TopLeft)
                             .position(self.rename_position)
                             .snap_to_window_with_margin(px(8.))
                             .child(view),
@@ -3226,8 +3292,8 @@ impl Workspace {
             .when_some(self.comment.as_ref().filter(|c| !c.in_transcript()), |root, pending| {
                 let viewport = window.viewport_size();
                 let (corner, at) = match pending.at() {
-                    Some(at) => (Corner::TopLeft, at + point(px(4.), px(12.))),
-                    None => (Corner::BottomLeft, point((viewport.width - px(340.)) / 2., viewport.height - px(130.))),
+                    Some(at) => (Anchor::TopLeft, at + point(px(4.), px(12.))),
+                    None => (Anchor::BottomLeft, point((viewport.width - px(340.)) / 2., viewport.height - px(130.))),
                 };
                 root.child(
                     deferred(anchored().anchor(corner).position(at).snap_to_window_with_margin(px(8.)).child(self.comment_box(pending, cx)))
@@ -3241,7 +3307,9 @@ impl Workspace {
             .children(self.rail_preview_view(cx))
             .children(self.preferences_overlay(window, cx))
             .children(self.run_log_overlay(window, cx))
-            .children(self.window_overlays(window, cx))
+            .children(self.window_overlays(window, cx));
+        self.tick_pulses(cx);
+        root
     }
 }
 

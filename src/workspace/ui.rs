@@ -30,7 +30,7 @@ impl Workspace {
         &self,
         id: &'static str,
         trigger: Stateful<Div>,
-        corner: Corner,
+        corner: Anchor,
         width: f32,
         search: Option<&'static str>,
         build: impl Fn(&Workspace, WeakEntity<Workspace>, &App) -> Vec<Entry> + 'static,
