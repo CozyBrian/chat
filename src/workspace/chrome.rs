@@ -707,7 +707,11 @@ impl Workspace {
                             // A click, not part of the title bar Windows drags by.
                             .occlude()
                             .hover(|s| s.bg(rgb(colors.hover)))
-                            .on_click(cx.listener(|s, _, _, cx| s.toggle_dashboard(cx)))
+                            .on_click(cx.listener(|s, _, window, cx| {
+                                // Occluded, the click doesn't reach the workspace to focus it.
+                                s.focus.focus(window, cx);
+                                s.toggle_dashboard(cx)
+                            }))
                             .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(if dashboard { "Back to threads" } else { "Usage dashboard" }).build(w, cx))
                             .child(icon(Glyph::Sparkle).text_color(rgb(colors.blue)))
                             .child(div().font_weight(FontWeight::MEDIUM).child("Chat")),
@@ -724,7 +728,8 @@ impl Workspace {
                         // A click, not part of the title bar Windows drags by.
                         div().occlude().child(
                             toggle(colors, "toggle-side", IconName::PanelRight, chat_core::text!("Toggle side panel · {}", keys("secondary-alt-b")), self.side_open)
-                                .on_click(cx.listener(|s, _, _, cx| {
+                                .on_click(cx.listener(|s, _, window, cx| {
+                                    s.focus.focus(window, cx);
                                     s.side_open = !s.side_open;
                                     cx.notify();
                                 })),
