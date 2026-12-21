@@ -3,7 +3,12 @@ set -eu
 cd "$(dirname "$0")/.."
 # gpui-kit is a submodule that a plain clone leaves empty. Fetch it then, but leave an
 # existing checkout alone so a fork commit not yet recorded here isn't rolled back.
-if [ ! -e vendor/gpui-kit/.git ]; then git submodule update --init --recursive; fi
+# Sync first: a clone that tried before .gitmodules moved to HTTPS kept the old
+# SSH URL in .git/config, which fails without a GitHub SSH key.
+if [ ! -e vendor/gpui-kit/.git ]; then
+  git submodule sync --recursive
+  git submodule update --init --recursive
+fi
 mode="${CHAT_BUILD_MODE:-release}"
 case "$mode" in
   debug) cargo build --locked ;;

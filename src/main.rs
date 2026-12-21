@@ -146,51 +146,7 @@ fn main() {
             async {}
         })
         .detach();
-        cx.set_menus(vec![
-            Menu {
-                name: "Chat".into(),
-                disabled: false,
-                items: vec![
-                    MenuItem::action("About Chat", About),
-                    MenuItem::separator(),
-                    MenuItem::action("Preferences…", OpenPreferences),
-                    MenuItem::separator(),
-                    MenuItem::action("Quit Chat", Quit),
-                ],
-            },
-            Menu {
-                name: "File".into(),
-                disabled: false,
-                items: vec![
-                    MenuItem::action("New Thread", NewThread),
-                    MenuItem::action("Open Claude Code Session…", OpenClaudeSessions),
-                    MenuItem::action("New Window", NewWindow),
-                    MenuItem::action("Add Project…", AddProject),
-                    MenuItem::action("Open Terminal", OpenTerminal),
-                    MenuItem::action("Open Browser", OpenBrowser),
-                    MenuItem::separator(),
-                    MenuItem::action("Save", Save),
-                    MenuItem::action("Close Tab", CloseTab),
-                ],
-            },
-            Menu {
-                name: "View".into(),
-                disabled: false,
-                items: vec![
-                    MenuItem::action("Context", ShowContext),
-                    MenuItem::action("Changes", ShowChanges),
-                    MenuItem::action("Files", ShowFiles),
-                    MenuItem::action("Integrations", ShowIntegrations),
-                    MenuItem::action("Servers", ShowServers),
-                    MenuItem::separator(),
-                    MenuItem::action("Toggle Threads", ToggleThreads),
-                    MenuItem::action("Toggle Side Panel", ToggleSide),
-                    MenuItem::separator(),
-                    MenuItem::action("Next Tab", NextTab),
-                    MenuItem::action("Previous Tab", PreviousTab),
-                ],
-            },
-        ]);
+        cx.set_menus(app_menus(settings::Settings::load().word_wrap));
         let workspace = open_main_window(cx);
         cx.spawn(async move |cx| {
             use futures::StreamExt;
@@ -219,6 +175,56 @@ fn main() {
         .detach();
         cx.activate(true);
     });
+}
+
+/// The menu bar; Word Wrap carries a check while it's on.
+pub fn app_menus(word_wrap: bool) -> Vec<Menu> {
+    vec![
+        Menu {
+            name: "Chat".into(),
+            disabled: false,
+            items: vec![
+                MenuItem::action("About Chat", About),
+                MenuItem::separator(),
+                MenuItem::action("Preferences…", OpenPreferences),
+                MenuItem::separator(),
+                MenuItem::action("Quit Chat", Quit),
+            ],
+        },
+        Menu {
+            name: "File".into(),
+            disabled: false,
+            items: vec![
+                MenuItem::action("New Thread", NewThread),
+                MenuItem::action("Open Claude Code Session…", OpenClaudeSessions),
+                MenuItem::action("New Window", NewWindow),
+                MenuItem::action("Add Project…", AddProject),
+                MenuItem::action("Open Terminal", OpenTerminal),
+                MenuItem::action("Open Browser", OpenBrowser),
+                MenuItem::separator(),
+                MenuItem::action("Save", Save),
+                MenuItem::action("Close Tab", CloseTab),
+            ],
+        },
+        Menu {
+            name: "View".into(),
+            disabled: false,
+            items: vec![
+                MenuItem::action("Context", ShowContext),
+                MenuItem::action("Changes", ShowChanges),
+                MenuItem::action("Files", ShowFiles),
+                MenuItem::action("Integrations", ShowIntegrations),
+                MenuItem::action("Servers", ShowServers),
+                MenuItem::separator(),
+                MenuItem::action("Toggle Threads", ToggleThreads),
+                MenuItem::action("Toggle Side Panel", ToggleSide),
+                MenuItem::action("Word Wrap", ToggleWordWrap).checked(word_wrap),
+                MenuItem::separator(),
+                MenuItem::action("Next Tab", NextTab),
+                MenuItem::action("Previous Tab", PreviousTab),
+            ],
+        },
+    ]
 }
 
 /// macOS's own About panel: the icon, the name, and `Version 0.1.0 (dd7a422)`

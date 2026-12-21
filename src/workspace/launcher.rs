@@ -274,6 +274,7 @@ fn commands() -> Vec<(&'static str, Icon, Box<dyn Action>)> {
         ("Show Integrations", Glyph::Plug.into(), Box::new(ShowIntegrations)),
         ("Toggle Threads Sidebar", IconName::PanelLeft.into(), Box::new(ToggleThreads)),
         ("Toggle Side Panel", IconName::PanelRight.into(), Box::new(ToggleSide)),
+        ("Toggle Word Wrap", Glyph::FileText.into(), Box::new(ToggleWordWrap)),
         ("Next Tab", IconName::ChevronRight.into(), Box::new(NextTab)),
         ("Previous Tab", IconName::ChevronLeft.into(), Box::new(PreviousTab)),
         ("Close Tab", IconName::Close.into(), Box::new(CloseTab)),

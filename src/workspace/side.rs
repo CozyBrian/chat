@@ -2,7 +2,7 @@
 use super::ui::*;
 use super::*;
 use crate::{agent::{Status, Step}, icons::Glyph, model::Touch};
-use gpui_component::{Icon, IconName, Sizable, scroll::ScrollableElement, tooltip::Tooltip};
+use gpui_component::{Icon, IconName, Sizable, button::{Button, ButtonVariants}, scroll::ScrollableElement, tooltip::Tooltip};
 
 fn side_glyph(side: Side) -> Icon {
     match side {
@@ -532,6 +532,99 @@ impl Workspace {
         }
     }
 
+    /// The files and pages open in tabs, listed above the tree: a click shows
+    /// one, and a close button comes up on the right under the pointer.
+    fn open_tabs_list(&self, cx: &mut Context<Self>) -> Option<(usize, Div)> {
+        let colors = palette(cx);
+        // Files, and pages: the browser's and the prototypes'.
+        let open_tabs: Vec<(usize, usize, TabKind)> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| matches!(t.kind, TabKind::File(_) | TabKind::Browser(_)))
+            .map(|(i, t)| (i, t.id, t.kind.clone()))
+            .collect();
+        if open_tabs.is_empty() {
+            return None;
+        }
+        let count = open_tabs.len();
+        let mut list = col().py_1();
+        for (index, id, kind) in open_tabs {
+            let active = self.active == index;
+            let group = SharedString::from(format!("open-tab-{id}"));
+            // A file: its name, its folder after it, and its kind's icon. A page:
+            // its title, then "Prototype" or where it is.
+            let (name, detail, lead) = match &kind {
+                TabKind::File(path) => {
+                    let relative = self.relative(path);
+                    let (name, dir) = split_path(&relative);
+                    let (glyph, tint) = super::file_kind::file_kind(path);
+                    (name.to_string(), dir.to_string(), icon(Icon::empty().path(glyph)).text_color(rgb(tint.color(colors))))
+                }
+                TabKind::Browser(page) => {
+                    let browser = self.browsers.get(page).and_then(|b| b.as_ref().ok()).map(|b| b.read(cx));
+                    let where_ = match browser {
+                        Some(b) if b.canvas_platform.is_some() => "Prototype".to_string(),
+                        Some(b) => b.url.split_once("://").map_or(b.url.as_str(), |(_, rest)| rest).trim_end_matches('/').to_string(),
+                        None => String::new(),
+                    };
+                    let glyph = self.browser_glyph(*page, cx);
+                    (self.browser_label(*page, cx).0, where_, icon(glyph).text_color(rgb(if active { colors.blue } else { colors.muted })))
+                }
+                _ => continue,
+            };
+            let detail = (!detail.is_empty()).then(|| (SharedString::from(detail), Hsla::from(rgb(colors.quiet))));
+            list = list.child(
+                row()
+                    .id(("open-tab", id))
+                    .group(group.clone())
+                    .h(px(26.))
+                    .mx_1()
+                    .pl(px(8.))
+                    .pr_1()
+                    .gap(px(6.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .map(|s| if active { s.bg(rgb(colors.selected)) } else { s.hover(|s| s.bg(rgb(colors.hover))) })
+                    .child(lead)
+                    .child(line_with_detail(name, detail, 18.).flex_1().min_w_0())
+                    .child(
+                        div().opacity(0.).group_hover(group, |s| s.opacity(1.)).child(
+                            Button::new(("open-tab-close", id))
+                                .icon(icon(IconName::Close))
+                                .ghost()
+                                .xsmall()
+                                .tooltip("Close tab · ⌘ W")
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(i) = s.tabs.iter().position(|t| t.id == id) {
+                                        s.close(i, cx);
+                                    }
+                                })),
+                        ),
+                    )
+                    .on_mouse_down(MouseButton::Middle, cx.listener(move |s, _, _, cx| {
+                        if let Some(i) = s.tabs.iter().position(|t| t.id == id) {
+                            s.close(i, cx);
+                        }
+                    }))
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |s, e: &MouseDownEvent, window, cx| {
+                        // The page under the row has a menu of its own.
+                        cx.stop_propagation();
+                        s.tab_menu(id, e.position, window, cx)
+                    }))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        if let Some(i) = s.tabs.iter().position(|t| t.id == id) {
+                            s.active = i;
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        Some((count, list))
+    }
+
+
     fn files_page(&self, cx: &mut Context<Self>) -> Div {
         let colors = palette(cx);
         let roots = self.current_project().roots();
@@ -838,13 +931,44 @@ impl Workspace {
                 Side::Integrations => self.integrations_page(cx),
                 Side::Servers => self.project_servers_view(window, cx),
             };
-            div()
+            let tree = div()
                 .relative()
                 .flex_1()
                 .min_h_0()
                 .child(div().id("side-page").size_full().overflow_y_scroll().map(own_axis).track_scroll(&self.side_scroll).child(page))
-                .vertical_scrollbar(&self.side_scroll)
-                .into_any_element()
+                .vertical_scrollbar(&self.side_scroll);
+            // Files open in tabs sit above the tree, scrolling on their own;
+            // the divider between the two sets how tall the list is.
+            match (self.side, self.side == Side::Files && !self.current_project().roots().is_empty()) {
+                (Side::Files, true) => match self.open_tabs_list(cx) {
+                    Some((count, list)) => {
+                        use gpui_component::resizable::{resizable_panel, v_resizable};
+                        let open = col()
+                            .size_full()
+                            .child(section(colors, "Open", Some(count)).flex_shrink_0())
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .child(div().id("open-tabs").size_full().overflow_y_scroll().map(own_axis).track_scroll(&self.open_tabs_scroll).child(list))
+                                    .vertical_scrollbar(&self.open_tabs_scroll),
+                            );
+                        let project = col().size_full().child(section(colors, "Project", None).flex_shrink_0()).child(tree);
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .child(
+                                v_resizable("files-split")
+                                    .child(resizable_panel().size(px(160.)).size_range(px(56.)..Pixels::MAX).child(open))
+                                    .child(resizable_panel().size_range(px(120.)..Pixels::MAX).child(project)),
+                            )
+                            .into_any_element()
+                    }
+                    None => tree.into_any_element(),
+                },
+                _ => tree.into_any_element(),
+            }
         };
         col()
             .size_full()

@@ -405,6 +405,10 @@ fn with_paths(mut cmd: Command, paths: &[PathBuf]) -> Result<Vec<u8>, String> {
     let _ = writer.join();
     checked(output)
 }
+/// Makes `folder` a repository of its own.
+pub fn init(folder: &Path) -> Result<(), String> {
+    run(folder, &["init", "-q"]).map(|_| ())
+}
 fn run(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     checked(command(root).args(args).output())
 }

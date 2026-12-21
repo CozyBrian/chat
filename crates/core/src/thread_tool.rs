@@ -29,7 +29,8 @@ pub const INSTRUCTIONS: &str = "Chat's thread tools:\n\
 - Use `delegate_task` for background work, another agent, or settings the user asked for.\n\
 - Follow a running hand-off's `next`. Don't poll it with `task_status`, sleep or watchers. Stop one you no longer need with `task_cancel`, never `thread_interrupt` on its child.\n\
 - Every new review or re-check is a new `delegate_task`, never a `thread_send` to an old child.\n\
-- As a child, do the work yourself; start no hand-offs unless your task says to. Report side findings instead of launching threads.";
+- As a child, do the work yourself; start no hand-offs unless your task says to. Report side findings instead of launching threads.\n\
+- To name a thread in anything you write, link it as `[its title](chat://thread/<id>)`. Chat shows the link as the thread's name and opens the thread on click; a bare thread number means nothing to the user.";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

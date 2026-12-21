@@ -94,6 +94,7 @@ actions!(
         Quit,
         ToggleThreads,
         ToggleSide,
+        ToggleWordWrap,
         NewThread,
         NewWindow,
         AddProject,
@@ -380,6 +381,8 @@ pub struct Workspace {
     thread_scroll: ScrollHandle,
     /// The right panel's page (context or files) and the Git changes list.
     side_scroll: ScrollHandle,
+    /// The Files page's list of open tabs, scrolled apart from the tree.
+    open_tabs_scroll: ScrollHandle,
     git_changes_scroll: ScrollHandle,
     commands_dismissed: bool,
     /// Empty the composer on the next render, outside the action that sent it.
@@ -846,6 +849,7 @@ impl Workspace {
             command_scroll: ScrollHandle::new(),
             thread_scroll: ScrollHandle::new(),
             side_scroll: ScrollHandle::new(),
+            open_tabs_scroll: ScrollHandle::new(),
             git_changes_scroll: ScrollHandle::new(),
             commands_dismissed: false,
             clear_composer: false,
@@ -2934,6 +2938,8 @@ impl Workspace {
             self.focus.focus(window, cx);
         }
         self.prepare_ask_inputs(window, cx);
+        // Thread links in what's drawn show each thread's name now.
+        md::set_thread_names(self.projects.iter().flat_map(|p| &p.threads).filter_map(|t| Some((t.stored?, t.title.clone()))).collect());
         if std::mem::take(&mut self.focus_ask) {
             // Not while a message is being typed: the card can wait for a click or Tab.
             let typing = self.composer.read(cx).is_focused(window) && !self.composer.read(cx).value().trim().is_empty();
@@ -3051,6 +3057,7 @@ impl Workspace {
                     s.close_active_tab(cx);
                 }
             }))
+            .on_action(cx.listener(|s, _: &ToggleWordWrap, window, cx| s.toggle_word_wrap(window, cx)))
             .on_action(cx.listener(|s, _: &Save, _, cx| {
                 if let Some(TabKind::File(path)) = s.tabs.get(s.active).map(|t| t.kind.clone()) {
                     s.save_edit(&path, cx);

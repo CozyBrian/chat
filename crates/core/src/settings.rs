@@ -252,6 +252,8 @@ pub struct Settings {
     pub indent_guides: Option<bool>,
     /// Single clicks in the Files sidebar reuse a preview tab. Enabled by default.
     pub preview_tabs: Option<bool>,
+    /// Whether editors wrap long lines to their width.
+    pub word_wrap: bool,
     /// When edited files are saved.
     pub save_mode: SaveMode,
     /// How long typing pauses before an edit is saved, with `AfterDelay`.

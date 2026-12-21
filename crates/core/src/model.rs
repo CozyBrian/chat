@@ -439,7 +439,7 @@ pub enum Sender {
 /// The first line of a message from another thread, so the agent reading it
 /// knows the person didn't write it.
 pub fn sender_line(id: i64, title: &str) -> String {
-    format!("[Chat: the agent in thread \"{title}\" ({id}) sent this message, not the user.]")
+    format!("[Chat: the agent in thread \"{title}\" (id {id}, link it as [{title}](chat://thread/{id})) sent this message, not the user.]")
 }
 
 /// How a thread's last turn ended, kept so what's reported back to a thread
@@ -1731,7 +1731,7 @@ mod tests {
         let mut t = Thread::new(1, 0);
         let mut rx = listen(&mut t);
         t.submit_from(Sender::Thread { id: 7, title: "Plan".into() }, "hi", "hi".into(), false);
-        assert_eq!(prompts(&mut rx), vec!["[Chat: the agent in thread \"Plan\" (7) sent this message, not the user.]\n\nhi".to_string()]);
+        assert_eq!(prompts(&mut rx), vec!["[Chat: the agent in thread \"Plan\" (id 7, link it as [Plan](chat://thread/7)) sent this message, not the user.]\n\nhi".to_string()]);
         assert!(matches!(&t.blocks[0], Block::User(m) if m.from == Sender::Thread { id: 7, title: "Plan".into() }));
         assert_eq!(t.turn_senders, vec![Sender::Thread { id: 7, title: "Plan".into() }]);
     }
