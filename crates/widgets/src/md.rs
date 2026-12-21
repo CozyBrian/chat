@@ -1564,6 +1564,8 @@ pub fn read_message(src: &str) -> (String, usize, Vec<crate::mention::Comment>) 
 mod tests {
     // Not `super::*`: gpui's own `test` attribute would shadow the built-in one.
     use super::{Breaks, Inline, Node, Style, ends_in_open_fence, fence_markup, mentioned_paths, path_spans, spaced_path, strip_tags};
+    // Spaced paths are found as Unix writes them, from `/` or `~/`; not yet `C:\`.
+    #[cfg(unix)]
     #[test]
     fn spaced_paths_in_code() {
         let dir = std::env::temp_dir().join("md spaced path");

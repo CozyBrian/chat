@@ -595,7 +595,7 @@ fn submodules(root: &Path) -> Vec<PathBuf> {
 fn submodule_commits(root: &Path, relative: &Path, mut submodule: Submodule) -> Submodule {
     let dir = root.join(relative);
     let recorded = |tree: &str| {
-        let spec = format!("{tree}:{}", relative.to_string_lossy());
+        let spec = format!("{tree}:{}", relative.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"));
         run(root, &["rev-parse", "-q", "--verify", &spec]).ok().map(|o| String::from_utf8_lossy(&o).trim().to_owned())
     };
     let Some(head) = run(&dir, &["rev-parse", "-q", "--verify", "HEAD"]).ok().map(|o| String::from_utf8_lossy(&o).trim().to_owned()) else {
@@ -712,6 +712,10 @@ fn image_format(path: &Path) -> Option<gpui::ImageFormat> {
 /// A blob from the object store, as `git show` prints it: `HEAD:path` or `:path`.
 fn blob(root: &Path, spec: &Path, staged_side: &str) -> Option<Vec<u8>> {
     let mut arg = OsString::from(staged_side);
+    // A path in a tree is always `/`-separated, also on Windows.
+    #[cfg(windows)]
+    arg.push(spec.to_string_lossy().replace('\\', "/"));
+    #[cfg(not(windows))]
     arg.push(spec.as_os_str());
     command(root).arg("show").arg(arg).output().ok().filter(|o| o.status.success()).map(|o| o.stdout)
 }

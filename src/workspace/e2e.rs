@@ -43,6 +43,9 @@ fn fixture() -> (PathBuf, PathBuf) {
     std::fs::write(project.join("src/util.rs"), UTIL).unwrap();
     std::fs::write(project.join("notes.go"), "package main\n\nfunc main() {}\n").unwrap();
     sh(&project, &["git", "init", "-q"]);
+    // Its own committer, so merges the app makes don't need one set up on the machine.
+    sh(&project, &["git", "config", "user.name", "t"]);
+    sh(&project, &["git", "config", "user.email", "t@t"]);
     sh(&project, &["git", "add", "."]);
     sh(&project, &["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
     std::fs::write(project.join("src/main.rs"), MAIN).unwrap();
@@ -706,7 +709,7 @@ fn scrolls_the_terminal_with_its_bar(cx: &mut TestAppContext) {
     });
     let state = |d: &mut Driver| d.cx.update(|_, cx| term.read(cx).scroll_state());
     // Enough output to scroll back through.
-    d.cx.update(|_, cx| term.update(cx, |t, cx| t.type_text("seq 1 500\n", cx)));
+    d.cx.update(|_, cx| term.update(cx, |t, cx| t.type_text(if cfg!(windows) { "1..500\r" } else { "seq 1 500\n" }, cx)));
     d.wait("output with history", 30, |d| state(d).1 > 300);
     let (offset, history) = state(&mut d);
     assert_eq!(offset, 0, "it follows the output");
@@ -755,7 +758,7 @@ fn finds_in_the_terminal(cx: &mut TestAppContext) {
         Some(Ok(t)) => t.clone(),
         _ => panic!("no terminal"),
     });
-    d.cx.update(|_, cx| term.update(cx, |t, cx| t.type_text("printf 'needle\\nhay\\nneedle\\n'\n", cx)));
+    d.cx.update(|_, cx| term.update(cx, |t, cx| t.type_text(if cfg!(windows) { "'needle','hay','needle'\r" } else { "printf 'needle\\nhay\\nneedle\\n'\n" }, cx)));
     d.settle();
     // Off the Mac Ctrl F belongs to the shell; the terminal finds on Ctrl Shift F.
     d.keys(if cfg!(target_os = "macos") { "cmd-f" } else { "ctrl-shift-f" });
@@ -2575,7 +2578,7 @@ fn searches_the_project_in_a_tab(cx: &mut TestAppContext) {
     let id = d.read(|s| s.current_project().id);
     let query = d.read(move |s| s.searches[&id].query.clone());
     let found = move |d: &mut Driver| {
-        d.read(move |s| s.searches[&id].results.iter().map(|f| (f.path.strip_prefix(&s.current_project().roots()[0]).unwrap().to_string_lossy().into_owned(), f.count)).collect::<Vec<_>>())
+        d.read(move |s| s.searches[&id].results.iter().map(|f| (f.path.strip_prefix(&s.current_project().roots()[0]).unwrap().to_string_lossy().replace('\\', "/"), f.count)).collect::<Vec<_>>())
     };
     d.cx.update(|window, cx| query.update(cx, |i, cx| typed(i, "twice", window, cx)));
     d.wait("the search", 10, move |d| {
