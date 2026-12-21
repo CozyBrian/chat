@@ -169,9 +169,9 @@ impl Driver<'_> {
     }
 
     fn keys(&mut self, keys: &str) {
-        // The app's shortcuts are bound as `secondary-…`: ⌘ on the Mac, Ctrl
-        // elsewhere. Tests write them as ⌘ and get the platform's key.
-        let keys = if cfg!(target_os = "macos") { keys.to_string() } else { keys.replace("cmd-", "secondary-") };
+        // The app's shortcuts are ⌘ on the Mac and Ctrl elsewhere. Tests
+        // write them as ⌘ and get the platform's key.
+        let keys = if cfg!(target_os = "macos") { keys.to_string() } else { keys.replace("cmd-", "ctrl-") };
         self.cx.simulate_keystrokes(&keys);
         self.settle();
     }
@@ -862,7 +862,7 @@ fn offers_other_editors(cx: &mut TestAppContext) {
     };
     let at = right_click(&mut d, "notes.go");
     let (items, _) = labels(&mut d).expect("a menu on the file");
-    assert_eq!(items, ["New file…", "New folder…", "Open with", chat_core::platform::REVEAL, "Open in new window", "Copy link", "Copy permalink", chat_core::text!("Move to {TRASH}")]);
+    assert_eq!(items, ["New file…", "New folder…", "Open with", chat_core::platform::REVEAL, "Open in new window", "Pin tab", "Copy link", "Copy permalink", chat_core::text!("Move to {TRASH}")]);
     hover_first(&mut d, at);
     let (_, sub) = labels(&mut d).unwrap();
     assert_eq!(sub.expect("the submenu opens"), ["Coder [img]", "Jotter"]);

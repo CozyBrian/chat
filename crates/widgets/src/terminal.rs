@@ -62,7 +62,7 @@ pub fn init_terminal_keys(cx: &mut App) {
             KeyBinding::new("f3", TerminalFindNext, Some("TerminalFind > Input")),
             KeyBinding::new("shift-f3", TerminalFindPrevious, Some("TerminalFind > Input")),
         ];
-        keys.extend(('a'..='z').map(|c| KeyBinding::new(&format!("ctrl-{c}"), NoAction {}, Some("Terminal"))));
+        keys.extend(('a'..='z').map(|c| KeyBinding::new(Box::leak(format!("ctrl-{c}").into_boxed_str()), NoAction {}, Some("Terminal"))));
         cx.bind_keys(keys);
     }
 }
