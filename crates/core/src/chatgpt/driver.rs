@@ -62,9 +62,10 @@ const MAX_REQUEST: usize = 1024 * 1024;
 const RESERVE: usize = 96 * 1024;
 /// Roughly how many bytes of a request a token of the model's window holds.
 const BYTES_PER_TOKEN: u64 = 3;
-/// How many requests one message may lead to, and how many tool calls.
-const MAX_STEPS: usize = 20;
-const MAX_CALLS: usize = 40;
+/// How many requests one message may lead to, and how many tool calls: a guard
+/// against a run that never ends, set well past what real work takes.
+const MAX_STEPS: usize = 200;
+const MAX_CALLS: usize = 400;
 /// How many independent reads of one reply run at the same time.
 const PARALLEL: usize = 4;
 /// How long a run's first request waits for the project's MCP servers to start.
@@ -957,13 +958,13 @@ impl Run {
         self.send(Event::Text(text));
     }
 
-    /// Stop short of the end because a limit was reached, and say where
-    /// things stand. Nothing more is asked of the model until the person says.
+    /// Stop short of the end because one of Chat's own caps was reached, and say
+    /// where things stand. Nothing more is asked of the model until the person says.
     fn pause(&mut self, why: &str) -> Ended {
         let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
         self.say(
             format!(
-                "\n\nChat paused this run {why}. So far: {}, {} applied, {} run. Nothing is rolled back. Send a message, such as “continue”, to carry on from here.",
+                "\n\nChat paused this run {why}. So far: {}, {} applied, {} run. Nothing is rolled back. Continue, or send any message, to carry on from here.",
                 plural(self.made, "tool call", "tool calls"),
                 plural(self.applied, "edit", "edits"),
                 plural(self.ran, "command", "commands"),
@@ -972,7 +973,7 @@ impl Run {
         );
         // Said by Chat, not by the model: it isn't part of what the model is sent.
         self.text.clear();
-        self.ended(Ok(Stop::Limit))
+        self.ended(Ok(Stop::Paused))
     }
 
     /// Answer the message: request, run what was called, request again,
@@ -1064,6 +1065,9 @@ impl Run {
                 }
                 StepEnd::Failed(error) => {
                     self.settle(false);
+                    if error.problem() == Problem::TooLong {
+                        return self.ended(Ok(Stop::ContextLimit));
+                    }
                     return self.failed(error.text());
                 }
                 StepEnd::Broken(why) => {
@@ -2212,6 +2216,10 @@ mod tests {
         let filtered = sse(serde_json::json!({"type": "response.incomplete", "response": {"incomplete_details": {"reason": "content_filter"}}}));
         fixture.on("POST", RESPONSES, testing::stream(vec![delta("Um"), filtered.into_bytes()], After::End));
         assert_eq!(chat.turn("Hmm").await.2, Ok(Stop::Refused));
+
+        let full = sse(serde_json::json!({"type": "response.failed", "response": {"error": {"code": "context_length_exceeded"}}}));
+        fixture.on("POST", RESPONSES, testing::stream(vec![full.into_bytes()], After::End));
+        assert_eq!(chat.turn("Continue").await.2, Ok(Stop::ContextLimit));
 
         // The stream ends, properly or not, without ever saying the reply was whole: interrupted, even with text shown.
         let mut chat = Chat::open(&service, Open::default()).await;

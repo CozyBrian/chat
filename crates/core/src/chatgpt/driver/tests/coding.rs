@@ -1139,15 +1139,15 @@ async fn a_run_that_goes_in_circles_is_paused_and_says_where_it_stands() {
     fixture.answer("POST", RESPONSES, |request| output_stream(&[call(&format!("m{}", results(request).len()), "read_file", read("missing.txt"))]));
     let mut chat = bench.chat("plan").await;
     let (said, _, how) = chat.turn("Read the missing file").await;
-    assert_eq!(how, Ok(Stop::Limit));
+    assert_eq!(how, Ok(Stop::Paused));
     assert!(
-        said.contains("paused this run because `read_file` failed the same way 3 times") && said.contains("3 tool calls") && said.contains("“continue”"),
+        said.contains("paused this run because `read_file` failed the same way 3 times") && said.contains("3 tool calls") && said.contains("Continue, or send any message"),
         "{said}"
     );
     assert_eq!(fixture.count("POST", RESPONSES), 3, "no more requests once it is paused");
     chat.quiet().await;
 
-    // Calls that keep succeeding still end: twenty requests, then a pause.
+    // Calls that keep succeeding still end: the cap on requests, then a pause.
     fixture.answer("POST", RESPONSES, |request| {
         let (said, done) = since(request);
         match said.as_str() {
@@ -1162,8 +1162,11 @@ async fn a_run_that_goes_in_circles_is_paused_and_says_where_it_stands() {
     let mut chat = bench.chat("plan").await;
     let before = fixture.count("POST", RESPONSES);
     let (said, _, how) = chat.turn("Read forever").await;
-    assert_eq!(how, Ok(Stop::Limit));
-    assert!(said.contains("after 20 requests to the model") && said.contains("20 tool calls, 0 edits applied, 0 commands run"), "{said}");
+    assert_eq!(how, Ok(Stop::Paused));
+    assert!(
+        said.contains(&format!("after {MAX_STEPS} requests to the model")) && said.contains(&format!("{MAX_STEPS} tool calls, 0 edits applied, 0 commands run")),
+        "{said}"
+    );
     assert_eq!(fixture.count("POST", RESPONSES), before + MAX_STEPS);
     // Saying so is all it takes to go on, from a history that is whole and doesn't hold Chat's own note.
     assert_eq!(chat.turn("continue").await.0, "Carrying on.");

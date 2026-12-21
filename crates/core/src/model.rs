@@ -449,6 +449,8 @@ pub enum TurnOutcome {
     Finished,
     Refused,
     OutOfTokens,
+    /// Held at Chat's own cap on one run; the next message carries on.
+    Paused,
     Stopped,
     Failed(String),
 }
@@ -456,6 +458,9 @@ pub enum TurnOutcome {
 /// Notices that mark a turn cut off before the agent finished.
 const STOPPED: &str = "Stopped";
 const INTERRUPTED: &str = "Interrupted when Chat closed.";
+/// Said under a run Chat paused itself, so it isn't taken for the model's limit.
+pub const PAUSED_NOTICE: &str = "Paused by Chat itself, not by a token or usage limit.";
+pub const CONTEXT_LIMIT_NOTICE: &str = "This conversation no longer fits in the model’s context window. Your work so far is kept here.";
 
 #[derive(Serialize, Deserialize)]
 pub enum Block {
@@ -743,7 +748,11 @@ impl Thread {
                 .iter()
                 .rev()
                 .find(|b| !matches!(b, Block::TurnEnded { .. }))
-                .is_some_and(|b| matches!(b, Block::Notice(n) if n == STOPPED || n == INTERRUPTED))
+                .is_some_and(|b| matches!(b, Block::Notice(n) if n == STOPPED || n == INTERRUPTED || n == PAUSED_NOTICE))
+    }
+    /// Chat paused the last run at its own cap, and nothing has been sent since.
+    pub fn paused(&self) -> bool {
+        self.interrupted() && self.blocks.iter().rev().find(|b| !matches!(b, Block::TurnEnded { .. })).is_some_and(|b| matches!(b, Block::Notice(n) if n == PAUSED_NOTICE))
     }
 
     pub fn submit(&mut self, shown: impl Into<SharedString>, prompt: String, steer: bool) {
@@ -751,9 +760,14 @@ impl Thread {
     }
     /// Send what's queued, now that nothing runs (as when Chat reopens).
     pub fn send_queued(&mut self) {
-        if !self.state.busy() {
+        if !self.state.busy() && !self.context_limit_reached() {
             self.advance_follow_ups();
         }
+    }
+
+    pub fn context_limit_reached(&self) -> bool {
+        matches!(self.blocks.iter().rev().find(|block| !matches!(block, Block::TurnEnded { .. })),
+            Some(Block::Notice(text)) if text == CONTEXT_LIMIT_NOTICE)
     }
     /// Send a message on behalf of `from`, queued behind a running turn (or
     /// steered into it when asked and the agent can).
@@ -985,7 +999,8 @@ impl Thread {
                     Ok(Stop::Finished) => TurnOutcome::Finished,
                     Ok(Stop::Cancelled) => TurnOutcome::Stopped,
                     Ok(Stop::Refused) => TurnOutcome::Refused,
-                    Ok(Stop::Limit) => TurnOutcome::OutOfTokens,
+                    Ok(Stop::Limit | Stop::ContextLimit) => TurnOutcome::OutOfTokens,
+                    Ok(Stop::Paused) => TurnOutcome::Paused,
                     Err(Failure::SignedOut { agent, .. }) => TurnOutcome::Failed(format!("{agent} isn't signed in")),
                     Err(Failure::Other(error)) => TurnOutcome::Failed(error.clone()),
                 });
@@ -994,6 +1009,8 @@ impl Thread {
                     Ok(Stop::Cancelled) => "cancelled",
                     Ok(Stop::Refused) => "refused",
                     Ok(Stop::Limit) => "limit",
+                    Ok(Stop::Paused) => "paused",
+                    Ok(Stop::ContextLimit) => "context_limit",
                     Err(_) => "failed",
                 };
                 self.state = match result {
@@ -1011,6 +1028,16 @@ impl Thread {
                         self.notice("The agent hit its token or turn limit.");
                         ThreadState::Done
                     }
+                    Ok(Stop::Paused) => {
+                        self.settle_tools();
+                        self.notice(PAUSED_NOTICE);
+                        ThreadState::Done
+                    }
+                    Ok(Stop::ContextLimit) => {
+                        self.settle_tools();
+                        self.notice(CONTEXT_LIMIT_NOTICE);
+                        ThreadState::Done
+                    }
                     Err(failure) => {
                         self.settle_tools();
                         match failure {
@@ -1022,7 +1049,9 @@ impl Thread {
                 };
                 self.record_turn(stop, now_ms());
                 self.stamp_turn();
-                self.advance_follow_ups();
+                if !self.context_limit_reached() {
+                    self.advance_follow_ups();
+                }
             }
             Event::SteerEnded(result) => {
                 let Some((index, mut message)) = self.pending_steer.take() else { return };
@@ -1043,7 +1072,9 @@ impl Thread {
                     Ok(SteerOutcome::Failed) => self.notice("The agent could not apply the steering message."),
                     Err(error) => self.notice(format!("Steering failed: {error}")),
                 }
-                self.advance_follow_ups();
+                if !self.context_limit_reached() {
+                    self.advance_follow_ups();
+                }
             }
             Event::Closed(reason) => {
                 let interrupted = self.is_active() || !self.ready;
@@ -1751,11 +1782,44 @@ mod tests {
     }
 
     #[test]
+    fn context_limit_keeps_queued_messages_without_retrying() {
+        let mut t = Thread::new(1, 0);
+        t.submit("start", "start".into(), false);
+        t.submit("next", "next".into(), false);
+        t.apply(Event::TurnEnded(Ok(Stop::ContextLimit)));
+        assert!(t.context_limit_reached());
+        t.send_queued();
+        assert_eq!(t.queued.len(), 1);
+        assert_eq!(t.queued[0].shown, "next");
+        assert!(!t.is_active());
+    }
+
+    #[test]
+    fn a_run_chat_paused_says_so_and_picks_up_with_the_next_message() {
+        let mut t = Thread::new(1, 0);
+        t.submit("start", "start".into(), false);
+        t.apply(Event::TurnEnded(Ok(Stop::Paused)));
+        assert!(t.paused() && t.interrupted());
+        assert!(t.blocks.iter().any(|b| matches!(b, Block::Notice(n) if n == PAUSED_NOTICE)));
+        assert!(!t.blocks.iter().any(|b| matches!(b, Block::Notice(n) if n.contains("token or turn limit"))), "not mistaken for the model's limit");
+        t.submit("Continue", "Continue where you left off.".into(), false);
+        assert!(!t.paused());
+
+        // A message already waiting is what carries it on.
+        let mut t = Thread::new(1, 0);
+        t.submit("start", "start".into(), false);
+        t.submit("next", "next".into(), false);
+        t.apply(Event::TurnEnded(Ok(Stop::Paused)));
+        assert!(t.queued.is_empty() && !t.paused());
+    }
+
+    #[test]
     fn a_turn_notes_how_it_ended() {
         let mut t = Thread::new(1, 0);
         for (stop, outcome) in [
             (Ok(Stop::Finished), TurnOutcome::Finished),
             (Ok(Stop::Limit), TurnOutcome::OutOfTokens),
+            (Ok(Stop::Paused), TurnOutcome::Paused),
             (Ok(Stop::Refused), TurnOutcome::Refused),
             (Ok(Stop::Cancelled), TurnOutcome::Stopped),
             (Err(Failure::Other("Network gone".into())), TurnOutcome::Failed("Network gone".into())),

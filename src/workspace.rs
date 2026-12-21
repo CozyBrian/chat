@@ -447,7 +447,6 @@ pub struct Workspace {
     font_names: Rc<std::cell::OnceCell<Vec<String>>>,
     /// Instruction files found for each project (by folder; `None` for chats).
     instructions: HashMap<Option<PathBuf>, Vec<context_details::Instruction>>,
-    context_note: Option<Task<()>>,
     claude_session_open: Option<Task<()>>,
     /// Tool calls opened to show their full command and output, by thread and block.
     open_tools: HashSet<(usize, usize)>,
@@ -603,6 +602,12 @@ pub struct Workspace {
     rail_preview: Option<(crate::model::ProjectId, Bounds<Pixels>)>,
     rail_preview_leave: Option<Task<()>>,
     fold_toggled: bool,
+    /// Context panel sections folding or unfolding, by key: when the heading
+    /// was clicked, how open the section stood then, and which click it was.
+    section_folds: HashMap<&'static str, side::Fold>,
+    /// Each Context panel section's rows at full height, as last laid out, so
+    /// a fold knows how far to travel.
+    section_heights: Rc<RefCell<HashMap<&'static str, Pixels>>>,
     /// Where files dragged from Finder over the Files page would land.
     file_drop: Option<FileDrop>,
     /// What the rows under the pointer said on the last drag move, before it's
@@ -884,7 +889,6 @@ impl Workspace {
             prefs_page_scroll: ScrollHandle::new(),
             font_names: Rc::default(),
             instructions: HashMap::new(),
-            context_note: None,
             claude_session_open: None,
             open_tools: HashSet::new(),
             open_summaries: HashSet::new(),
@@ -967,6 +971,8 @@ impl Workspace {
             rail_preview: None,
             rail_preview_leave: None,
             fold_toggled: false,
+            section_folds: HashMap::new(),
+            section_heights: Rc::default(),
             file_drop: None,
             file_drop_probe: Rc::default(),
             limits: HashMap::new(),
@@ -2220,6 +2226,26 @@ impl Workspace {
         self.clear_composer = true;
         self.clear_browser_notes(cx);
         self.active = 0;
+        self.follow = true;
+        self.transcript.scroll_to_bottom();
+        self.save_soon(cx);
+        cx.notify();
+    }
+
+    /// Carry on a run Chat paused at one of its own caps, as sending
+    /// “continue” would.
+    fn continue_paused(&mut self, id: usize, cx: &mut Context<Self>) {
+        let (project, index) = (self.project, self.thread);
+        let Some(thread) = self.current_thread().filter(|thread| thread.id == id && thread.paused()) else { return };
+        if thread.session.is_none() {
+            self.connect(project, index, cx);
+        }
+        let thread = &mut self.projects[project].threads[index];
+        let row = thread.stored;
+        thread.submit("Continue", "Continue where you left off.".into(), false);
+        if let Some(row) = row {
+            self.resume_children(row, cx);
+        }
         self.follow = true;
         self.transcript.scroll_to_bottom();
         self.save_soon(cx);

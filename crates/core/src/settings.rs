@@ -283,6 +283,10 @@ pub struct Settings {
     /// filed under, to open again on the next launch.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub project_tabs: BTreeMap<String, SavedTabs>,
+    /// The Context panel's sections folded down to their headings, by key:
+    /// a section stays folded in every thread until it's clicked open.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub folded_sections: BTreeSet<String>,
 }
 
 /// A project's tabs, in order. A launch opens on the chat, whichever was showing.

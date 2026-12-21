@@ -680,6 +680,10 @@ pub enum Stop {
     Refused,
     /// Ran out of tokens or turns.
     Limit,
+    /// Chat's own cap on one run was reached; the next message carries on.
+    Paused,
+    /// The conversation no longer fits in the model's context window.
+    ContextLimit,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
@@ -789,6 +793,8 @@ pub async fn ask_once(spec: AgentSpec, cwd: PathBuf, prompt: String) -> Result<S
                 Event::TurnEnded(Ok(Stop::Finished)) => return Ok(reply),
                 Event::TurnEnded(Ok(Stop::Refused)) => return Err("The agent declined".into()),
                 Event::TurnEnded(Ok(Stop::Limit)) => return Err("The agent ran out of tokens".into()),
+                Event::TurnEnded(Ok(Stop::Paused)) => return Err("Chat paused the agent at its cap on requests in one run".into()),
+                Event::TurnEnded(Ok(Stop::ContextLimit)) => return Err("The conversation exceeded the model's context window".into()),
                 Event::TurnEnded(Ok(Stop::Cancelled)) => return Err("Cancelled".into()),
                 Event::TurnEnded(Err(failure)) | Event::Closed(Some(failure)) => return Err(failure_text(failure)),
                 Event::Closed(None) => break,

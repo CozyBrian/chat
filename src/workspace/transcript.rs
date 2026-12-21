@@ -1270,7 +1270,28 @@ impl Workspace {
                 .text_size(px(crate::theme::scaled_ui(12.5)))
                 .text_color(rgb(colors.muted))
                 .child(row().h(px(19.)).child(icon(IconName::Info).size(px(13.)).text_color(rgb(colors.quiet))))
-                .child(div().flex_1().min_w_0().line_height(relative(1.5)).child(text.clone())),
+                .child(col().flex_1().min_w_0().line_height(relative(1.5)).gap_2().child(text.clone())
+                    .when(text == crate::model::PAUSED_NOTICE
+                        && self.current_thread().is_some_and(|thread| thread.id == scope && !thread.unloaded && thread.paused()), |body| {
+                        body.child(div().flex().child(div().debug_selector(|| "continue-paused".into()).child(
+                            Button::new("continue-paused").small().outline().label("Continue")
+                            .tooltip("Carry on from where the run was paused")
+                            .on_click(cx.listener(move |s, _, _, cx| s.continue_paused(scope, cx))))))
+                    })
+                    .when(text == crate::model::CONTEXT_LIMIT_NOTICE
+                        && blocks[i + 1..].iter().all(|block| matches!(block, Block::TurnEnded { .. }))
+                        && self.current_thread().is_some_and(|thread| thread.id == scope && super::context_details::can_continue(thread)), |body| {
+                        body.when(self.current_thread().is_some_and(|thread| !thread.queued.is_empty()), |body| {
+                            body.child("Queued messages stay in this thread.")
+                        }).child(div().flex().child(div().debug_selector(|| "recover-context-limit".into()).child(
+                            Button::new("recover-context-limit").small().outline().label("Compact & Continue")
+                            .tooltip("Prepare a brief in a fresh thread without sending a message")
+                            .on_click(cx.listener(move |s, _, window, cx| {
+                                if s.current_thread().is_some_and(|thread| thread.id == scope && thread.context_limit_reached()) {
+                                    s.continue_fresh(window, cx);
+                                }
+                            })))))
+                    })),
             Block::SignIn { native: true, .. } => self.chatgpt_sign_in_block(colors, scope, i, cx),
             Block::SignIn { agent, command, .. } => self.sign_in_block(colors, scope, i, agent, command.as_deref()),
             Block::Handoff { from, to, at, .. } => row()

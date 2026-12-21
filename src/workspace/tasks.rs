@@ -245,6 +245,7 @@ impl Workspace {
             Some(TurnOutcome::Stopped) => (TaskStatus::Stopped, None),
             Some(TurnOutcome::Refused) => (TaskStatus::Failed, Some("The agent refused.".to_owned())),
             Some(TurnOutcome::OutOfTokens) => (TaskStatus::Failed, Some("The agent ran out of tokens.".to_owned())),
+            Some(TurnOutcome::Paused) => (TaskStatus::Stopped, Some("Chat paused it at its cap on requests in one run. A message to it carries on from there.".to_owned())),
             Some(TurnOutcome::Failed(why)) => (TaskStatus::Failed, Some(why.clone())),
             None if t.state == ThreadState::Failed => (TaskStatus::Failed, t.problem.clone()),
             None => (TaskStatus::Stopped, None),

@@ -2816,7 +2816,7 @@ fn compact_context_starts_a_fresh_thread_and_keeps_the_source(cx: &mut TestAppCo
     d.settle();
     d.cx.update(|window, cx| ws.update(cx, |s, cx| {
         s.composer.update(cx, |input, cx| input.set_value("Keep this draft", window, cx));
-        s.continue_fresh(None, window, cx);
+        s.continue_fresh(window, cx);
     }));
     d.settle();
     d.read(|s| {
@@ -2830,6 +2830,113 @@ fn compact_context_starts_a_fresh_thread_and_keeps_the_source(cx: &mut TestAppCo
         assert_eq!(s.drafts[&original].text, "Keep this draft");
     });
     assert_eq!(d.cx.update(|_, cx| ws.read(cx).composer.read(cx).value().to_string()), "Continue where you left off.");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// A click on a Context panel section's heading folds its rows away, the
+/// sections below rising into the room, and another brings them back. The
+/// fold is kept in settings.
+#[gpui::test]
+fn context_sections_fold_from_their_headings(cx: &mut TestAppContext) {
+    use crate::model::Block;
+
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    let main = project.join("src/main.rs");
+    add_thread(&mut d, "Read the parser", vec![
+        Block::User(crate::model::Message::now("Look at main")),
+        Block::Tool(crate::model::ToolCall {
+            id: "read".into(), title: "Read main.rs".into(), kind: crate::agent::Kind::Read, status: crate::agent::Status::Done,
+            diffs: vec![], output: "fn main() {}".into(), locations: vec![main], subagent: None,
+        }),
+    ]);
+    d.act(|s, cx| {
+        s.select_thread(0, cx);
+        let thread = s.current_thread_mut().unwrap();
+        thread.plan = ["Read", "Fix", "Test"].map(|step| (crate::agent::Step::Todo, step.to_owned())).into();
+        s.side = super::Side::Context;
+        s.side_open = true;
+    });
+    // Past the fold's animation, then a fresh frame where it's done.
+    let after_fold = |d: &mut Driver| {
+        std::thread::sleep(super::side::FOLD + Duration::from_millis(60));
+        d.settle();
+        d.cx.debug_bounds("section-files").expect("the Files heading").origin.y
+    };
+    let open = d.cx.debug_bounds("section-files").expect("the Files heading").origin.y;
+
+    let plan = d.cx.debug_bounds("section-plan").expect("the Plan heading");
+    d.cx.simulate_click(plan.center(), Modifiers::none());
+    let folded = after_fold(&mut d);
+    assert_eq!(open - folded, px(3. * 26.), "the plan's three rows fold away and Files rises");
+    assert!(d.read(|s| s.settings.folded_sections.contains("plan")));
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(config.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(saved["folded_sections"], serde_json::json!(["plan"]), "kept in settings");
+
+    let plan = d.cx.debug_bounds("section-plan").expect("the Plan heading");
+    d.cx.simulate_click(plan.center(), Modifiers::none());
+    assert_eq!(after_fold(&mut d), open, "a second click brings the rows back");
+    assert!(d.read(|s| s.settings.folded_sections.is_empty()));
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
+fn context_limit_offers_recovery_in_the_transcript(cx: &mut TestAppContext) {
+    use crate::model::Block;
+
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    let original = add_thread(&mut d, "Recover parser task", vec![
+        Block::User(crate::model::Message::now("Fix the parser")),
+        Block::Text("The bug is in the iterator.".into()),
+    ]);
+    d.act(|s, cx| {
+        s.select_thread(0, cx);
+        s.current_thread_mut().unwrap().apply(crate::agent::Event::TurnEnded(Ok(crate::agent::Stop::ContextLimit)));
+    });
+    d.settle();
+    let button = d.cx.debug_bounds("recover-context-limit").expect("recovery action in the transcript");
+    d.cx.simulate_click(button.center(), Modifiers::none());
+    d.settle();
+    d.read(|s| {
+        let fresh = s.current_thread().unwrap();
+        assert_ne!(fresh.id, original);
+        assert!(matches!(&fresh.blocks[..], [Block::Handoff { brief, .. }] if brief.contains("Fix the parser") && brief.contains("bug is in the iterator")));
+        assert!(s.current_project().threads.iter().find(|t| t.id == original).unwrap().context_limit_reached());
+    });
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// A run Chat paused at its own cap says it isn't a token limit, and one click carries on.
+#[gpui::test]
+fn a_paused_run_continues_from_the_transcript(cx: &mut TestAppContext) {
+    use crate::model::Block;
+
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    add_thread(&mut d, "Long merge", vec![Block::User(crate::model::Message::now("Merge the branch")), Block::Text("Resolving conflicts.".into())]);
+    d.act(|s, cx| {
+        s.select_thread(0, cx);
+        s.current_thread_mut().unwrap().apply(crate::agent::Event::TurnEnded(Ok(crate::agent::Stop::Paused)));
+    });
+    d.settle();
+    d.read(|s| {
+        let thread = s.current_thread().unwrap();
+        assert!(thread.paused());
+        assert!(thread.blocks.iter().any(|b| matches!(b, Block::Notice(n) if n == crate::model::PAUSED_NOTICE)));
+        assert!(!thread.blocks.iter().any(|b| matches!(b, Block::Notice(n) if n.contains("token or turn limit"))));
+    });
+    let button = d.cx.debug_bounds("continue-paused").expect("continue action in the transcript");
+    d.cx.simulate_click(button.center(), Modifiers::none());
+    d.settle();
+    d.read(|s| {
+        let thread = s.current_thread().unwrap();
+        assert!(!thread.paused());
+        assert!(matches!(thread.blocks.iter().rev().find_map(|b| if let Block::User(m) = b { Some(m.text.as_ref()) } else { None }), Some("Continue")));
+    });
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 

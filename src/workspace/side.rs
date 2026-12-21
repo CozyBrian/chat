@@ -84,7 +84,90 @@ pub(super) fn thread_tag(thread: usize) -> String {
     format!("{}-{thread}", std::process::id())
 }
 
+/// How long a Context panel section takes to fold away or come back.
+pub(super) const FOLD: Duration = Duration::from_millis(220);
+
+/// A Context panel section folding or unfolding.
+#[derive(Clone, Copy)]
+pub(super) struct Fold {
+    at: Instant,
+    /// How open the section stood when its heading was clicked, 0 to 1.
+    from: f32,
+    /// Which click this is, so each one plays from its own start.
+    turn: usize,
+}
+
+impl Fold {
+    fn running(&self) -> bool {
+        self.at.elapsed() < FOLD
+    }
+
+    /// How open the section stands now, on its way to `to`.
+    fn openness(&self, to: f32) -> f32 {
+        let t = (self.at.elapsed().as_secs_f32() / FOLD.as_secs_f32()).min(1.);
+        self.from + (to - self.from) * gpui::ease_out_quint()(t)
+    }
+}
+
 impl Workspace {
+    /// Fold a Context panel section down to its heading, or bring its rows
+    /// back, from wherever a fold still under way has got to.
+    fn toggle_section(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        let folded = self.settings.folded_sections.contains(key);
+        let open = if folded { 0. } else { 1. };
+        let from = self.section_folds.get(key).filter(|fold| fold.running()).map_or(open, |fold| fold.openness(open));
+        if folded {
+            self.settings.folded_sections.remove(key);
+        } else {
+            self.settings.folded_sections.insert(key.to_owned());
+        }
+        let turn = self.section_folds.get(key).map_or(0, |fold| fold.turn + 1);
+        self.section_folds.insert(key, Fold { at: Instant::now(), from, turn });
+        let _ = self.settings.save();
+        cx.notify();
+    }
+
+    /// A Context panel section: its heading, then its rows, which a click on
+    /// the heading folds away or brings back.
+    fn foldable(&self, key: &'static str, heading: Div, rows: impl IntoElement, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let folded = self.settings.folded_sections.contains(key);
+        let heading = heading
+            .id(SharedString::from(format!("section-{key}")))
+            .debug_selector(move || format!("section-{key}"))
+            .cursor_pointer()
+            .hover(|s| s.text_color(rgb(colors.text)))
+            .on_click(cx.listener(move |s, _, _, cx| s.toggle_section(key, cx)));
+        // The rows at their natural height, measured each time they're laid
+        // out so a fold knows how far it has to go.
+        let heights = self.section_heights.clone();
+        let rows = col()
+            .on_children_prepainted(move |bounds, _, _| {
+                if let Some(rows) = bounds.first() {
+                    heights.borrow_mut().insert(key, rows.size.height);
+                }
+            })
+            .child(col().flex_shrink_0().child(rows));
+        let body = match self.section_folds.get(key).copied().filter(Fold::running) {
+            None if folded => None,
+            None => Some(rows.into_any_element()),
+            Some(fold) => {
+                let to = if folded { 0. } else { 1. };
+                let heights = self.section_heights.clone();
+                Some(
+                    rows.overflow_hidden()
+                        .with_animation((key, fold.turn), Animation::new(FOLD).with_easing(gpui::ease_out_quint()), move |d, t| {
+                            let open = fold.from + (to - fold.from) * t;
+                            let full = heights.borrow().get(key).copied().unwrap_or_default();
+                            d.h(full * open).opacity(open)
+                        })
+                        .into_any_element(),
+                )
+            }
+        };
+        col().child(heading).children(body)
+    }
+
     /// Keep the dev servers each thread started current while the Context
     /// panel shows, where they're listed.
     pub(super) fn watch_thread_servers(&mut self, cx: &mut Context<Self>) {
@@ -157,27 +240,26 @@ impl Workspace {
                 .hover(|s| s.bg(rgb(colors.hover))),
             );
         }
-        Some(
-            col()
-                .child(
-                    row()
-                        .h(px(30.))
-                        .pl_3()
-                        .pr_1()
-                        .gap_2()
-                        .text_size(px(crate::theme::scaled_ui(12.)))
-                        .text_color(rgb(colors.muted))
-                        .child("Folders")
-                        .child(count_badge(colors, roots.len()))
-                        .child(div().flex_1().h(px(1.)).bg(rgb(colors.row_border)))
-                        .child(
-                            icon_button("add-folder", Glyph::FolderPlus, "Add a folder to this project")
-                                .xsmall()
-                                .on_click(cx.listener(move |s, _, window, cx| s.add_folders(index, window, cx))),
-                        ),
-                )
-                .child(rows),
-        )
+        let heading = row()
+            .h(px(30.))
+            .pl_3()
+            .pr_1()
+            .gap_2()
+            .text_size(px(crate::theme::scaled_ui(12.)))
+            .text_color(rgb(colors.muted))
+            .child("Folders")
+            .child(count_badge(colors, roots.len()))
+            .child(div().flex_1().h(px(1.)).bg(rgb(colors.row_border)))
+            .child(
+                icon_button("add-folder", Glyph::FolderPlus, "Add a folder to this project")
+                    .xsmall()
+                    .on_click(cx.listener(move |s, _, window, cx| {
+                        // Not a click on the heading: the section stays as it is.
+                        cx.stop_propagation();
+                        s.add_folders(index, window, cx)
+                    })),
+            );
+        Some(self.foldable("folders", heading, rows, cx))
     }
 
     fn integrations_page(&self, cx: &App) -> Div {
@@ -502,23 +584,23 @@ impl Workspace {
             })
             .children(estimate.breakdown(colors, instruction_tokens, thread.usage.map(|(used, _)| used)))
             .children(estimate.activity(colors, thread, tool_calls))
-            .children(estimate.cleanup(self, thread, colors, cx))
             .when(!thread.plan.is_empty(), |s| {
                 let total = thread.plan.len();
                 let done = thread.plan.iter().filter(|(step, _)| *step == Step::Done).count();
-                s.child(section(colors, format!("Plan · {done} of {total} done"), None)).child(plan)
+                s.child(self.foldable("plan", section(colors, format!("Plan · {done} of {total} done"), None), plan, cx))
             })
             .when(!subagents.is_empty(), |s| {
                 let title = if working > 0 { format!("Subagents · {working} working") } else { "Subagents".to_string() };
-                s.child(section(colors, title, Some(subagents.len()))).child(subagent_rows)
+                s.child(self.foldable("subagents", section(colors, title, Some(subagents.len())), subagent_rows, cx))
             })
-            .when(!servers.is_empty(), |s| s.child(section(colors, "Servers", Some(servers.len()))).child(server_rows))
-            .when(!prototypes.is_empty(), |s| s.child(section(colors, "Prototypes", Some(prototypes.len()))).child(prototype_rows))
-            .when(!files.is_empty(), |s| s.child(section(colors, "Files", Some(files.len()))).child(file_rows))
+            .when(!servers.is_empty(), |s| s.child(self.foldable("servers", section(colors, "Servers", Some(servers.len())), server_rows, cx)))
+            .when(!prototypes.is_empty(), |s| {
+                s.child(self.foldable("prototypes", section(colors, "Prototypes", Some(prototypes.len())), prototype_rows, cx))
+            })
+            .when(!files.is_empty(), |s| s.child(self.foldable("files", section(colors, "Files", Some(files.len())), file_rows, cx)))
             .when(!found.is_empty(), |s| {
-                s.child(section(colors, "Instruction files", Some(found.len())))
-                    .child(label(colors, "Detected on disk; agents may load a subset.").px_3().py_1())
-                    .child(instructions)
+                let rows = col().child(label(colors, "Detected on disk; agents may load a subset.").px_3().py_1()).child(instructions);
+                s.child(self.foldable("instructions", section(colors, "Instruction files", Some(found.len())), rows, cx))
             })
     }
 
