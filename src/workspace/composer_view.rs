@@ -344,7 +344,7 @@ impl Workspace {
                                 .build(w, cx)
                         })
                     }),
-                Corner::BottomLeft,
+                Anchor::BottomLeft,
                 300.,
                 None,
                 move |s, weak, _| s.setting(Role::Mode).map(|setting| choices(setting, weak, true)).unwrap_or_default(),
@@ -372,7 +372,7 @@ impl Workspace {
                     .child(icon(self.agent_glyph(thread.agent)).size(px(13.)).flex_shrink_0())
                     .child(div().min_w_0().truncate().child(label))
                     .when(!open, |s| s.tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))),
-                Corner::BottomLeft,
+                Anchor::BottomLeft,
                 320.,
                 Some("Filter models…"),
                 move |s, weak, _| s.model_menu(weak),
@@ -380,7 +380,7 @@ impl Workspace {
             )
             // The model gives way first when room runs short: its name truncates, the rest stays whole.
             .min_w_0()
-            .flex_shrink()
+            .flex_shrink(1.)
         };
         // Effort is a scale, so it gets a slider rather than a list.
         let effort = thread.settings.iter().find(|s| s.role == Role::Effort).map(|setting| {
@@ -496,7 +496,7 @@ impl Workspace {
             .border_1()
             .border_color(rgb(colors.row_border))
             .min_w_0()
-            .flex_shrink()
+            .flex_shrink(1.)
             .child(model)
             .when_some(effort, |s, effort| s.child(dot()).child(effort));
 

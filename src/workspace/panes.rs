@@ -379,7 +379,7 @@ pub(super) fn pane_header(colors: Palette, glyph: impl Into<Icon>, path: &str, t
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .when(!dir.is_empty(), |s| {
-                    s.child(div().min_w_0().flex_shrink().overflow_hidden().text_ellipsis().text_color(rgb(colors.muted)).child(format!("{dir}/")))
+                    s.child(div().min_w_0().flex_shrink(1.).overflow_hidden().text_ellipsis().text_color(rgb(colors.muted)).child(format!("{dir}/")))
                 })
                 .child(div().flex_shrink_0().child(name.to_string())),
         )
@@ -806,7 +806,7 @@ impl Workspace {
             .child("Open with")
             .child(icon(IconName::ChevronDown).size(px(12.)));
         let path = path.to_path_buf();
-        self.popover_trigger(OPEN_WITH, trigger, Corner::TopRight, 220., None, move |s, _, _| {
+        self.popover_trigger(OPEN_WITH, trigger, Anchor::TopRight, 220., None, move |s, _, _| {
             super::chrome::open_with_entries(&s.editors, &path, false)
         }, cx)
     }
@@ -847,7 +847,7 @@ impl Workspace {
                     // A swipe moves one axis at a time, so code doesn't drift
                     // diagonally. Sideways ones are kept from the list beneath.
                     let (s1, k1, h1) = (store.clone(), key.clone(), hitbox.clone());
-                    window.on_mouse_event(move |e: &ScrollWheelEvent, phase, window, cx| {
+                    window.on_mouse_event(move |e: &ScrollEvent, phase, window, cx| {
                         if phase != DispatchPhase::Capture || !h1.should_handle_scroll(window) {
                             return;
                         }
@@ -1134,7 +1134,7 @@ impl Workspace {
         self.selection.borrow_mut().clear();
         self.code_text.borrow_mut().press_at(at, clicks, extend && same, false);
         // Away from the composer, so ⌘ C reaches the workspace.
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         cx.notify();
     }
 
@@ -1225,7 +1225,7 @@ impl Workspace {
             _ => self.line_selection = Some(LineSelection { source, anchor: n, head: n, dragging: true }),
         }
         // Away from the composer, so Escape reaches the workspace.
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         cx.notify();
     }
 

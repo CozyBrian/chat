@@ -6,7 +6,7 @@
 
 A better vibecoding IDE.
 
-Run `cargo run` for a dev build. To install on your Mac, `./scripts/install-app.sh`.
+Clone with `git clone --recurse-submodules` (or run `git submodule update --init` in an existing clone), since the patched gpui-kit lives in the `vendor/gpui-kit` submodule. Then run `cargo run` for a dev build. To install on your Mac, `./scripts/install-app.sh`.
 
 ### OpenAI on your own ChatGPT plan
 

@@ -91,7 +91,7 @@ impl Estimate {
             let segment_tip = tip.clone();
             bar = bar.child(
                 div().id(("context-breakdown-segment", index)).h_full()
-                    .w(relative(share.max(0.015))).flex_shrink().bg(rgb(color))
+                    .w(relative(share.max(0.015))).flex_shrink(1.).bg(rgb(color))
                     .tooltip(move |window, cx| Tooltip::new(segment_tip.clone()).build(window, cx)),
             );
             legend = legend.child(

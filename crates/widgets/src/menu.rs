@@ -25,6 +25,8 @@ pub struct Item {
     /// A picture in place of the icon, such as an app's.
     image: Option<std::path::PathBuf>,
     checked: bool,
+    /// Levels it's nested under the item above, each the width of an icon and its gap.
+    indent: u8,
     disabled: bool,
     keep_open: bool,
     font: Option<SharedString>,
@@ -58,6 +60,7 @@ impl Item {
             icon: None,
             image: None,
             checked: false,
+            indent: 0,
             disabled: false,
             keep_open: false,
             font: None,
@@ -109,6 +112,11 @@ impl Item {
         self.image = Some(path.into());
         self
     }
+    /// Nest it under the item above: its icon lines up with that item's label.
+    pub fn indent(mut self, levels: u8) -> Self {
+        self.indent = levels;
+        self
+    }
     pub fn checked(mut self, checked: bool) -> Self {
         self.checked = checked;
         self
@@ -137,6 +145,9 @@ impl Item {
 #[allow(clippy::large_enum_variant)]
 pub enum Entry {
     Label(SharedString),
+    /// A section label with a small action at its far right, such as "Unset".
+    /// Only the item's label and handler are used.
+    Heading(SharedString, Item),
     Separator,
     Item(Item),
     /// An item made from what is typed in the search field (such as "Create
@@ -185,6 +196,7 @@ impl Menu {
             .into_iter()
             .filter_map(|e| match e {
                 Entry::Item(item) => Some(format!("{}{}", item.label, if item.image.is_some() { " [img]" } else { "" })),
+                Entry::Heading(_, action) => Some(format!("{} [heading]", action.label)),
                 _ => None,
             })
             .collect();
@@ -206,7 +218,17 @@ impl Menu {
 
     /// Pick the item labelled `label`, as a click on it would; whether it could be picked.
     pub fn pick(&mut self, label: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let index = self.visible(cx).iter().position(|e| matches!(e, Entry::Item(i) if i.label.as_ref() == label && !i.disabled));
+        let entries = self.visible(cx);
+        let heading = entries.iter().find_map(|e| match e {
+            Entry::Heading(_, a) if a.label.as_ref() == label => a.handler.clone(),
+            _ => None,
+        });
+        if let Some(handler) = heading {
+            handler(window, cx);
+            cx.emit(DismissEvent);
+            return true;
+        }
+        let index = entries.iter().position(|e| matches!(e, Entry::Item(i) if i.label.as_ref() == label && !i.disabled));
         if let Some(index) = index {
             self.activate(index, window, cx);
         }
@@ -271,7 +293,7 @@ impl Menu {
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         match &self.search {
             Some(s) => s.update(cx, |s, cx| s.focus(window, cx)),
-            None => self.focus.focus(window),
+            None => self.focus.focus(window, cx),
         }
     }
     /// While searching, show only matching items, without section chrome.
@@ -374,7 +396,7 @@ impl Menu {
         cx.subscribe(&sub, |_, _, _: &DismissEvent, cx| cx.emit(DismissEvent)).detach();
         cx.subscribe_in(&sub, window, |m: &mut Menu, _, _: &Back, window, cx| {
             m.close_sub(cx);
-            m.focus.focus(window);
+            m.focus.focus(window, cx);
             cx.notify();
         })
         .detach();
@@ -484,13 +506,44 @@ impl Menu {
             // Include the parent menu's inset and leave room for the 4px slide.
             let gap = px(10.);
             let fits_right = at.right() + gap + width + px(8.) <= window.viewport_size().width;
-            let (corner, x) = if fits_right { (Corner::TopLeft, at.right() + gap) } else { (Corner::TopRight, at.left() - gap) };
+            let (corner, x) = if fits_right { (Anchor::TopLeft, at.right() + gap) } else { (Anchor::TopRight, at.left() - gap) };
             let visible = self.sub_motion.frame(window);
             let slide = if fits_right { -4. } else { 4. };
             (menu, corner, point(x + px(slide * (1. - visible)), at.top() - px(5.)), visible)
         });
         for (i, entry) in entries.into_iter().enumerate() {
             list = list.child(match entry {
+                Entry::Heading(text, action) => {
+                    let handler = action.handler.clone();
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_between()
+                        .px(px(8.))
+                        .pt(px(if i == 0 { 2. } else { 6. }))
+                        .pb(px(3.))
+                        .text_size(px(crate::theme::scaled_ui(12.)))
+                        .text_color(rgb(colors.muted))
+                        .child(text)
+                        .child(
+                            div()
+                                .id(("heading-action", i))
+                                .px(px(5.))
+                                .mr(px(-5.))
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                                .on_click(cx.listener(move |_, _, window, cx| {
+                                    if let Some(handler) = &handler {
+                                        handler(window, cx);
+                                    }
+                                    cx.emit(DismissEvent);
+                                }))
+                                .child(action.label),
+                        )
+                        .into_any_element()
+                }
                 Entry::Label(text) => div()
                     .flex_shrink_0()
                     .px(px(8.))
@@ -522,6 +575,8 @@ impl Menu {
                         .gap(px(8.))
                         .min_h(px(28.))
                         .px(px(8.))
+                        // An icon (14) and the gap after it (8) per level.
+                        .pl(px(8. + 22. * f32::from(item.indent)))
                         .rounded(px(6.))
                         .text_size(px(crate::theme::scaled_ui(13.)))
                         .when(item.disabled, |s| s.text_color(rgb(colors.quiet)))
@@ -551,6 +606,8 @@ impl Menu {
                                 .flex_col()
                                 .flex_1()
                                 .min_w_0()
+                                // Beside a detail the label keeps its width; the detail gives way.
+                                .when(item.detail.is_some(), |s| s.flex_shrink_0())
                                 .when(item.description.is_some(), |s| s.py(px(5.)).gap(px(1.)))
                                 .child(
                                     div()
@@ -600,7 +657,8 @@ impl Menu {
                         .when_some(item.detail, |s, d| {
                             s.child(
                                 div()
-                                    .flex_shrink_0()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(px(crate::theme::scaled_ui(12.)))
                                     .text_color(rgb(colors.muted))
                                     .child(d),

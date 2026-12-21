@@ -29,9 +29,13 @@ use crate::icons::Glyph;
 use gpui_component::{
     IconName, Selectable as _, Sizable,
     button::{Button, ButtonVariants},
-    input::{BlockRow, Decorations, GutterRow, Input, InputEvent, Position, RopeExt as _, TabSize, TextMouse, TextMouseKind},
+    input::{Editor, EditorState, InputEvent, Position, RopeExt as _, TabSize},
 };
-use std::collections::BTreeMap;
+use gpui_base::input::{
+    BlockRow, GutterBuilder, GutterRow, GutterSlot, InputHitArea, LineDecoration, LineDecorationCollection, LineDecorationProvider, RowBuilder,
+    Spacer, SpacerProvider, TextDecoration, TextDecorationCollection,
+};
+use std::{cell::RefCell, collections::BTreeMap, ops::Range};
 
 /// How long typing pauses before the language server and the change bars
 /// catch up with the text.
@@ -94,7 +98,9 @@ pub(super) fn drawable(path: &Path) -> Option<Drawable> {
 
 /// A file open in an editor.
 pub(super) struct Edit {
-    pub input: Entity<InputState>,
+    pub input: Entity<EditorState>,
+    /// What the pane draws in and around the text, as the editor reads it.
+    hooks: Hooks,
     /// The text on disk as last read or written: what "unsaved" is against.
     saved: String,
     pub dirty: bool,
@@ -107,6 +113,153 @@ pub(super) struct Edit {
     /// A line to put the cursor on and centre, once the editor is laid out.
     reveal: Option<usize>,
     _changes: Subscription,
+}
+
+/// Everything the file pane adds to an editor. Built on every render (it's
+/// all behind `Rc`s) and handed over with [`Hooks::apply`].
+#[derive(Clone, Default)]
+pub(super) struct Decorations {
+    /// The slot left of the line numbers, and its element per line.
+    pub left_width: Pixels,
+    pub left: Option<GutterBuilder>,
+    /// The slot between the line numbers and the text, and its element per line.
+    pub right_width: Pixels,
+    pub right: Option<GutterBuilder>,
+    /// Rows drawn above lines, by line, and what draws them. The element spans
+    /// the editor's width, gutter included, and the rows' height.
+    pub blocks: Rc<BTreeMap<usize, usize>>,
+    pub block: Option<RowBuilder>,
+    /// An element after the end of a line's text.
+    pub line_end: Option<(usize, RowBuilder)>,
+    /// Backgrounds over whole lines, by line range.
+    pub line_backgrounds: Rc<Vec<(Range<usize>, Hsla)>>,
+    /// Text styles over byte ranges, over the syntax colours.
+    pub highlights: Rc<Vec<(Range<usize>, HighlightStyle)>>,
+    pub on_mouse: Option<TextMouseHook>,
+}
+
+/// Sees the pointer over the text first; returning true keeps it from the editor.
+pub(super) type TextMouseHook = Rc<dyn Fn(&TextMouse, &mut Window, &mut App) -> bool>;
+
+/// The pointer over the text.
+#[derive(Clone, Debug)]
+pub(super) struct TextMouse {
+    pub kind: TextMouseKind,
+    /// The byte offset in the text under the pointer.
+    pub offset: usize,
+    pub position: Point<Pixels>,
+    pub modifiers: Modifiers,
+    pub click_count: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TextMouseKind {
+    Down(MouseButton),
+    Move,
+}
+
+/// An editor's spacer rows and line backgrounds, read by it when it lays
+/// out, and its text styles: kept here so a render that changes nothing
+/// doesn't make it lay out again.
+struct Hooks {
+    blocks: Rc<RefCell<Rc<BTreeMap<usize, usize>>>>,
+    backgrounds: Rc<RefCell<Rc<Vec<(Range<usize>, Hsla)>>>>,
+    highlights: TextDecorationCollection,
+    _backgrounds: LineDecorationCollection,
+    on_mouse: Rc<RefCell<Option<TextMouseHook>>>,
+}
+
+struct Blocks(Rc<RefCell<Rc<BTreeMap<usize, usize>>>>);
+
+impl SpacerProvider for Blocks {
+    fn spacers(&self, lines: Range<usize>, _: &App) -> Vec<Spacer> {
+        self.0.borrow().range(lines).map(|(&line, &rows)| Spacer::above(line, rows)).collect()
+    }
+}
+
+struct Backgrounds(Rc<RefCell<Rc<Vec<(Range<usize>, Hsla)>>>>);
+
+impl LineDecorationProvider for Backgrounds {
+    fn line_decorations(&self, rows: Range<usize>, _: &App) -> Vec<LineDecoration> {
+        let backgrounds = self.0.borrow();
+        backgrounds
+            .iter()
+            .flat_map(|(lines, color)| (lines.start.max(rows.start)..lines.end.min(rows.end)).map(|row| LineDecoration::new(row).with_background(*color)))
+            .collect()
+    }
+}
+
+impl Hooks {
+    fn new(state: &mut EditorState, cx: &mut Context<EditorState>) -> Self {
+        let blocks = Rc::new(RefCell::new(Rc::default()));
+        let backgrounds = Rc::new(RefCell::new(Rc::default()));
+        state.set_spacer_provider(Some(Rc::new(Blocks(blocks.clone()))), cx);
+        let lines = state.create_line_decorations_collection(Rc::new(Backgrounds(backgrounds.clone())), cx);
+        Hooks { blocks, backgrounds, highlights: state.create_decorations_collection(Vec::new(), cx), _backgrounds: lines, on_mouse: Rc::default() }
+    }
+
+    /// Hand `decorations` to `input`'s editor; it lays out again only for
+    /// what changed.
+    fn apply(&self, input: &Entity<EditorState>, d: Decorations, cx: &mut App) {
+        input.update(cx, |s, cx| {
+            s.set_gutter_slots(d.left.map(|b| GutterSlot::new(d.left_width, b)), d.right.map(|b| GutterSlot::new(d.right_width, b)));
+            s.set_spacer_renderer(d.block);
+            s.set_line_end(d.line_end);
+            if *self.blocks.borrow() != d.blocks {
+                *self.blocks.borrow_mut() = d.blocks;
+                s.refresh_spacers(cx);
+            }
+            if *self.backgrounds.borrow() != d.line_backgrounds {
+                *self.backgrounds.borrow_mut() = d.line_backgrounds;
+                cx.notify();
+            }
+        });
+        self.highlights.set(d.highlights.iter().map(|(range, style)| TextDecoration::new(range.clone(), *style)).collect(), cx);
+        *self.on_mouse.borrow_mut() = d.on_mouse;
+    }
+}
+
+/// Hands presses and moves over `input`'s text to the pane's hook before the
+/// editor sees them; drawn over the editor, it takes no room of its own.
+fn mouse_hook_layer(input: Entity<EditorState>, hook: Rc<RefCell<Option<TextMouseHook>>>) -> impl IntoElement {
+    canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
+            let over_text = {
+                let input = input.clone();
+                move |position: Point<Pixels>, cx: &App| match input.read(cx).hit_test(position) {
+                    Some(hit) if !hit.spacer => match hit.area {
+                        InputHitArea::Text { offset, .. } => Some(offset),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            };
+            let (down, hook_down, at_down) = (hitbox.clone(), hook.clone(), over_text.clone());
+            window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
+                if !phase.capture() || !down.is_hovered(window) {
+                    return;
+                }
+                let (Some(hook), Some(offset)) = (hook_down.borrow().clone(), at_down(e.position, cx)) else { return };
+                let mouse = TextMouse { kind: TextMouseKind::Down(e.button), offset, position: e.position, modifiers: e.modifiers, click_count: e.click_count };
+                if hook(&mouse, window, cx) {
+                    cx.stop_propagation();
+                }
+            });
+            window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+                if !phase.capture() || e.pressed_button.is_some() || !hitbox.is_hovered(window) {
+                    return;
+                }
+                let (Some(hook), Some(offset)) = (hook.borrow().clone(), over_text(e.position, cx)) else { return };
+                let mouse = TextMouse { kind: TextMouseKind::Move, offset, position: e.position, modifiers: e.modifiers, click_count: 0 };
+                if hook(&mouse, window, cx) {
+                    cx.stop_propagation();
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 
 /// Whether the file indents with tabs: most of its first indented lines do.
@@ -160,6 +313,18 @@ impl Workspace {
         Duration::from_millis(self.settings.save_delay_ms.unwrap_or(preferences::DEFAULT_SAVE_DELAY).clamp(100, 60_000))
     }
 
+    /// Wrap long lines in every open editor, or stop, and keep the choice.
+    pub(super) fn toggle_word_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let wrap = !self.settings.word_wrap;
+        self.settings.word_wrap = wrap;
+        let _ = self.settings.save();
+        for edit in self.edits.values() {
+            edit.input.update(cx, |s, cx| s.set_soft_wrap(wrap, window, cx));
+        }
+        cx.set_menus(crate::app_menus(wrap));
+        cx.notify();
+    }
+
     /// Whether `path` is open in an editor.
     pub(super) fn editing(&self, path: &Path) -> bool {
         self.edits.contains_key(path)
@@ -181,15 +346,19 @@ impl Workspace {
             let text = file.text.clone();
             let language = syntax::language(&path.to_string_lossy()).unwrap_or("text");
             let tab = TabSize { tab_size: syntax::tab_width(), hard_tabs: hard_tabs(&text) };
+            let wrap = self.settings.word_wrap;
+            let mut hooks = None;
             let input = cx.new(|cx| {
-                let mut state = InputState::new(window, cx).code_editor(language).line_number(true).tab_size(tab).soft_wrap(false);
+                let mut state = EditorState::new(window, cx).language(language).line_number(true).folding(false).tab_size(tab).soft_wrap(wrap);
                 state.set_value(text.clone(), window, cx);
+                hooks = Some(Hooks::new(&mut state, cx));
                 state
             });
+            let hooks = hooks.expect("made with the editor");
             let watched = path.to_path_buf();
             let changes = cx.subscribe(&input, move |s, _, event: &InputEvent, cx| s.edit_event(&watched, event, cx));
             let reveal = self.cursor_line.get(&LineSource::File(path.to_path_buf())).copied();
-            let edit = Edit { input, saved: text, dirty: false, conflict: false, save_soon: None, sync_soon: None, reveal, _changes: changes };
+            let edit = Edit { input, hooks, saved: text, dirty: false, conflict: false, save_soon: None, sync_soon: None, reveal, _changes: changes };
             self.edits.insert(path.to_path_buf(), edit);
         }
         let Some(edit) = self.edits.get_mut(path) else { return };
@@ -394,7 +563,7 @@ impl Workspace {
     /// The lines selected in the editor, to add to the chat as picked lines are.
     pub(super) fn edit_selection(&self, path: &Path, cx: &App) -> Option<panes::LineSelection> {
         let input = self.edits.get(path)?.input.read(cx);
-        let range = input.selected_bytes();
+        let range = input.selected_range();
         if range.is_empty() {
             return None;
         }
@@ -431,7 +600,7 @@ impl Workspace {
             window.request_animation_frame();
         }
         let decorations = self.decorations(&path, edit, cx);
-        edit.input.update(cx, |s, _| s.decorations = decorations);
+        edit.hooks.apply(&edit.input, decorations, cx);
         let leave = path.clone();
         let preview = drawable(&path).map(|kind| (kind, self.previews.get(&path).copied().unwrap_or_default()));
         let editor = div()
@@ -448,7 +617,9 @@ impl Workspace {
                         }
                     }))
                     // The input sets its own size from the interface's; the editor's wins.
-                    .child(Input::new(&edit.input).appearance(false).h_full().text_size(px(crate::theme::editor_size())).line_height(px(crate::theme::editor_line_height())));
+                    .relative()
+                    .child(Editor::new(&edit.input).appearance(false).h_full().text_size(px(crate::theme::editor_size())).line_height(px(crate::theme::editor_line_height())))
+                    .child(mouse_hook_layer(edit.input.clone(), edit.hooks.on_mouse.clone()));
         let body = match preview {
             None | Some((_, Preview::Source)) => editor.into_any_element(),
             Some((kind, Preview::Rendered)) => div().flex_1().min_h_0().child(self.rendered(&path, kind, cx)).into_any_element(),
@@ -485,15 +656,13 @@ impl Workspace {
                 .map(own_axis)
                 .bg(rgb(colors.panel))
                 .child(
-                    div().max_w(px(820.)).mx_auto().px_6().py_5().child(chat_widgets::md::render(
+                    div().max_w(px(820.)).mx_auto().px_6().py_5().child(chat_widgets::md::render_file(
                         format!("file-md-{}", path.display()).into(),
                         &file.text,
-                        chat_widgets::md::Breaks::Soft,
+                        path.parent().unwrap_or(Path::new("/")),
                         colors,
                         mono(),
                         px(crate::theme::mono_size()),
-                        None,
-                        None,
                     )),
                 )
                 .into_any_element(),
@@ -675,7 +844,7 @@ impl Workspace {
                         })
                         .into_any_element(),
                 )
-            }) as gpui_component::input::GutterBuilder
+            }) as GutterBuilder
         };
 
         // Git's change bars, between the numbers and the code.
@@ -692,7 +861,7 @@ impl Workspace {
                     open: hunks_open.contains(&h.new.start),
                 });
                 Some(row().size_full().justify_center().child(change_bar(colors, i, mark, toggle)).into_any_element())
-            }) as gpui_component::input::GutterBuilder
+            }) as GutterBuilder
         });
 
         // The lines an open change replaced, above the lines that replaced them.
@@ -733,7 +902,7 @@ impl Workspace {
                             .child(div().whitespace_nowrap().text_color(rgb(colors.code)).child(StyledText::new(text).with_highlights(marks)))
                     }))
                     .into_any_element()
-            }) as gpui_component::input::BlockBuilder
+            }) as RowBuilder
         });
 
         // Who last changed the cursor's line, after it: not while there are
@@ -744,7 +913,7 @@ impl Workspace {
             let hover = super::history::BlameHover { this: cx.weak_entity(), path: path.to_path_buf() };
             let build = Rc::new(move |at: BlockRow, _: &mut Window, _: &mut App| {
                 blame_note(colors, &git, at.row, now, hover.clone()).unwrap_or_else(|| div().into_any_element())
-            }) as gpui_component::input::BlockBuilder;
+            }) as RowBuilder;
             (cursor, build)
         });
 
@@ -801,7 +970,7 @@ impl Workspace {
     /// definition, ⌘⇧-click to its references, hovering for what the server
     /// knows, and a right-click menu. It runs while the editor is being
     /// updated, so the work itself waits for that to finish.
-    fn mouse_hook(&self, path: &Path, cx: &Context<Self>) -> gpui_component::input::TextMouseHook {
+    fn mouse_hook(&self, path: &Path, cx: &Context<Self>) -> TextMouseHook {
         let (this, path) = (cx.weak_entity(), path.to_path_buf());
         Rc::new(move |mouse: &TextMouse, window: &mut Window, cx: &mut App| {
             let Some(ws) = this.upgrade() else { return false };
@@ -903,7 +1072,7 @@ impl Workspace {
 }
 
 /// Put `text` in the editor, keeping the caret's line where it can.
-fn keep_caret(state: &mut InputState, text: String, window: &mut Window, cx: &mut Context<InputState>) {
+fn keep_caret(state: &mut EditorState, text: String, window: &mut Window, cx: &mut Context<EditorState>) {
     let at = state.cursor_position();
     state.set_value(text, window, cx);
     state.set_cursor_position(at, window, cx);

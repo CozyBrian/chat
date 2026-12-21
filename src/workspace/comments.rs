@@ -3,7 +3,6 @@
 use super::ui::*;
 use super::*;
 use crate::icons::Glyph;
-use gpui_component::input::Input;
 
 /// A comment being written: the chip it becomes, what it's about, the part
 /// of a thread's transcript it quotes (kept lit), its field, and where the
@@ -12,7 +11,7 @@ pub(super) struct PendingComment {
     base: FileMention,
     about: String,
     span: Option<(usize, super::select::Point2, super::select::Point2)>,
-    input: Entity<InputState>,
+    input: Entity<TextareaState>,
     at: Option<Point<Pixels>>,
 }
 
@@ -88,7 +87,7 @@ impl Workspace {
         };
         self.selection.borrow_mut().clear();
         self.code_text.borrow_mut().clear();
-        let input = cx.new(|cx| InputState::new(window, cx).multi_line(true).auto_grow(2, 8).placeholder("Add a comment…"));
+        let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 8).placeholder("Add a comment…"));
         input.update(cx, |i, cx| i.focus(window, cx));
         // Off the transcript the box shows where the pointer is, by what was picked.
         let at = (!elsewhere).then(|| window.mouse_position());
@@ -174,7 +173,7 @@ impl Workspace {
                 cx.stop_propagation();
                 s.close_comment(true, cx);
             }))
-            .child(Input::new(&pending.input).appearance(false).p_0())
+            .child(Textarea::new(&pending.input).appearance(false).p_0())
             .child(
                 row().child(
                     div()

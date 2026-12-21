@@ -32,10 +32,31 @@ struct Ctx {
     /// Where the text ends, when it ends inside an unclosed code fence: the
     /// code block reaching it is still streaming in.
     open_fence_end: Option<usize>,
+    /// The Markdown file's folder, when drawing a file rather than a message.
+    base: Option<std::rc::Rc<std::path::Path>>,
 }
 
 /// What clicking a link does; without one, only web and mail links open.
 pub type OnLink = std::rc::Rc<dyn Fn(&str, &mut Window, &mut App)>;
+
+/// How agents link to a thread: `[its title](chat://thread/<id>)`, by the
+/// thread's saved id. Drawn as a chip with the thread's name now.
+pub const THREAD_LINK: &str = "chat://thread/";
+
+/// The thread a `chat://thread/<id>` link points to.
+pub fn thread_link(url: &str) -> Option<i64> {
+    url.strip_prefix(THREAD_LINK)?.trim_end_matches('/').parse().ok()
+}
+
+thread_local! {
+    /// Every thread's name by its saved id, as the app last told us.
+    static THREAD_NAMES: std::cell::RefCell<std::collections::HashMap<i64, SharedString>> = Default::default();
+}
+
+/// Tell thread links what each thread is called now.
+pub fn set_thread_names(names: std::collections::HashMap<i64, SharedString>) {
+    THREAD_NAMES.with_borrow_mut(|n| *n = names);
+}
 
 /// Whether `url` belongs in the browser (or mail client) rather than the app.
 pub fn is_web(url: &str) -> bool {
@@ -84,9 +105,13 @@ struct Inline {
     /// Chips standing for pictures, which show them when hovered.
     chip_images: Vec<(Range<usize>, std::path::PathBuf)>,
     /// Images drawn below the text: as written, and where they are.
-    images: Vec<(String, Picture)>,
+    images: Vec<(String, Picture, Sizing)>,
+    /// How an HTML block asked its contents to line up, as `<p align="center">`.
+    align: Align,
     /// Whether file paths written as plain text become links.
     autolink: bool,
+    /// The folder relative image paths are found from: the Markdown file's own.
+    base: Option<std::rc::Rc<std::path::Path>>,
 }
 
 impl Inline {
@@ -125,13 +150,15 @@ impl Inline {
                     Breaks::Hard => self.push_linking_paths(&t.value, style),
                 },
                 Node::Break(_) => self.push("\n", style),
-                Node::InlineCode(c) => self.push_linking_paths(
-                    &c.value,
-                    &Style {
-                        code: true,
-                        ..style.clone()
-                    },
-                ),
+                Node::InlineCode(c) => {
+                    let code = Style { code: true, ..style.clone() };
+                    match spaced_path(&c.value) {
+                        Some(path) if self.autolink && style.link.is_none() && !style.chip => {
+                            self.push(&c.value, &Style { link: Some(path.to_string()), ..code })
+                        }
+                        _ => self.push_linking_paths(&c.value, &code),
+                    }
+                }
                 Node::Strong(s) => self.walk(
                     &s.children,
                     &Style {
@@ -176,6 +203,23 @@ impl Inline {
                         self.chip_images.push((start..self.text.len(), image));
                     }
                 }
+                // Another thread, by its name now; struck through once it's gone.
+                Node::Link(l) if let Some(id) = thread_link(&l.url) => {
+                    let name = THREAD_NAMES.with_borrow(|n| n.get(&id).cloned());
+                    let shown = match &name {
+                        Some(name) if !name.trim().is_empty() => name.to_string(),
+                        Some(_) => "Untitled thread".to_string(),
+                        None => {
+                            let mut written = Inline::default();
+                            written.walk(&l.children, &Style::default(), Breaks::Soft);
+                            if written.text.trim().is_empty() { format!("thread {id}") } else { written.text }
+                        }
+                    };
+                    let start = self.text.len();
+                    let chip = Style { chip: true, link: name.is_some().then(|| l.url.clone()), strike: name.is_none(), ..Style::default() };
+                    self.push(&format!("{}{}{}", CHIP_LEAD, shown.replace(' ', "\u{a0}"), CHIP_TRAIL), &chip);
+                    self.chips.push((start..self.text.len(), "app-icons/message.svg".into()));
+                }
                 Node::Link(l) => self.walk(
                     &l.children,
                     &Style {
@@ -185,8 +229,7 @@ impl Inline {
                     breaks,
                 ),
                 Node::LinkReference(l) => self.walk(&l.children, style, breaks),
-                Node::Image(i) if let Some(path) = crate::agent::local_image(&i.url) => self.images.push((i.url.clone(), Picture::Local(path))),
-                Node::Image(i) if crate::agent::is_remote_image(&i.url) => self.images.push((i.url.clone(), Picture::Web(i.alt.clone()))),
+                Node::Image(i) if let Some(picture) = Picture::find(&i.url, &i.alt, self.base.as_deref()) => self.images.push((i.url.clone(), picture, Sizing::default())),
                 Node::Image(i) => self.push(
                     &format!("[{}]", if i.alt.is_empty() { "image" } else { &i.alt }),
                     &Style {
@@ -198,6 +241,11 @@ impl Inline {
                     let lower = h.value.to_ascii_lowercase();
                     if lower.starts_with("<br") {
                         self.push("\n", style);
+                    }
+                    for (src, alt, sizing) in html_images(&h.value) {
+                        if let Some(picture) = Picture::find(&src, &alt, self.base.as_deref()) {
+                            self.images.push((src, picture, sizing));
+                        }
                     }
                 }
                 other => {
@@ -254,14 +302,39 @@ impl Inline {
         if images.is_empty() {
             return self.text_element(cx);
         }
-        let text = (!self.text.trim().is_empty()).then(|| self.text_element(cx));
+        let align = self.align;
+        let text = (!self.text.trim().is_empty()).then(|| {
+            let text = self.text_element(cx);
+            match align {
+                Align::Left => text,
+                Align::Center => div().w_full().text_center().child(text).into_any_element(),
+                Align::Right => div().w_full().text_right().child(text).into_any_element(),
+            }
+        });
+        // A Markdown file lays its images out as GitHub does: each at its own
+        // size (or the one its tag asks for), no wider than the page, side by
+        // side while they fit.
+        if cx.base.is_some() {
+            let pictures = row()
+                .w_full()
+                .flex_wrap()
+                .gap_1()
+                .map(|d| match align {
+                    Align::Left => d,
+                    Align::Center => d.justify_center(),
+                    Align::Right => d.justify_end(),
+                })
+                .children(images.into_iter().map(|(url, picture, sizing)| page_image(url, picture, sizing, cx)));
+            return col().w_full().gap_2().children(text).child(pictures).into_any_element();
+        }
         col()
             .w_full()
             .gap_2()
             .children(text)
-            .children(images.into_iter().map(|(url, picture)| match picture {
+            .children(images.into_iter().map(|(url, picture, _)| match picture {
                 Picture::Local(path) => image(url, path, cx.id("image"), cx.colors, cx.on_link.clone(), None),
-                Picture::Web(alt) => WebImage { id: cx.id("image"), url, alt, colors: cx.colors, on_link: cx.on_link.clone() }.into_any_element(),
+                Picture::Svg(path) => svg_image(&path, cx),
+                Picture::Web(alt) => WebImage { id: cx.id("image"), url, alt, colors: cx.colors, on_link: cx.on_link.clone(), page: None }.into_any_element(),
             }))
             .into_any_element()
     }
@@ -293,7 +366,7 @@ impl Inline {
                     },
                     style: if s.italic { FontStyle::Italic } else { FontStyle::Normal },
                 },
-                color: rgb(if s.link.is_some() {
+                color: rgb(if s.link.is_some() && !s.chip {
                     colors.blue
                 } else {
                     colors.text
@@ -301,7 +374,7 @@ impl Inline {
                 .into(),
                 // A chip's fill is its pill, drawn by `Chips`; a run's would be square.
                 background_color: s.code.then(|| rgb(colors.hover).into()),
-                underline: s.link.as_ref().map(|_| UnderlineStyle {
+                underline: s.link.as_ref().filter(|_| !s.chip).map(|_| UnderlineStyle {
                     thickness: px(1.),
                     color: Some(Hsla::from(rgb(colors.blue)).opacity(0.4)),
                     wavy: false,
@@ -404,12 +477,6 @@ struct Chips {
     preview: Option<AnyElement>,
 }
 
-impl IntoElement for Chips {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
 
 impl Element for Chips {
     type RequestLayoutState = ();
@@ -460,7 +527,7 @@ impl Element for Chips {
         for (chip, room, icon, _) in &pills {
             let size = px(12.).min(*room - px(4.)).max(px(8.));
             let at = point(chip.left() + (*room - size) / 2. + px(2.), chip.center().y - size / 2.);
-            let _ = window.paint_svg(Bounds { origin: at, size: Size { width: size, height: size } }, icon.clone(), TransformationMatrix::unit(), self.ink, cx);
+            let _ = window.paint_svg(Bounds { origin: at, size: Size { width: size, height: size } }, icon.clone(), None, TransformationMatrix::unit(), self.ink, cx);
         }
         if let Some(preview) = &mut self.preview {
             preview.paint(window, cx);
@@ -572,8 +639,183 @@ pub fn paint_pill(window: &mut Window, bounds: Bounds<Pixels>, fill_color: Hsla,
 #[derive(Debug, PartialEq)]
 enum Picture {
     Local(std::path::PathBuf),
+    /// An SVG file, which GPUI can't draw in true colours, so drawn here.
+    Svg(std::path::PathBuf),
     /// Downloaded when first drawn; its alt text stands in until then.
     Web(String),
+}
+
+impl Picture {
+    /// The picture an image's address points at: on the web, at an absolute
+    /// path, or (with a `base`) relative to the Markdown file. `None` when it
+    /// isn't a picture that can be drawn, or the file isn't there.
+    fn find(url: &str, alt: &str, base: Option<&std::path::Path>) -> Option<Picture> {
+        if crate::agent::is_remote_image(url) {
+            return Some(Picture::Web(alt.to_string()));
+        }
+        if let Some(path) = crate::agent::local_image(url) {
+            return Some(Picture::Local(path));
+        }
+        let url = url.strip_prefix('<').and_then(|u| u.strip_suffix('>')).unwrap_or(url);
+        // `#anchor` and `?v=2` say nothing about which file it is.
+        let url = url.split(['#', '?']).next().unwrap_or_default();
+        if url.is_empty() || url.contains("://") || url.starts_with("data:") {
+            return None;
+        }
+        let url = url.strip_prefix("file://").unwrap_or(url).replace("%20", " ");
+        let path = std::path::Path::new(&url);
+        let path = match base {
+            _ if path.is_absolute() => path.to_path_buf(),
+            // Relative to the file, as GitHub reads them.
+            Some(base) => base.join(path.strip_prefix("./").unwrap_or(path)),
+            None => return None,
+        };
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        if !path.is_file() {
+            return None;
+        }
+        if ext == "svg" {
+            Some(Picture::Svg(path))
+        } else {
+            crate::agent::is_image(&path.to_string_lossy()).then_some(Picture::Local(path))
+        }
+    }
+}
+
+/// How an HTML block lines up its contents.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Align {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+/// The size an `<img>` asks for; what it leaves out follows the picture's shape.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Sizing {
+    width: Option<Extent>,
+    height: Option<f32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Extent {
+    Px(f32),
+    /// A fraction of the page's width.
+    Part(f32),
+}
+
+impl Extent {
+    fn parse(value: &str) -> Option<Extent> {
+        let value = value.trim();
+        if let Some(percent) = value.strip_suffix('%') {
+            let p: f32 = percent.trim().parse().ok()?;
+            return (p > 0.).then(|| Extent::Part((p / 100.).min(1.)));
+        }
+        let n: f32 = value.strip_suffix("px").unwrap_or(value).trim().parse().ok()?;
+        (n > 0.).then_some(Extent::Px(n))
+    }
+}
+
+/// Which way an HTML block asks to line up: `align="center"`, a centring
+/// style, or `<center>`.
+fn html_align(html: &str) -> Align {
+    let squeezed: String = html.to_ascii_lowercase().chars().filter(|c| !c.is_whitespace() && !matches!(c, '"' | '\'')).collect();
+    let asks = |side: &str| squeezed.contains(&format!("align={side}")) || squeezed.contains(&format!("text-align:{side}"));
+    if asks("center") || squeezed.starts_with("<center") {
+        Align::Center
+    } else if asks("right") {
+        Align::Right
+    } else {
+        Align::Left
+    }
+}
+
+/// Each `<img>` in some HTML: its `src`, `alt`, and the size it asks for.
+fn html_images(html: &str) -> Vec<(String, String, Sizing)> {
+    let lower = html.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(start) = lower[at..].find("<img").map(|i| at + i) {
+        let end = lower[start..].find('>').map_or(html.len(), |i| start + i);
+        let (tag, tag_lower) = (&html[start..end], &lower[start..end]);
+        let attr = |name: &str| -> Option<String> {
+            // ` src=` but not `data-src=`: the name follows whitespace.
+            let i = tag_lower.match_indices(name).find(|(i, _)| tag_lower[..*i].ends_with(char::is_whitespace))?.0;
+            let rest = tag[i + name.len()..].trim_start().strip_prefix('=')?.trim_start();
+            Some(match rest.chars().next()? {
+                q @ ('"' | '\'') => rest[1..].split(q).next()?.to_string(),
+                _ => rest.split(|c: char| c.is_whitespace() || c == '/').next()?.to_string(),
+            })
+        };
+        if let Some(src) = attr("src").filter(|s| !s.is_empty()) {
+            let sizing = Sizing { width: attr("width").and_then(|w| Extent::parse(&w)), height: attr("height").and_then(|h| match Extent::parse(&h)? {
+                Extent::Px(h) => Some(h),
+                Extent::Part(_) => None,
+            }) };
+            out.push((src, attr("alt").unwrap_or_default(), sizing));
+        }
+        at = end;
+    }
+    out
+}
+
+/// An image on a Markdown page, sized as GitHub would size it.
+fn page_image(url: String, picture: Picture, sizing: Sizing, cx: &Ctx) -> AnyElement {
+    let id = cx.id("image");
+    let selector: SharedString = format!("md-image {url}").into();
+    match picture {
+        Picture::Local(path) => {
+            let natural = image_size(&path);
+            sized(img(path), natural, sizing, id, selector)
+        }
+        Picture::Svg(path) => match super::mermaid::svg_file(&path) {
+            Some(drawn) => sized(img(drawn.image), Some((drawn.width, drawn.height)), sizing, id, selector),
+            None => div().text_color(rgb(cx.colors.quiet)).child(format!("[{}]", path.file_name().unwrap_or_default().to_string_lossy())).into_any_element(),
+        },
+        Picture::Web(alt) => WebImage { id, url, alt, colors: cx.colors, on_link: cx.on_link.clone(), page: Some(sizing) }.into_any_element(),
+    }
+}
+
+/// `picture` at the width asked for, else its own, never wider than the page,
+/// and as tall as its shape (or the height asked for) makes it.
+/// `selector` finds it in tests.
+fn sized(picture: Img, natural: Option<(f32, f32)>, sizing: Sizing, id: ElementId, selector: SharedString) -> AnyElement {
+    let Some((w, h)) = natural.filter(|(w, h)| *w > 0. && *h > 0.) else {
+        return div().id(id).debug_selector(|| selector.to_string()).max_w_full().child(picture.max_w_full()).into_any_element();
+    };
+    // Width and height both given stretch it, as a browser does.
+    let aspect = match sizing {
+        Sizing { width: Some(Extent::Px(sw)), height: Some(sh) } => sh / sw,
+        _ => h / w,
+    };
+    let frame = div().id(id).debug_selector(|| selector.to_string()).flex_shrink_0().max_w_full();
+    let frame = match sizing {
+        Sizing { width: Some(Extent::Px(sw)), .. } => frame.w(px(sw)),
+        Sizing { width: Some(Extent::Part(part)), .. } => frame.w(relative(part)),
+        Sizing { width: None, height: Some(sh) } => frame.w(px(sh / aspect)),
+        Sizing { width: None, height: None } => frame.w(px(w)),
+    };
+    // The frame keeps the shape (an image's own size would win over it) and
+    // the picture fills the frame.
+    frame
+        .relative()
+        .map(|mut d| {
+            d.style().aspect_ratio = Some(1. / aspect);
+            d
+        })
+        .child(picture.absolute().top_0().left_0().size_full().object_fit(ObjectFit::Fill))
+        .into_any_element()
+}
+
+/// An SVG file drawn at its own size, or narrower to fit.
+fn svg_image(path: &std::path::Path, cx: &Ctx) -> AnyElement {
+    let Some(picture) = super::mermaid::svg_file(path) else {
+        return div().text_color(rgb(cx.colors.quiet)).child(format!("[{}]", path.file_name().unwrap_or_default().to_string_lossy())).into_any_element();
+    };
+    let sizing = Sizing { width: Some(Extent::Px(picture.width.min(560.))), height: None };
+    let natural = Some((picture.width, picture.height));
+    row().w_full().child(sized(img(picture.image), natural, sizing, cx.id("svg"), "md-svg".into())).into_any_element()
 }
 
 /// A web image, fetched into the images folder once per address.
@@ -596,12 +838,18 @@ struct WebImage {
     alt: String,
     colors: Palette,
     on_link: Option<OnLink>,
+    /// On a Markdown page, the size its tag asks for.
+    page: Option<Sizing>,
 }
 
 impl RenderOnce for WebImage {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let fetched = window.use_asset::<FetchWebImage>(&SharedString::from(self.url.clone()), cx);
         if let Some(Some(path)) = fetched {
+            if let Some(sizing) = self.page {
+                let natural = image_size(&path);
+                return sized(img(path), natural, sizing, self.id, format!("md-image {}", self.url).into());
+            }
             return image(self.url, path, self.id, self.colors, self.on_link, Some(px(WEB_IMAGE_HEIGHT)));
         }
         // A grey box as tall as the image will be, so the thread doesn't move
@@ -660,6 +908,7 @@ fn image(url: String, path: std::path::PathBuf, id: ElementId, colors: Palette, 
     };
     let framed = div()
         .id(id)
+        .debug_selector(|| "md-image".into())
         .flex_shrink_0()
         .max_w_full()
         .rounded(px(6.))
@@ -696,7 +945,7 @@ fn inline(nodes: &[Node], cx: &Ctx) -> AnyElement {
 }
 
 fn inline_styled(nodes: &[Node], style: &Style, cx: &Ctx) -> AnyElement {
-    let mut i = Inline { autolink: cx.on_link.is_some(), ..Inline::default() };
+    let mut i = Inline { autolink: cx.on_link.is_some(), base: cx.base.clone(), ..Inline::default() };
     i.walk(nodes, style, cx.breaks);
     i.element(cx)
 }
@@ -795,7 +1044,7 @@ fn copy_button(code: String, copy_id: ElementId, copied: bool, colors: Palette) 
 /// copying still gives its source.
 fn mermaid_block(picture: super::mermaid::Picture, code: String, copy_id: ElementId, copied: bool, cx: &Ctx) -> AnyElement {
     let colors = cx.colors;
-    let aspect = picture.height / picture.width.max(1.);
+    let natural = Some((picture.width, picture.height));
     div()
         .relative()
         .w_full()
@@ -812,19 +1061,8 @@ fn mermaid_block(picture: super::mermaid::Picture, code: String, copy_id: Elemen
                 .bg(rgb(colors.panel))
                 .border_1()
                 .border_color(rgb(colors.row_border))
-                .child(
-                    // Never wider than the drawing, shrinking with the page and keeping its shape.
-                    div().w_full().max_w(px(picture.width)).child(
-                        img(picture.image)
-                            .w_full()
-                            .h_auto()
-                            .map(|mut d| {
-                                d.style().aspect_ratio = Some(1. / aspect);
-                                d
-                            })
-                            .object_fit(ObjectFit::Contain),
-                    ),
-                ),
+                // Never wider than the drawing, shrinking with the page and keeping its shape.
+                .child(sized(img(picture.image), natural, Sizing::default(), cx.id("mermaid-picture"), "mermaid-picture".into())),
         )
         .child(copy_button(code, copy_id, copied, colors))
         .into_any_element()
@@ -999,10 +1237,18 @@ fn block(node: &Node, cx: &Ctx) -> Option<AnyElement> {
         }
         Node::Html(h) => {
             let text = strip_tags(&h.value);
-            if text.is_empty() {
-                return None;
+            // READMEs put their logos and screenshots in `<img>` tags.
+            let images: Vec<_> =
+                html_images(&h.value).into_iter().filter_map(|(src, alt, sizing)| Some((src.clone(), Picture::find(&src, &alt, cx.base.as_deref())?, sizing))).collect();
+            if images.is_empty() {
+                if text.is_empty() {
+                    return None;
+                }
+                return Some(div().w_full().text_color(rgb(colors.muted)).child(text).into_any_element());
             }
-            div().w_full().text_color(rgb(colors.muted)).child(text).into_any_element()
+            let mut i = Inline { base: cx.base.clone(), images, align: html_align(&h.value), ..Inline::default() };
+            i.push(&text, &Style::default());
+            i.element(cx)
         }
         Node::Root(r) => col().w_full().gap(px(10.)).children(blocks(&r.children, cx)).into_any_element(),
         Node::Definition(_) | Node::FootnoteDefinition(_) | Node::Yaml(_) | Node::Toml(_) => return None,
@@ -1027,13 +1273,26 @@ pub fn render(
 ) -> AnyElement {
     let parsed = parse(text);
     let open_fence_end = parsed.open_fence.then_some(parsed.text.len());
-    let cx = Ctx { id, next: Cell::new(0), colors, mono, mono_size, breaks, select, segment: Cell::new(0), on_link, open_fence_end };
+    let cx = Ctx { id, next: Cell::new(0), colors, mono, mono_size, breaks, select, segment: Cell::new(0), on_link, open_fence_end, base: None };
+    draw(&parsed, &cx)
+}
+
+/// A Markdown file, drawn as a page: newlines in paragraphs are spaces, and
+/// images are found relative to the file, in `dir`.
+pub fn render_file(id: SharedString, text: &str, dir: &std::path::Path, colors: Palette, mono: SharedString, mono_size: Pixels) -> AnyElement {
+    let parsed = parse(text);
+    let base = Some(std::rc::Rc::from(dir));
+    let cx = Ctx { id, next: Cell::new(0), colors, mono, mono_size, breaks: Breaks::Soft, select: None, segment: Cell::new(0), on_link: None, open_fence_end: None, base };
+    draw(&parsed, &cx)
+}
+
+fn draw(parsed: &Parsed, cx: &Ctx) -> AnyElement {
     match &parsed.root {
         Some(Node::Root(root)) => col()
             .w_full()
             .gap(px(10.))
             .text_size(px(crate::theme::ui_size()))
-            .children(blocks(&root.children, &cx))
+            .children(blocks(&root.children, cx))
             .into_any_element(),
         _ => div().text_size(px(crate::theme::ui_size())).child(parsed.text.clone()).into_any_element(),
     }
@@ -1066,11 +1325,11 @@ fn parse(text: &str) -> std::rc::Rc<Parsed> {
             return hit.clone();
         }
         let made = old.remove(&key).unwrap_or_else(|| {
-            let fenced = fence_markup(text);
+            let fenced = fence_markup(&chat_core::agent::bracket_spaced_paths(text)).into_owned();
             Rc::new(Parsed {
                 root: markdown::to_mdast(&fenced, &markdown::ParseOptions::gfm()).ok(),
                 open_fence: ends_in_open_fence(&fenced),
-                text: SharedString::from(fenced.into_owned()),
+                text: SharedString::from(fenced),
             })
         });
         if new.len() >= PARSED {
@@ -1188,7 +1447,10 @@ pub fn mentioned_paths(text: &str) -> Vec<String> {
         for n in nodes {
             match n {
                 Node::Text(t) => out.extend(path_spans(&t.value).into_iter().map(|r| t.value[r].to_string())),
-                Node::InlineCode(c) => out.extend(path_spans(&c.value).into_iter().map(|r| c.value[r].to_string())),
+                Node::InlineCode(c) => match spaced_path(&c.value) {
+                    Some(path) => out.push(path.to_string()),
+                    None => out.extend(path_spans(&c.value).into_iter().map(|r| c.value[r].to_string())),
+                },
                 Node::Image(i) => out.push(i.url.clone()),
                 Node::Link(l) if l.url.starts_with("chip:") => {
                     if let Some(sent) = l.url.split_once('|').map(|(_, s)| s) {
@@ -1207,7 +1469,7 @@ pub fn mentioned_paths(text: &str) -> Vec<String> {
             }
         }
     }
-    let Ok(root) = markdown::to_mdast(text, &markdown::ParseOptions::gfm()) else {
+    let Ok(root) = markdown::to_mdast(&chat_core::agent::bracket_spaced_paths(text), &markdown::ParseOptions::gfm()) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -1239,6 +1501,24 @@ fn path_spans(s: &str) -> Vec<Range<usize>> {
         }
     }
     spans
+}
+
+/// A code span that is one absolute path with spaces in it, like
+/// `/Users/me/Library/Application Support/x.jpg`. Prose splits paths at
+/// spaces, but a code span holding nothing else is the path whole. Only
+/// absolute or `~/` ones that exist, so a command like `git add src/a.rs` or
+/// `/usr/bin/env node` stays split.
+fn spaced_path(code: &str) -> Option<&str> {
+    let path = code.trim();
+    let spaced = path.contains(' ') && !path.contains(['\n', '\t']) && !path.contains("  ");
+    if !spaced || !(path.starts_with('/') || path.starts_with("~/")) || !is_path(&path.replace(' ', "_")) {
+        return None;
+    }
+    let file = match path.strip_prefix("~/") {
+        Some(rest) => std::path::Path::new(&std::env::var_os("HOME")?).join(rest),
+        None => std::path::PathBuf::from(path),
+    };
+    file.exists().then_some(path)
 }
 
 fn is_path(word: &str) -> bool {
@@ -1283,7 +1563,20 @@ pub fn read_message(src: &str) -> (String, usize, Vec<crate::mention::Comment>) 
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui's own `test` attribute would shadow the built-in one.
-    use super::{Breaks, Inline, Node, Style, ends_in_open_fence, fence_markup, mentioned_paths, path_spans, strip_tags};
+    use super::{Breaks, Inline, Node, Style, ends_in_open_fence, fence_markup, mentioned_paths, path_spans, spaced_path, strip_tags};
+    #[test]
+    fn spaced_paths_in_code() {
+        let dir = std::env::temp_dir().join("md spaced path");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("stitched.jpg"), b"").unwrap();
+        let p = dir.join("stitched.jpg").to_string_lossy().into_owned();
+        assert_eq!(spaced_path(&p), Some(p.as_str()));
+        assert_eq!(spaced_path(&format!(" {p} ")), Some(p.as_str()));
+        assert_eq!(spaced_path("/no such/place.jpg"), None);
+        assert_eq!(spaced_path("git add src/a.rs"), None);
+        assert_eq!(spaced_path("/usr/bin/env node"), None);
+        assert_eq!(mentioned_paths(&format!("saved at `{p}`.")), vec![p.to_string()]);
+    }
     #[test]
     fn open_fences() {
         assert!(!ends_in_open_fence("plain"));
@@ -1325,13 +1618,45 @@ mod tests {
         i
     }
     #[test]
+    fn finds_images_beside_the_file() {
+        let dir = std::env::temp_dir().join(format!("md-images-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::write(dir.join("docs/shot.png"), b"png").unwrap();
+        std::fs::write(dir.join("logo.svg"), "<svg/>").unwrap();
+        let find = |url: &str| super::Picture::find(url, "", Some(&dir));
+        assert_eq!(find("docs/shot.png"), Some(super::Picture::Local(dir.join("docs/shot.png"))));
+        assert_eq!(find("./docs/shot.png?raw=true"), Some(super::Picture::Local(dir.join("docs/shot.png"))));
+        assert_eq!(find("<logo.svg>"), Some(super::Picture::Svg(dir.join("logo.svg"))));
+        assert_eq!(find("missing.png"), None);
+        // Messages have no folder to look in.
+        assert_eq!(super::Picture::find("docs/shot.png", "", None), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_img_tags() {
+        let html = r#"<p align="center"><img data-src="no.png" src="assets/logo.png" alt='Logo' width=200><IMG SRC=a.svg /></p>"#;
+        let px = |w| super::Sizing { width: Some(super::Extent::Px(w)), height: None };
+        assert_eq!(
+            super::html_images(html),
+            vec![("assets/logo.png".into(), "Logo".into(), px(200.)), ("a.svg".into(), String::new(), super::Sizing::default())]
+        );
+        let half = super::html_images(r#"<img src="a.png" width="50%" height="40px">"#);
+        assert_eq!(half[0].2, super::Sizing { width: Some(super::Extent::Part(0.5)), height: Some(40.) });
+        assert!(super::html_images("<details><summary>x</summary></details>").is_empty());
+        assert_eq!(super::html_align(html), super::Align::Center);
+        assert_eq!(super::html_align("<div style=\"text-align: right\">x</div>"), super::Align::Right);
+        assert_eq!(super::html_align("<details>x</details>"), super::Align::Left);
+    }
+
+    #[test]
     fn local_images_leave_the_text() {
         let i = flatten("See ![chart](/tmp/chart.png) and ![remote](https://x.dev/a.png) and ![v](/tmp/a.mp4)", Breaks::Soft);
         assert_eq!(
             i.images,
             [
-                ("/tmp/chart.png".to_string(), super::Picture::Local(std::path::PathBuf::from("/tmp/chart.png"))),
-                ("https://x.dev/a.png".to_string(), super::Picture::Web("remote".to_string())),
+                ("/tmp/chart.png".to_string(), super::Picture::Local(std::path::PathBuf::from("/tmp/chart.png")), super::Sizing::default()),
+                ("https://x.dev/a.png".to_string(), super::Picture::Web("remote".to_string()), super::Sizing::default()),
             ]
         );
         assert_eq!(i.text, "See  and  and [v]");
@@ -1370,6 +1695,18 @@ mod tests {
         assert_eq!(i.chips[0].1.as_ref(), "app-icons/file-code.svg");
         assert!(i.text[i.chips[0].0.clone()].contains("my\u{a0}file.rs"));
         assert!(i.links.is_empty() && i.text.starts_with("see ") && i.text.ends_with(" now"));
+    }
+    #[test]
+    fn thread_links_become_chips_named_as_the_thread_is_now() {
+        super::set_thread_names([(376, gpui::SharedString::from("iOS typing"))].into());
+        let i = flatten("from [old name](chat://thread/376) and [gone](chat://thread/9)", Breaks::Hard);
+        assert_eq!(i.chips.len(), 2);
+        assert!(i.text[i.chips[0].0.clone()].contains("iOS\u{a0}typing"), "{:?}", i.text);
+        assert_eq!(i.links.iter().map(|(_, u)| u.as_str()).collect::<Vec<_>>(), ["chat://thread/376"], "a thread that's gone isn't a link");
+        assert!(i.text[i.chips[1].0.clone()].contains("gone"));
+        assert_eq!(super::thread_link("chat://thread/12"), Some(12));
+        assert_eq!(super::thread_link("chat://files/a"), None);
+        super::set_thread_names(Default::default());
     }
     #[test]
     fn finds_paths_in_text() {

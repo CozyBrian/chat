@@ -13,9 +13,9 @@ use crate::mention::FileMention;
 use crate::theme::{mono_size, palette};
 use doc::{Content, Doc, EditKind, OBJ};
 use gpui::*;
+use gpui_base::actions::{SelectDown, SelectLeft, SelectRight, SelectUp};
 use gpui_component::{
     ActiveTheme as _,
-    actions::{SelectDown, SelectLeft, SelectRight, SelectUp},
     input::{
         Backspace, CaretGlide, Copy, Cut, Delete, DeleteToBeginningOfLine, DeleteToEndOfLine, DeleteToNextWordEnd, DeleteToPreviousWordStart,
         Enter, InputEvent, MoveDown, MoveEnd, MoveHome, MoveLeft, MovePageDown, MovePageUp, MoveRight, MoveToEnd, MoveToEndOfLine,
@@ -212,8 +212,8 @@ impl Composer {
         self.focus.is_focused(window)
     }
 
-    pub fn focus(&mut self, window: &mut Window, _: &mut Context<Self>) {
-        window.focus(&self.focus);
+    pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
     }
 
     /// Replace everything, caret at the end.
@@ -400,7 +400,7 @@ impl Composer {
             self.doc.insert("\n", EditKind::Other);
             self.changed(cx);
         }
-        cx.emit(InputEvent::PressEnter { secondary: action.secondary });
+        cx.emit(InputEvent::PressEnter { secondary: action.secondary, shift: false });
     }
 
     fn left(&mut self, _: &MoveLeft, _: &mut Window, cx: &mut Context<Self>) {
@@ -602,7 +602,7 @@ impl Composer {
     }
 
     fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         let at = self.offset_for(e.position);
         let unit = match e.click_count {
             1 => at..at,
@@ -623,7 +623,7 @@ impl Composer {
     /// A right-click puts the caret where it lands, unless that's in the
     /// selection, which the menu then acts on.
     fn right_mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         let at = self.offset_for(e.position);
         let sel = self.doc.selection();
         if sel.is_empty() || !(sel.start..=sel.end).contains(&at) {
@@ -687,7 +687,7 @@ impl Composer {
         Some(chip_preview(chip, card))
     }
 
-    fn scroll_wheel(&mut self, e: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn scroll_wheel(&mut self, e: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(l) = self.current_layout() else { return };
         let view = self.bounds.map_or(px(0.), |b| b.size.height);
         let most = (l.height() - view).max(px(0.));
@@ -882,7 +882,7 @@ impl Composer {
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
-            .on_scroll_wheel(cx.listener(Self::scroll_wheel))
+            .on_scroll(cx.listener(Self::scroll_wheel))
             .on_hover(cx.listener(Self::hover))
             .child(ComposerElement { composer: cx.entity() })
             .children(preview)
@@ -894,13 +894,6 @@ struct ComposerElement {
     composer: Entity<Composer>,
 }
 
-impl IntoElement for ComposerElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
 
 struct Look {
     font: Font,
@@ -1139,7 +1132,7 @@ impl Element for ComposerElement {
                 window.paint_quad(fill(*b, selection));
             }
             for (at, line) in &painted.text {
-                let _ = line.paint(*at, line_height, window, cx);
+                let _ = line.paint(*at, line_height, TextAlign::Left, None, window, cx);
             }
             let ink: Hsla = rgb(colors.muted).into();
             // Pills on whole device pixels, so their edge is as crisp on every side.
@@ -1154,9 +1147,9 @@ impl Element for ComposerElement {
                 let fill_color: Hsla = if chip.selected { selection } else { rgb(colors.hover).into() };
                 super::md::paint_pill(window, b, fill_color, border);
                 let icon_at = point(b.left() + px(CHIP_PAD_LEFT - CHIP_MARGIN), b.center().y - px(CHIP_ICON / 2.));
-                let _ = window.paint_svg(Bounds { origin: icon_at, size: size(px(CHIP_ICON), px(CHIP_ICON)) }, chip.icon.clone(), TransformationMatrix::unit(), ink, cx);
+                let _ = window.paint_svg(Bounds { origin: icon_at, size: size(px(CHIP_ICON), px(CHIP_ICON)) }, chip.icon.clone(), None, TransformationMatrix::unit(), ink, cx);
                 let label_at = point(icon_at.x + px(CHIP_ICON + CHIP_GAP), b.top());
-                let _ = chip.label.paint(label_at, b.size.height, window, cx);
+                let _ = chip.label.paint(label_at, b.size.height, TextAlign::Left, None, window, cx);
             }
             if let Some(b) = painted.caret {
                 window.paint_quad(fill(b, caret));
@@ -1180,12 +1173,6 @@ struct ChipPreview {
     card: AnyElement,
 }
 
-impl IntoElement for ChipPreview {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
 
 impl Element for ChipPreview {
     type RequestLayoutState = LayoutId;

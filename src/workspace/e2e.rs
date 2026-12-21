@@ -141,7 +141,7 @@ impl Driver<'_> {
             let shown_byte = shown.char_indices().nth(col).map_or(shown.len(), |(i, _)| i);
             let span = crate::workspace::syntax::source_span(raw, shown_byte, shown_byte);
             let offset = start + (span.as_ptr() as usize - raw.as_ptr() as usize);
-            Some(edit.input.read(cx).point_for_offset(offset))
+            Some(edit.input.read(cx).range_to_bounds(&(offset..offset)).map(|b| b.origin))
         });
         if let Some(at) = in_editor {
             let at = at.unwrap_or_else(|| panic!("row {row} isn't in view"));
@@ -247,6 +247,8 @@ fn servers_open_in_the_sidebar(cx: &mut TestAppContext) {
     assert!(d.read(|s| !s.run_log.is_open()));
     // (The harness keeps a drawn element's bounds after it's gone: the state is what says it went.)
     d.wait("the log's window to fade out", 3, |d| d.read(|s| !s.run_log.covers()));
+    // The fade ends by the clock, between frames: draw one without the window before clicking under it.
+    d.settle();
     click(&mut d, "project-server-control-0");
     d.wait("the stopped command", 5, |d| d.cx.debug_bounds("server-stopped-0").is_some());
     assert_eq!(d.active(), active);
@@ -292,7 +294,7 @@ fn a_server_log_scrolls_apart_from_its_panel(cx: &mut TestAppContext) {
         d.settle();
         d.read(|s| s.side_scroll.offset().y)
     };
-    assert!(d.read(|s| s.side_scroll.max_offset().height) > px(150.), "the panel has room to scroll");
+    assert!(d.read(|s| s.side_scroll.max_offset().y) > px(150.), "the panel has room to scroll");
     // Away from the log, the panel scrolls as ever.
     assert_eq!(wheel(&mut d, "server-folder-demo", -40.), px(-40.));
     // Up over the log, which follows its end: the log moves, the panel stays.
@@ -829,7 +831,7 @@ fn scrolls_the_terminal_with_its_bar(cx: &mut TestAppContext) {
     // Presses on the bar aren't the start of a selection in the terminal.
     assert!(!d.cx.update(|_, cx| term.read(cx).has_selection()), "a press on the bar selected text");
     // The wheel still scrolls, down to the bottom.
-    d.cx.simulate_event(gpui::ScrollWheelEvent {
+    d.cx.simulate_event(gpui::ScrollEvent {
         position: point(bar.left() - px(100.), bar.center().y),
         delta: gpui::ScrollDelta::Lines(point(0., -10_000.)),
         ..Default::default()
@@ -1030,10 +1032,10 @@ fn offers_icons_found_in_the_project(cx: &mut TestAppContext) {
 
     // Picked, it can be put back to the initials.
     right_click(&mut d);
-    assert_eq!(labels(&mut d).last().map(String::as_str), Some("Use initials"));
+    assert!(labels(&mut d).contains(&"Unset [heading]".to_string()));
     let picked = d.cx.update(|window, cx| {
         let menu = ws.read(cx).popup.clone().unwrap();
-        menu.update(cx, |m, cx| m.pick("Use initials", window, cx))
+        menu.update(cx, |m, cx| m.pick("Unset", window, cx))
     });
     assert!(picked);
     d.settle();
@@ -1289,7 +1291,7 @@ fn edits_and_saves_files(cx: &mut TestAppContext) {
     // Away from the editor: the workspace takes the keys back.
     let blur = |d: &mut Driver| {
         let ws = d.ws.clone();
-        d.cx.update(|window, cx| ws.read(cx).focus.clone().focus(window));
+        d.cx.update(|window, cx| ws.read(cx).focus.clone().focus(window, cx));
         d.settle();
     };
 
@@ -1368,17 +1370,18 @@ fn finds_in_the_file_showing(cx: &mut TestAppContext) {
     d.wait("the editor", 10, |d| d.read(|s| s.editing(&main_rs)));
     d.settle();
     // The editor doesn't have the keys yet: ⌘ F is still the file's.
-    d.cx.update(|window, cx| ws.read(cx).focus.focus(window));
+    d.cx.update(|window, cx| ws.read(cx).focus.clone().focus(window, cx));
     d.keys("cmd-f");
     d.settle();
     assert_eq!(d.active(), TabKind::File(main_rs.clone()), "⌘ F left the file for the chat");
     assert!(!d.read(|s| s.thread_find_open), "⌘ F in a file opened the thread's find");
     let editor = d.read(|s| s.edits[&main_rs].input.clone());
-    let (inside, on_text) = d.cx.update(|window, cx| {
-        let handle = gpui::Focusable::focus_handle(editor.read(cx), cx);
-        (handle.contains_focused(window, cx), handle.is_focused(window))
-    });
-    assert!(inside && !on_text, "the editor's find didn't take the keys: inside {inside}, on the text {on_text}");
+    let on_text = d.cx.update(|window, cx| gpui::Focusable::focus_handle(editor.read(cx), cx).is_focused(window));
+    assert!(d.cx.update(|_, cx| editor.read(cx).search_session().open) && !on_text, "the editor's find didn't open, or the text kept the keys");
+    // What's typed is what's looked for.
+    d.keys("f n");
+    d.settle();
+    assert_eq!(d.cx.update(|_, cx| editor.read(cx).search_session().query.to_string()), "fn", "the editor's find didn't take the keys");
     // A bar over the editor's corner, not a strip across it.
     let bar = d.cx.debug_bounds("search-panel").expect("the editor's find bar");
     let pane = d.cx.debug_bounds("file-editor").expect("the editor");
@@ -1613,7 +1616,7 @@ fn typing_fills_the_composer(cx: &mut TestAppContext) {
     d.settle();
     assert_eq!(d.active(), TabKind::Chat);
     let ws = d.ws.clone();
-    d.cx.update(|window, cx| ws.read(cx).focus.focus(window));
+    d.cx.update(|window, cx| ws.read(cx).focus.clone().focus(window, cx));
     d.settle();
     d.keys("h i");
     let (value, focused) = d.cx.update(|window, cx| {
@@ -1624,7 +1627,7 @@ fn typing_fills_the_composer(cx: &mut TestAppContext) {
     assert!(focused, "the composer takes the cursor");
 
     // Pasting does the same, adding to what's there.
-    d.cx.update(|window, cx| ws.read(cx).focus.focus(window));
+    d.cx.update(|window, cx| ws.read(cx).focus.clone().focus(window, cx));
     d.cx.write_to_clipboard(gpui::ClipboardItem::new_string(" there".into()));
     d.keys("cmd-v");
     let value = d.cx.update(|_, cx| ws.read(cx).composer.read(cx).value().to_string());
@@ -1669,6 +1672,63 @@ fn commit_field_takes_typing_beside_the_chat(cx: &mut TestAppContext) {
         (s.commit_message.read(cx).value().to_string(), s.composer.read(cx).value().to_string())
     });
     assert_eq!((commit.as_str(), composer.as_str()), ("fix", ""), "typing goes to the commit message");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// A submodule shows in its parent as one row saying what changed in it, is
+/// listed under the parent in the repository menu, and opens from its row as
+/// a repository of its own, warning that its detached `HEAD` is on no branch
+/// and checking out the branch already there.
+#[gpui::test]
+fn submodule_opens_from_its_row(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let git = |dir: &Path, args: &[&str]| {
+        let mut all = vec!["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "protocol.file.allow=always", "-c", "commit.gpgsign=false"];
+        all.extend_from_slice(args);
+        sh(dir, &all);
+    };
+    let source = project.parent().unwrap().join("kit-source");
+    std::fs::create_dir_all(&source).unwrap();
+    git(&source, &["init", "-q", "-b", "main"]);
+    std::fs::write(source.join("lib.rs"), "one\n").unwrap();
+    git(&source, &["add", "."]);
+    git(&source, &["commit", "-qm", "one"]);
+    git(&project, &["submodule", "add", "-q", source.to_str().unwrap(), "kit"]);
+    git(&project, &["commit", "-qm", "kit"]);
+    // A new commit in the submodule, checked out detached as `submodule update` leaves it.
+    let kit = project.join("kit");
+    std::fs::write(kit.join("lib.rs"), "two\n").unwrap();
+    git(&kit, &["commit", "-qam", "two"]);
+    git(&kit, &["checkout", "-q", "--detach"]);
+
+    let mut d = boot(cx, &config);
+    d.settle();
+    d.act(|s, cx| {
+        s.side_open = true;
+        s.side = super::Side::Changes;
+        s.refresh_git(cx);
+    });
+    d.wait("the parent's state", 10, |d| d.read(|s| s.git_snapshot().is_some_and(|g| !g.submodules.is_empty())));
+    let row = d.cx.debug_bounds("git-submodule kit").expect("the submodule has a row");
+    let summary = d.read(|s| s.git_snapshot().unwrap().entries.iter().find_map(|e| e.submodule.as_ref().map(|m| m.summary())));
+    assert_eq!(summary.as_deref(), Some("1 new commit"));
+    // One project folder, but a submodule: the repository menu shows.
+    let button = d.cx.debug_bounds("git-repo-button").expect("the repository menu shows for a submodule");
+    d.cx.simulate_click(button.center(), Modifiers::none());
+    d.settle();
+    assert_eq!(d.read(|s| s.popup_anchor), Some("repo"));
+    d.keys("escape");
+
+    d.cx.simulate_click(row.center(), Modifiers::none());
+    d.settle();
+    assert_eq!(d.read(|s| s.git_folder()), Some(kit.clone()), "the row opens the submodule");
+    d.wait("the submodule's state", 10, |d| d.read(|s| s.git_snapshot().is_some_and(|g| g.root == kit)));
+    assert!(d.read(|s| s.git_snapshot().unwrap().detached));
+    let checkout = d.cx.debug_bounds("git-checkout-head-branch").expect("a detached HEAD offers its branch");
+    d.cx.simulate_click(checkout.center(), Modifiers::none());
+    d.wait("the branch checked out", 10, |d| d.read(|s| s.git_snapshot().is_some_and(|g| !g.detached && g.branch == "main")));
+    assert!(d.cx.debug_bounds("git-checkout-head-branch").is_none(), "the warning goes with the detached HEAD");
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
@@ -1803,7 +1863,7 @@ fn selects_text_in_code_panes(cx: &mut TestAppContext) {
             let s = ws.read(cx);
             match &s.tabs[s.active].kind {
                 TabKind::File(path) => s.edits.get(path).map(|e| e.input.read(cx)).and_then(|input| {
-                    let range = input.selected_bytes();
+                    let range = input.selected_range();
                     (!range.is_empty()).then(|| input.value()[range].to_string())
                 }),
                 _ => s.code_text_selected(),
@@ -1876,7 +1936,7 @@ fn long_diffs_draw_only_what_shows(cx: &mut TestAppContext) {
     // Scrolled to the end, the last rows are the ones drawn, where they belong.
     let at = d.point(5, 4);
     d.cx.simulate_mouse_move(at, None, Modifiers::none());
-    d.cx.simulate_event(gpui::ScrollWheelEvent { position: at, delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-1e6))), ..Default::default() });
+    d.cx.simulate_event(gpui::ScrollEvent { position: at, delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-1e6))), ..Default::default() });
     d.settle();
     // (Rows drawn on an earlier frame stay known to the test window, so only
     // rows never drawn can be told apart.)
@@ -1885,7 +1945,7 @@ fn long_diffs_draw_only_what_shows(cx: &mut TestAppContext) {
     let window = d.cx.update(|window, _| window.viewport_size());
     assert!(last.bottom() <= window.height && last.top() > px(0.), "the last row sits in the window: {last:?}");
     // And part of the way back, rows from the middle.
-    d.cx.simulate_event(gpui::ScrollWheelEvent { position: at, delta: gpui::ScrollDelta::Pixels(point(px(0.), px(30000.))), ..Default::default() });
+    d.cx.simulate_event(gpui::ScrollEvent { position: at, delta: gpui::ScrollDelta::Pixels(point(px(0.), px(30000.))), ..Default::default() });
     d.settle();
     assert!((1400..1700).any(|row| drawn(&mut d, row)) && !drawn(&mut d, 700) && !drawn(&mut d, 2300), "the middle shows, and nothing far from it");
 }
@@ -2603,6 +2663,13 @@ fn finds_files_by_name(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
+/// Put `text` in `input` as if typed: since GPUI Kit 1.0 `set_value` tells
+/// no one, and what's typed does.
+fn typed(input: &mut gpui_component::input::InputState, text: &str, window: &mut gpui::Window, cx: &mut gpui::Context<gpui_component::input::InputState>) {
+    input.set_value(text.to_string(), window, cx);
+    cx.emit(gpui_component::input::InputEvent::Change);
+}
+
 /// ⌘ ⇧ F opens the project's Search tab: matches show grouped by file as
 /// typed, whole words narrow them, ↓ ↵ opens the picked match, and Replace
 /// all rewrites every file that matched.
@@ -2619,7 +2686,7 @@ fn searches_the_project_in_a_tab(cx: &mut TestAppContext) {
     let found = move |d: &mut Driver| {
         d.read(move |s| s.searches[&id].results.iter().map(|f| (f.path.strip_prefix(&s.current_project().roots()[0]).unwrap().to_string_lossy().into_owned(), f.count)).collect::<Vec<_>>())
     };
-    d.cx.update(|window, cx| query.update(cx, |i, cx| i.set_value("twice", window, cx)));
+    d.cx.update(|window, cx| query.update(cx, |i, cx| typed(i, "twice", window, cx)));
     d.wait("the search", 10, move |d| {
         d.cx.executor().advance_clock(Duration::from_millis(200));
         d.settle();
@@ -2627,7 +2694,7 @@ fn searches_the_project_in_a_tab(cx: &mut TestAppContext) {
     });
     assert_eq!(found(&mut d), vec![("src/main.rs".to_string(), 2), ("src/util.rs".to_string(), 1)]);
     // Whole words: "twic" is part of a word only.
-    d.cx.update(|window, cx| query.update(cx, |i, cx| i.set_value("twic", window, cx)));
+    d.cx.update(|window, cx| query.update(cx, |i, cx| typed(i, "twic", window, cx)));
     d.wait("the search", 10, move |d| {
         d.cx.executor().advance_clock(Duration::from_millis(200));
         d.settle();
@@ -2643,7 +2710,7 @@ fn searches_the_project_in_a_tab(cx: &mut TestAppContext) {
     });
     assert!(found(&mut d).is_empty());
     d.keys("alt-cmd-w");
-    d.cx.update(|window, cx| query.update(cx, |i, cx| i.set_value("twice", window, cx)));
+    d.cx.update(|window, cx| query.update(cx, |i, cx| typed(i, "twice", window, cx)));
     d.wait("the search", 10, move |d| {
         d.cx.executor().advance_clock(Duration::from_millis(200));
         d.settle();
@@ -2658,7 +2725,7 @@ fn searches_the_project_in_a_tab(cx: &mut TestAppContext) {
     assert_eq!(d.active(), TabKind::Search);
     d.keys("alt-cmd-r");
     let replace = d.read(move |s| s.searches[&id].replace.clone());
-    d.cx.update(|window, cx| replace.update(cx, |i, cx| i.set_value("thrice", window, cx)));
+    d.cx.update(|window, cx| replace.update(cx, |i, cx| typed(i, "thrice", window, cx)));
     d.keys("enter");
     d.wait("the search again", 10, move |d| {
         d.cx.executor().advance_clock(Duration::from_millis(200));
@@ -3381,7 +3448,11 @@ fn files_sidebar_reuses_preview_tabs_and_keeps_double_clicked_or_edited_files(cx
         let TabKind::File(path) = &notes else { unreachable!() };
         s.settings.save_mode = crate::settings::SaveMode::Manual;
         let editor = s.edits[path].input.clone();
-        editor.update(cx, |editor, cx| editor.set_value("unsaved", window, cx));
+        // As if typed: since GPUI Kit 1.0 `set_value` tells no one.
+        editor.update(cx, |editor, cx| {
+            editor.set_value("unsaved", window, cx);
+            cx.emit(gpui_component::input::InputEvent::Change);
+        });
     }));
     d.settle();
     click(&mut d, "file-row:Cargo.lock", 1);
@@ -3421,7 +3492,7 @@ fn closing_from_a_pinned_tab_skips_pinned_tabs(cx: &mut TestAppContext) {
         s.open(pinned.clone(), cx);
     });
     let ws = d.ws.clone();
-    d.cx.update(|window, cx| ws.read(cx).focus.focus(window));
+    d.cx.update(|window, cx| ws.read(cx).focus.clone().focus(window, cx));
     d.keys("cmd-w");
     assert_eq!(d.active(), pinned);
     assert!(d.read(|s| !s.tabs.iter().any(|tab| tab.kind == next)));
@@ -3852,7 +3923,7 @@ fn drops_files_into_chat(cx: &mut TestAppContext) {
     // The platform's paths can't be made here, so an empty drop stands in:
     // landing, it puts the caret in the composer.
     for at in [point(chat.center().x, chat.top() + px(40.)), field.center()] {
-        d.cx.update(|window, _| window.blur());
+        d.cx.update(|window, cx| window.blur(cx));
         d.settle();
         d.cx.simulate_event(FileDropEvent::Entered { position: at, paths: ExternalPaths::default() });
         d.cx.simulate_event(FileDropEvent::Pending { position: at });
@@ -3920,7 +3991,7 @@ fn finds_symbols_from_command_k(cx: &mut TestAppContext) {
     // `#` and a name: the server's finds, ↵ goes to the one picked.
     // Keys go where focus is: the workspace's own, as after a click on the file.
     let ws = d.ws.clone();
-    d.cx.update(|window, cx| ws.read(cx).focus.focus(window));
+    d.cx.update(|window, cx| ws.read(cx).focus.clone().focus(window, cx));
     d.keys("cmd-t");
     assert!(d.read(|s| s.launcher.open));
     assert_eq!(d.cx.update(|_, cx| ws.read(cx).launcher.input.read(cx).value().to_string()), "#");
@@ -6150,6 +6221,43 @@ fn a_message_from_another_thread_resumes_paused_hand_offs(cx: &mut TestAppContex
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
+/// A README's images lay out as on GitHub: an `<img width>` at that width,
+/// centred when its block asks, and a big screenshot across the page.
+#[gpui::test]
+fn lays_out_readme_images_like_github(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    std::fs::create_dir_all(project.join("assets")).unwrap();
+    image::RgbaImage::from_pixel(256, 256, image::Rgba([200, 40, 40, 255])).save(project.join("assets/icon.png")).unwrap();
+    image::RgbaImage::from_pixel(1600, 900, image::Rgba([40, 120, 200, 255])).save(project.join("assets/shot.png")).unwrap();
+    let readme = project.join("README.md");
+    std::fs::write(
+        &readme,
+        "<p align=\"center\">\n  <img src=\"assets/icon.png\" width=\"128\" alt=\"icon\">\n</p>\n\n# App\n\n![shot](assets/shot.png)\n",
+    )
+    .unwrap();
+    let mut d = boot(cx, &config);
+    d.settle();
+    d.act(|s, cx| s.open(TabKind::File(readme.clone()), cx));
+    d.settle();
+    d.act(|s, cx| {
+        s.previews.insert(readme.clone(), super::editing::Preview::Rendered);
+        cx.notify();
+    });
+    d.settle();
+    let page = d.cx.debug_bounds("file-rendered").expect("drawn");
+    let icon = d.cx.debug_bounds("md-image assets/icon.png").expect("the icon draws");
+    let shot = d.cx.debug_bounds("md-image assets/shot.png").expect("the screenshot draws");
+    assert_eq!(icon.size.width, px(128.), "the width the tag asks for: {icon:?}");
+    assert_eq!(icon.size.height, px(128.), "keeping its shape: {icon:?}");
+    let off_centre = (icon.center().x - page.center().x).abs();
+    assert!(off_centre < px(2.), "centred: {icon:?} in {page:?}");
+    assert!(shot.size.width > px(600.) && shot.size.width < page.size.width, "as wide as the page allows: {shot:?} in {page:?}");
+    let shape = f32::from(shot.size.height) / f32::from(shot.size.width);
+    assert!((shape - 0.5625).abs() < 0.01, "its own shape: {shot:?}");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
 /// Markdown and SVG files can show as source, drawn, or both side by side,
 /// picked from the file's header; other files have no such choice. Mermaid
 /// fences in Markdown draw as their diagrams.
@@ -6158,7 +6266,9 @@ fn draws_markdown_and_svg_beside_their_source(cx: &mut TestAppContext) {
     let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
     let (project, config) = fixture();
     let notes = project.join("NOTES.md");
-    std::fs::write(&notes, "# Notes\n\nSome *words*.\n\n```mermaid\nflowchart LR\n  A --> B\n```\n").unwrap();
+    std::fs::write(&notes, "# Notes\n\nSome *words*.\n\n![shot](docs/shot.png)\n\n```mermaid\nflowchart LR\n  A --> B\n```\n").unwrap();
+    std::fs::create_dir_all(project.join("docs")).unwrap();
+    image::RgbaImage::from_pixel(40, 20, image::Rgba([40, 120, 200, 255])).save(project.join("docs/shot.png")).unwrap();
     let logo = project.join("logo.svg");
     std::fs::write(&logo, r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40" fill="red"/></svg>"#).unwrap();
     let mut d = boot(cx, &config);
@@ -6191,6 +6301,12 @@ fn draws_markdown_and_svg_beside_their_source(cx: &mut TestAppContext) {
         if file.extension().is_some_and(|e| e == "md") {
             let diagram = d.cx.debug_bounds("mermaid-diagram").expect("the fence draws as a diagram");
             assert!(diagram.size.height > px(30.), "{diagram:?}");
+            let drawn = d.cx.debug_bounds("mermaid-picture").expect("the diagram's picture");
+            let want = chat_widgets::mermaid::diagram("flowchart LR\n  A --> B", &chat_widgets::theme::Palette::for_tests(true)).unwrap();
+            let (shape, want) = (drawn.size.height / drawn.size.width, want.height / want.width);
+            assert!((shape - want).abs() < 0.02, "the diagram keeps its shape: {drawn:?}, {want}");
+            let shot = d.cx.debug_bounds("md-image docs/shot.png").expect("a relative image draws");
+            assert!(shot.size.width > px(10.), "{shot:?}");
         }
     }
 }
@@ -6299,5 +6415,76 @@ fn dragging_the_effort_thumb_sends_only_where_it_lands(cx: &mut TestAppContext) 
     d.settle();
     let after = d.cx.debug_bounds("effort-popover").expect("still open");
     assert_eq!(after.origin, popover.origin, "the slider stays put while the button's label changes");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// An agent at work breathes on the rail: a few dozen frames a second while the
+/// window is in front, and none behind other windows, where nobody sees it and
+/// every frame would cost battery.
+#[gpui::test]
+fn pulses_only_while_the_window_is_in_front(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (_project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    d.act(|s, cx| s.start_thread(cx));
+    d.act(|s, _| s.projects[s.project].threads[0].state = super::ThreadState::Running);
+    let frames = Rc::new(std::cell::Cell::new(0));
+    let ws = d.ws.clone();
+    let counted = frames.clone();
+    let _watch = d.cx.update(|_, cx| cx.observe(&ws, move |_, _| counted.set(counted.get() + 1)));
+    // A second of the app left alone, as frames asked for by anything.
+    let second = |d: &mut Driver, active: bool| {
+        d.act(|s, cx| {
+            s.window_active = active;
+            cx.notify();
+        });
+        frames.set(0);
+        for _ in 0..100 {
+            d.cx.executor().advance_clock(Duration::from_millis(10));
+            d.cx.run_until_parked();
+        }
+        frames.get()
+    };
+    let front = second(&mut d, true);
+    assert!((20..=40).contains(&front), "{front} frames in a second with the window in front");
+    assert_eq!(second(&mut d, false), 0, "frames behind other windows");
+    // Back in front, it breathes again; once the agent is done, it stops.
+    assert!(second(&mut d, true) >= 20);
+    d.act(|s, _| s.projects[s.project].threads[0].state = super::ThreadState::Idle);
+    assert!(second(&mut d, true) <= 1, "frames once the agent is done");
+}
+
+/// The commit button breathes while a message is being written. It's drawn in
+/// the side panel, built before the rest of the window, so its beat must count
+/// as much as the rail's.
+#[gpui::test]
+fn commit_button_breathes_while_writing(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    std::fs::write(project.join("change.txt"), "x").unwrap();
+    let mut d = boot(cx, &config);
+    d.settle();
+    d.act(|s, cx| {
+        s.side_open = true;
+        s.side = super::Side::Changes;
+        s.refresh_git(cx);
+    });
+    d.wait("the repository's state", 10, |d| d.read(|s| s.git_snapshot().is_some()));
+    let writing = project.clone();
+    d.act(move |s, cx| {
+        s.window_active = true;
+        s.commit_writing = Some((writing, gpui::Task::ready(())));
+        cx.notify();
+    });
+    let frames = Rc::new(std::cell::Cell::new(0));
+    let ws = d.ws.clone();
+    let counted = frames.clone();
+    let _watch = d.cx.update(|_, cx| cx.observe(&ws, move |_, _| counted.set(counted.get() + 1)));
+    for _ in 0..100 {
+        d.cx.executor().advance_clock(Duration::from_millis(10));
+        d.cx.run_until_parked();
+    }
+    assert!((20..=40).contains(&frames.get()), "{} frames in a second while writing", frames.get());
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }

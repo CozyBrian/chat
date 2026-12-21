@@ -11,7 +11,6 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderOnce, Styled, Window,
     canvas, fill, point, px, rgb, size,
 };
-use gpui_component::PixelsExt;
 use std::{f32::consts::PI, time::Instant};
 
 /// Side of a smoke cell; the dither samples the field every 3px.
@@ -79,7 +78,7 @@ fn glow(window: &mut Window, bounds: Bounds<Pixels>, color: Hsla, strength: f32,
     let mut color = color;
     color.a = strength * if light { 0.4 } else { 1. };
     let spread = bounds.size.width.min(bounds.size.height) / 2.;
-    window.paint_shadows(
+    window.paint_drop_shadows(
         Bounds::new(
             bounds.origin + point(spread, spread),
             size(
@@ -93,6 +92,7 @@ fn glow(window: &mut Window, bounds: Bounds<Pixels>, color: Hsla, strength: f32,
             offset: point(px(0.), px(0.)),
             blur_radius: px(14.),
             spread_radius: spread,
+            inset: false,
         }],
     );
 }

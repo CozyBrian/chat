@@ -138,11 +138,11 @@ pub fn line_with_detail(text: impl Into<SharedString>, detail: Option<(SharedStr
                     runs.push(TextRun { color: *color, ..style.to_run(joined.len()) });
                     text.push_str(&joined);
                 }
-                let fitted = cx.text_system().line_wrapper(style.font(), size).truncate_line(text.into(), bounds.size.width, "…", &mut runs);
+                let (fitted, runs) = cx.text_system().line_wrapper(style.font(), size).truncate_line(text.into(), bounds.size.width, "…", &runs, TruncateFrom::End);
                 window.text_system().shape_line(fitted, size, &runs, None)
             },
             move |bounds, line, window, cx| {
-                let _ = line.paint(bounds.origin, bounds.size.height, window, cx);
+                let _ = line.paint(bounds.origin, bounds.size.height, TextAlign::Left, None, window, cx);
             },
         )
         .size_full(),

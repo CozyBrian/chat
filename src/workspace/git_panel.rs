@@ -11,14 +11,14 @@ use gpui_component::{Selectable,
     Disableable, IconName, Sizable,
     button::{Button, ButtonVariants},
     scroll::ScrollableElement,
-    input::{Input, InputState},
+    input::{Textarea, TextareaState},
 };
 
 /// The commit message field. It grows with its text until the box is given a
 /// height by dragging its top edge; then it fills that height and scrolls.
-pub(super) fn commit_input(fixed: bool, window: &mut Window, cx: &mut Context<Workspace>) -> Entity<InputState> {
+pub(super) fn commit_input(fixed: bool, window: &mut Window, cx: &mut Context<Workspace>) -> Entity<TextareaState> {
     let input = cx.new(|cx| {
-        let input = InputState::new(window, cx).multi_line(true).placeholder("Commit message…");
+        let input = TextareaState::new(window, cx).placeholder("Commit message…");
         if fixed { input.rows(2) } else { input.auto_grow(2, 5) }
     });
     cx.observe(&input, |_, _, cx| cx.notify()).detach();
@@ -345,7 +345,31 @@ impl Workspace {
     /// The folder whose repository the Changes page shows.
     pub(super) fn git_folder(&self) -> Option<PathBuf> {
         let roots = self.current_project().roots();
-        self.git_repo.clone().filter(|r| roots.contains(r)).or_else(|| roots.into_iter().next())
+        self.git_repo
+            .clone()
+            .filter(|r| roots.contains(r) || self.submodule_parent(r).is_some())
+            .or_else(|| roots.into_iter().next())
+    }
+    /// Each project folder with the submodules checked out in its repository.
+    fn git_repos(&self) -> Vec<(PathBuf, Vec<PathBuf>)> {
+        self.current_project()
+            .roots()
+            .into_iter()
+            .map(|root| {
+                let subs = self.git_snapshots.get(&self.git_tree_for(&root)).and_then(|r| r.as_ref().ok()).map(|s| s.submodules.clone()).unwrap_or_default();
+                (root, subs)
+            })
+            .collect()
+    }
+    /// The project folder whose repository has `path` checked out as a submodule.
+    fn submodule_parent(&self, path: &Path) -> Option<PathBuf> {
+        self.git_repos().into_iter().find(|(_, subs)| subs.iter().any(|s| s == path)).map(|(root, _)| root)
+    }
+    /// Show a repository on the Changes page: a project folder or one of its submodules.
+    pub(super) fn show_git_repo(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.git_repo = Some(path);
+        self.refresh_git(cx);
+        cx.notify();
     }
     /// The checkout the Changes page shows for a project folder: one picked
     /// here, else the worktree the thread's agent reported, else the folder.
@@ -366,10 +390,14 @@ impl Workspace {
     /// Every checkout the Changes page may show: the project's folders and the worktrees chosen for them.
     fn git_trees(&self) -> Vec<PathBuf> {
         let mut trees = self.current_project().roots();
-        for folder in trees.clone() {
+        // A submodule being shown is read too.
+        let shown = self.git_folder().into_iter();
+        for folder in trees.clone().into_iter().chain(shown) {
             let tree = self.git_tree_for(&folder);
-            if !trees.contains(&tree) {
-                trees.push(tree);
+            for path in [folder, tree] {
+                if !trees.contains(&path) {
+                    trees.push(path);
+                }
             }
         }
         trees
@@ -563,15 +591,37 @@ impl Workspace {
                 // Commits and edits move open files' marks and blame, and history.
                 s.diff_blame.borrow_mut().clear();
                 s.refresh_histories(cx);
-                for path in s.files.keys().cloned().collect::<Vec<_>>() {
-                    s.load_file_git(path, cx);
-                }
+                let open: Vec<PathBuf> = s.files.keys().cloned().collect();
+                s.load_files_git(open, cx);
                 if s.git_queued {
                     s.refresh_git(cx);
                 }
                 s.fetch_quietly(cx);
                 // A commit or pull in Chat's own repository is a build to install.
                 s.check_for_update(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    /// `git init` a folder that isn't in a repository yet.
+    fn git_init(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        if self.git_busy {
+            return;
+        }
+        self.git_busy = true;
+        self.git_revision += 1;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let target = folder.clone();
+            let result = cx.background_executor().spawn(async move { git::init(&target) }).await;
+            let _ = this.update(cx, |s, cx| {
+                s.git_busy = false;
+                s.git_revision += 1;
+                if let Err(error) = result {
+                    s.git_failed(folder, "Init", error, cx);
+                }
+                s.refresh_git(cx);
                 cx.notify();
             });
         })
@@ -692,42 +742,52 @@ impl Workspace {
 
     /// With several folders, which one the Changes page shows.
     fn folder_picker(&self, colors: Palette, cx: &mut Context<Self>) -> Option<Div> {
-        let roots = self.current_project().roots();
-        if roots.len() < 2 {
+        let repos = self.git_repos();
+        if repos.len() < 2 && repos.iter().all(|(_, subs)| subs.is_empty()) {
             return None;
         }
-        let folder = self.git_folder().map(|f| crate::model::folder_name(&f)).unwrap_or_default();
+        let current = self.git_folder();
+        let nested = current.as_deref().is_some_and(|c| self.submodule_parent(c).is_some());
+        let folder = current.as_ref().map(|f| crate::model::folder_name(f)).unwrap_or_default();
         let trigger = row()
             .id("repo-button")
+            .debug_selector(|| "git-repo-button".into())
             .h(px(22.))
             .px(px(6.))
             .gap(px(5.))
             .rounded(px(5.))
             .cursor_pointer()
             .hover(|s| s.bg(rgb(colors.hover)))
-            .child(icon(IconName::Folder).size(px(13.)).text_color(rgb(colors.muted)))
+            .child(if nested { icon(Glyph::Submodule) } else { icon(IconName::Folder) }.size(px(13.)).text_color(rgb(colors.muted)))
             .child(div().font_weight(FontWeight::MEDIUM).child(folder))
             .child(icon(IconName::ChevronDown).size(px(11.)).text_color(rgb(colors.quiet)));
-        Some(self.popover_trigger("repo", trigger, Corner::TopLeft, 280., None, move |s, weak, _| {
+        Some(self.popover_trigger("repo", trigger, Anchor::TopLeft, 280., None, move |s, weak, _| {
             let current = s.git_folder();
             let mut entries = vec![crate::menu::Entry::Label("Repository".into())];
-            for root in s.current_project().roots() {
-                let snapshot = s.git_snapshots.get(&s.git_tree_for(&root)).and_then(|r| r.as_ref().ok());
-                let mut item = crate::menu::Item::new(crate::model::folder_name(&root))
-                    .icon(IconName::Folder)
-                    .checked(current.as_ref() == Some(&root));
-                if let Some(snapshot) = snapshot {
-                    let n = snapshot.entries.len();
-                    item = item.detail(if n == 0 { snapshot.branch.clone() } else { format!("{} · {n}", snapshot.branch) });
+            // Its branch, and how many files changed.
+            let detail = |path: &PathBuf| {
+                let snapshot = s.git_snapshots.get(&s.git_tree_for(path)).and_then(|r| r.as_ref().ok())?;
+                let n = snapshot.entries.len();
+                Some(if n == 0 { snapshot.branch.clone() } else { format!("{} · {n}", snapshot.branch) })
+            };
+            for (root, subs) in s.git_repos() {
+                let rows = std::iter::once((root, false)).chain(subs.into_iter().map(|sub| (sub, true)));
+                for (path, sub) in rows {
+                    // A submodule sits under its parent.
+                    let mut item = crate::menu::Item::new(crate::model::folder_name(&path))
+                        .indent(u8::from(sub))
+                        .icon(if sub { gpui_component::Icon::from(Glyph::Submodule) } else { gpui_component::Icon::from(IconName::Folder) })
+                        .checked(current.as_ref() == Some(&path));
+                    if let Some(detail) = detail(&path) {
+                        item = item.detail(detail);
+                    } else if sub {
+                        item = item.detail("submodule");
+                    }
+                    let weak = weak.clone();
+                    entries.push(crate::menu::Entry::Item(item.on_click(move |_, cx| {
+                        let _ = weak.update(cx, |s, cx| s.show_git_repo(path.clone(), cx));
+                    })));
                 }
-                let weak = weak.clone();
-                entries.push(crate::menu::Entry::Item(item.on_click(move |_, cx| {
-                    let _ = weak.update(cx, |s, cx| {
-                        s.git_repo = Some(root.clone());
-                        s.refresh_git(cx);
-                        cx.notify();
-                    });
-                })));
             }
             entries
         }, cx))
@@ -753,7 +813,7 @@ impl Workspace {
             .when(following, |s| s.child(label(colors, "· this thread").text_size(px(crate::theme::scaled_ui(11.)))))
             .child(icon(IconName::ChevronDown).size(px(11.)).text_color(rgb(colors.quiet)));
         let folder = folder.to_path_buf();
-        self.popover_trigger("worktree", trigger, Corner::TopRight, 300., None, move |s, weak, _| {
+        self.popover_trigger("worktree", trigger, Anchor::TopRight, 300., None, move |s, weak, _| {
             let Some(snapshot) = s.git_snapshots.get(&s.git_tree_for(&folder)).and_then(|r| r.as_ref().ok()) else {
                 return Vec::new();
             };
@@ -1000,11 +1060,11 @@ impl Workspace {
             .id(BRANCH_SWITCHER)
             .debug_selector(|| BRANCH_SWITCHER.into())
             .min_w_0()
-            .flex_shrink()
+            .flex_shrink(1.)
             .rounded(px(4.))
             .child(
                 branch_chip(colors, if switching { "Switching…".to_string() } else { snapshot.branch.clone() })
-                    .flex_shrink()
+                    .flex_shrink(1.)
                     .child(icon(IconName::ChevronDown).size(px(11.)).flex_shrink_0()),
             )
             .when(!self.popover_open(BRANCH_SWITCHER), |s| {
@@ -1015,7 +1075,7 @@ impl Workspace {
             return div().min_w_0().child(trigger);
         }
         let root = snapshot.root.clone();
-        self.popover_trigger(BRANCH_SWITCHER, trigger, Corner::BottomLeft, 300., Some("Switch to or create a branch…"), move |s, weak, _| {
+        self.popover_trigger(BRANCH_SWITCHER, trigger, Anchor::BottomLeft, 300., Some("Switch to or create a branch…"), move |s, weak, _| {
             use crate::menu::{Entry, Item};
             let Some(snapshot) = s.git_snapshot().filter(|snap| snap.root == root) else { return vec![] };
             let act = |operation: Operation| {
@@ -1102,7 +1162,7 @@ impl Workspace {
         if !enabled {
             return div().child(trigger);
         }
-        self.popover_trigger("stash", trigger, Corner::BottomRight, 240., None, move |_, weak, _| {
+        self.popover_trigger("stash", trigger, Anchor::BottomRight, 240., None, move |_, weak, _| {
             let all = weak.clone();
             let only = weak.clone();
             vec![
@@ -1274,7 +1334,7 @@ impl Workspace {
         let more = press(row().id("sync-more").debug_selector(|| SYNC_MENU.into()).h(px(22.)).w(px(20.)).justify_center())
             .child(icon(IconName::ChevronDown).size(px(11.)).text_color(rgb(colors.muted)))
             .when(!self.popover_open(SYNC_MENU), |s| s.tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Fetch, pull, push or sync").build(window, cx)));
-        let menu = self.popover_trigger(SYNC_MENU, more, Corner::BottomLeft, 180., None, sync_menu, cx);
+        let menu = self.popover_trigger(SYNC_MENU, more, Anchor::BottomLeft, 180., None, sync_menu, cx);
         let main = self.anchor(super::confetti::ANCHOR, main);
         row()
             .h(px(24.))
@@ -1398,7 +1458,7 @@ impl Workspace {
                 })),
             ]
         });
-        self.open_popover("conflict-menu", position, Corner::TopLeft, 270., None, build, window, cx);
+        self.open_popover("conflict-menu", position, Anchor::TopLeft, 270., None, build, window, cx);
     }
 
     /// A conflicted file as VS Code shows one: the whole file, each conflict
@@ -1513,7 +1573,15 @@ impl Workspace {
             Some(Err(error)) => {
                 return page
                     .child(row().h(px(34.)).pl_3().pr_1().children(self.folder_picker(colors, cx)))
-                    .child(empty(colors, Glyph::Branch, "Git unavailable", error.clone()));
+                    .child(empty(colors, Glyph::Branch, "Git unavailable", error.clone()).when(error.contains("not a git repository"), |s| {
+                        let busy = self.git_busy;
+                        s.child(
+                            div().pt_2().child(
+                                bar_button(colors, "git-init", None, if busy { "Initializing…" } else { "Initialize Repository" }, !busy)
+                                    .when(!busy, |s| s.on_click(cx.listener(move |s, _, _, cx| s.git_init(tree.clone(), cx)))),
+                            ),
+                        )
+                    }));
             }
             Some(Ok(s)) => s,
         };
@@ -1599,10 +1667,21 @@ impl Workspace {
                 let (name, dir) = split_path(&relative);
                 let active = open.as_ref() == Some(&(path.clone(), staged));
                 let operation = toggle_operation(&[*entry], staged);
-                let tip = if staged { "Unstage" } else { "Stage" };
+                // A submodule stages as a pointer to its checked-out commit, and
+                // opens as a repository of its own when it's checked out.
+                let submodule = entry.submodule.as_ref();
+                let opens = submodule.is_some() && snapshot.submodules.contains(&path);
+                let can_toggle = can_toggle && (staged || entry.can_stage());
+                let tip = match (submodule.is_some(), staged) {
+                    (false, false) => "Stage",
+                    (false, true) => "Unstage",
+                    (true, false) => "Stage the submodule's new commit",
+                    (true, true) => "Unstage the submodule's new commit",
+                };
                 list = list.child(
                     row()
                         .id(SharedString::from(format!("git-{n}-{i}")))
+                        .when(submodule.is_some(), |s| s.debug_selector(|| format!("git-submodule {relative}")))
                         .h(px(26.))
                         .mx_1()
                         .px_2()
@@ -1634,6 +1713,12 @@ impl Workspace {
                         )
                         .map(|s| match entry.stat(staged) {
                             _ if conflicts => s,
+                            // Edits inside are committed in the submodule; only a new commit stages here.
+                            _ if submodule.is_some() => {
+                                let summary = submodule.map(|m| m.summary()).unwrap_or_default();
+                                let summary = if staged || entry.can_stage() { summary } else { format!("{summary} · commit inside to stage") };
+                                s.child(label(colors, summary).text_size(px(crate::theme::scaled_ui(11.))).flex_shrink_0())
+                            }
                             Some((adds, dels)) => s.child(stat(colors, adds, dels)),
                             None if status == b'D' => s,
                             None => s.child(label(colors, "binary").text_size(px(crate::theme::scaled_ui(11.)))),
@@ -1658,7 +1743,13 @@ impl Workspace {
                                 None => s.conflict_menu(path.clone(), e.position, window, cx),
                             })
                         })
-                        .on_click(cx.listener(move |s, _, _, cx| s.open(TabKind::GitDiff(path.clone(), staged), cx))),
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            if opens {
+                                s.show_git_repo(path.clone(), cx);
+                            } else {
+                                s.open(TabKind::GitDiff(path.clone(), staged), cx)
+                            }
+                        })),
                 );
             }
             if entries.len() > MAX_ROWS {
@@ -1773,15 +1864,16 @@ impl Workspace {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .px(px(14.))
-                    .pt(px(12.))
-                    .pb(px(6.))
+                    // The textarea pads its own text 10px across and 8px down,
+                    // so this only makes up the rest: 14px in, 12px from the top.
+                    .px(px(4.))
+                    .pt(px(4.))
                     .debug_selector(|| "commit-field".into())
                     // Commit messages are set in the code font, as in a terminal.
                     .mono_font()
                     .text_size(px(crate::theme::mono_size()))
                     .child(
-                        Input::new(&self.commit_message)
+                        Textarea::new(&self.commit_message)
                             .appearance(false)
                             .p_0()
                             .mono_font()
@@ -1855,17 +1947,9 @@ impl Workspace {
                             .h(px(22.))
                             .w(px(28.))
                             .justify_center()
-                            .child(if writing {
-                                div()
-                                    .child(glyph)
-                                    .with_animation(
-                                        "write-commit-pulse",
-                                        Animation::new(std::time::Duration::from_millis(900)).repeat().with_easing(pulsating_between(0.4, 1.)),
-                                        |s, t| s.opacity(t),
-                                    )
-                                    .into_any_element()
-                            } else {
-                                glyph.into_any_element()
+                            .child(match writing.then(|| self.pulse_phase(std::time::Duration::from_millis(900))).flatten() {
+                                Some(t) => div().child(glyph).opacity(pulsating_between(0.4, 1.)(t)).into_any_element(),
+                                None => glyph.into_any_element(),
                             })
                             .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(write_tip).build(window, cx))
                             .map(|s| if can_write { press(s).on_click(cx.listener(|s, _, _, cx| s.write_commit_message(cx))) } else { s.opacity(0.5) });
@@ -1994,7 +2078,47 @@ impl Workspace {
                     .child(stat(colors, adds, dels))
             })
             .child(self.stash_button(colors, !visible.is_empty() && !conflicted, staged > 0, cx));
-        page.child(summary).child(commit_box).children(footer)
+        page.children(self.detached_warning(colors, snapshot, cx)).child(summary).child(commit_box).children(footer)
+    }
+
+    /// Over the commit box when `HEAD` is detached, as a submodule usually is:
+    /// a commit here belongs to no branch. Offers a branch already at `HEAD`,
+    /// which checks out without moving anything.
+    fn detached_warning(&self, colors: Palette, snapshot: &git::Snapshot, cx: &mut Context<Self>) -> Option<Div> {
+        if !snapshot.detached || snapshot.state.is_some() {
+            return None;
+        }
+        let branch = snapshot.head_branches.first().cloned();
+        let text = if branch.is_some() { "Detached HEAD: commits here won't be on a branch" } else { "Detached HEAD: switch to a branch below before committing" };
+        Some(
+            row()
+                .flex_shrink_0()
+                .min_h(px(30.))
+                .px_3()
+                .py_1()
+                .gap_2()
+                .border_t_1()
+                .border_color(rgb(colors.row_border))
+                .bg(rgb(colors.amber_tint))
+                .child(icon(IconName::TriangleAlert).size(px(13.)).flex_shrink_0().text_color(rgb(colors.amber)))
+                .child(label(colors, text).flex_1().min_w_0().text_size(px(crate::theme::scaled_ui(11.))))
+                .when_some(branch, |s, branch| {
+                    let local = snapshot.local_branches.contains(&branch);
+                    let short = if local { branch.clone() } else { branch.split_once('/').map_or(branch.clone(), |(_, b)| b.to_owned()) };
+                    s.child(div().debug_selector(|| "git-checkout-head-branch".into()).child(
+                        Button::new("checkout-head-branch")
+                            .label(format!("Check out {short}"))
+                            .ghost()
+                            .xsmall()
+                            .disabled(self.git_busy)
+                            .tooltip(if local { "Switch to this branch: it's already at this commit" } else { "Start a local branch tracking this one: it's already at this commit" })
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                let operation = if local { Operation::Switch(branch.clone()) } else { Operation::SwitchRemote(branch.clone()) };
+                                s.git_operation(operation, cx)
+                            })),
+                    ))
+                }),
+        )
     }
 
     pub(super) fn git_diff_view(&self, path: &Path, staged: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {

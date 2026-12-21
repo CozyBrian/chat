@@ -45,7 +45,7 @@ impl Workspace {
         };
         let width = 460.;
         let at = point((window.viewport_size().width - px(width)) / 2., px(76.));
-        self.open_popover(PICKER, at, Corner::TopLeft, width, Some("Search this project’s Claude Code sessions…"), build, window, cx);
+        self.open_popover(PICKER, at, Anchor::TopLeft, width, Some("Search this project’s Claude Code sessions…"), build, window, cx);
         let Some(menu) = self.popup.clone() else { return };
         cx.spawn(async move |this, cx| {
             let load = cx.background_executor().spawn(async move {

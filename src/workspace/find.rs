@@ -25,11 +25,11 @@ impl Workspace {
     /// when the chat is showing, so typing carries on without a click.
     pub(super) fn give_back_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.return_focus.take() {
-            Some(handle) => handle.focus(window),
+            Some(handle) => handle.focus(window, cx),
             None if self.tabs.get(self.active).is_some_and(|t| t.kind == TabKind::Chat) => {
                 self.composer.update(cx, |c, cx| c.focus(window, cx));
             }
-            None => self.focus.focus(window),
+            None => self.focus.focus(window, cx),
         }
     }
 
@@ -39,8 +39,10 @@ impl Workspace {
             && let Some(edit) = self.edits.get(path)
         {
             // The editor's own find, which it opens when it has the keys.
-            edit.input.update(cx, |s, cx| s.focus(window, cx));
-            window.dispatch_action(Box::new(gpui_component::input::Search), cx);
+            edit.input.update(cx, |s, cx| {
+                s.focus(window, cx);
+                s.open_search(false, cx);
+            });
             return;
         }
         self.open_thread_find(window, cx);
