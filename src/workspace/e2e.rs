@@ -1942,7 +1942,8 @@ fn syncs_and_settles_conflicts(cx: &mut TestAppContext) {
     assert_eq!((block.current.trim(), block.incoming.trim()), ("2 * x", "x + x"));
     let file = util.clone();
     d.act(move |s, cx| s.settle_conflict(file, 0, block, Take::Incoming, cx));
-    d.wait("their side to be written", 30, |_| std::fs::read_to_string(&util).unwrap() == UTIL.replace("x * 2", "x + x"));
+    // Git checks it out with Windows' line ends where it's set to, and settling keeps them.
+    d.wait("their side to be written", 30, |_| std::fs::read_to_string(&util).unwrap().replace("\r\n", "\n") == UTIL.replace("x * 2", "x + x"));
     d.wait("the view to follow", 30, |d| d.read(|s| matches!(s.git_diffs.get(&key), Some(Ok(Diff::Conflict { text: Some(t) })) if !t.contains("<<<<<<<"))));
     d.wait("git to be free", 30, |d| git_is(d, &|_| true));
     let file = util.clone();
