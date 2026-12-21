@@ -1,3 +1,6 @@
+//! The browser tab's native view: a wry WebView placed over the window.
+//! Adapted from gpui-component 0.5's `webview` (dropped in 1.0), with chat's
+//! changes marked `(chat)`; see vendor/gpui-component/PATCHES.md.
 use std::{cell::Cell, ops::Deref, rc::Rc};
 
 use wry::{
@@ -11,7 +14,6 @@ use gpui::{
     ParentElement as _, Pixels, Render, Size, Style, Styled as _, Window, canvas, div,
 };
 
-use crate::PixelsExt;
 
 /// A webview based on wry WebView.
 ///
@@ -166,11 +168,6 @@ impl WebView {
         self.bounds
     }
 
-    /// Go back in the webview history.
-    pub fn back(&mut self) -> anyhow::Result<()> {
-        Ok(self.webview.evaluate_script("history.back();")?)
-    }
-
     /// Load a URL in the webview.
     pub fn load_url(&mut self, url: &str) {
         self.webview.load_url(url).unwrap();
@@ -240,13 +237,6 @@ impl WebViewElement {
     }
 }
 
-impl IntoElement for WebViewElement {
-    type Element = WebViewElement;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
 
 impl Element for WebViewElement {
     type RequestLayoutState = ();
@@ -298,8 +288,8 @@ impl Element for WebViewElement {
             let end = (end as f64 * scale).floor() / scale;
             (start, (end - start).max(0.))
         };
-        let (x, width) = inward(bounds.origin.x.as_f32(), (bounds.origin.x + bounds.size.width).as_f32());
-        let (y, height) = inward(bounds.origin.y.as_f32(), (bounds.origin.y + bounds.size.height).as_f32());
+        let (x, width) = inward(f32::from(bounds.origin.x), f32::from(bounds.origin.x + bounds.size.width));
+        let (y, height) = inward(f32::from(bounds.origin.y), f32::from(bounds.origin.y + bounds.size.height));
         self.view.place(x, y, width, height);
 
         // Create a hitbox to handle mouse event

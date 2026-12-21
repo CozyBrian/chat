@@ -172,7 +172,7 @@ pub fn parse<S: AsRef<str>>(lang: &str, lines: &[S]) -> Option<Parsed> {
     }
     register_extra_grammars();
     let mut highlighter = SyntaxHighlighter::new(lang);
-    highlighter.update(None, &Rope::from_str(&text));
+    highlighter.update(None, &Rope::from_str(&text), None);
     Some(Parsed { highlighter, starts, lens, len: text.len() })
 }
 

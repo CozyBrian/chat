@@ -244,7 +244,9 @@ impl Workspace {
             }
             (new > 0, new + upstream, tip)
         };
-        let button = super::chrome::rail_button(colors, "install-restart", IconName::ArrowDown, lit, count, None, cap)
+        // A build waiting to restart into is blue, as lit rail buttons are; new commits are rose.
+        let accent = if self.restart_pending { colors.blue } else { colors.rose };
+        let button = super::chrome::tinted_rail_button(colors, accent, "install-restart", IconName::ArrowDown, lit, count, None, cap)
             .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
             .on_click(cx.listener(|s, _, _, cx| s.install_and_restart(cx)));
         Some(button.into_any_element())

@@ -116,7 +116,7 @@ impl Workspace {
                 let at_bottom = {
                     let state = scroll.0.borrow();
                     let handle = &state.base_handle;
-                    -handle.offset().y >= handle.max_offset().height - px(48.)
+                    -handle.offset().y >= handle.max_offset().y - px(48.)
                 };
                 if at_bottom {
                     scroll.scroll_to_item(len.saturating_sub(1), ScrollStrategy::Bottom);
@@ -177,7 +177,7 @@ impl Workspace {
                     })
                     .collect()
             })
-            .track_scroll(scroll.clone())
+            .track_scroll(&scroll.clone())
             .map(own_axis)
             .size_full()
             .py_2()
@@ -342,7 +342,7 @@ impl Workspace {
             .hover(|s| s.bg(rgb(colors.hover)))
             .child(icon(Glyph::Zap).size(px(14.)).text_color(rgb(tint)))
             .when(!self.popover_open(SERVERS), |s| s.tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("Language servers").build(w, cx)));
-        Some(self.popover_trigger(SERVERS, trigger, Corner::BottomLeft, 260., None, servers_menu, cx).into_any_element())
+        Some(self.popover_trigger(SERVERS, trigger, Anchor::BottomLeft, 260., None, servers_menu, cx).into_any_element())
     }
 }
 

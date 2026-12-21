@@ -97,7 +97,7 @@ impl Workspace {
         let Some((thread, id, _, _)) = self.ask_cursor else { return };
         match self.ask_inputs.get(&(thread, id, field.to_string())) {
             Some(input) => input.update(cx, |i, cx| i.focus(window, cx)),
-            None => self.ask_focus.focus(window),
+            None => self.ask_focus.focus(window, cx),
         }
         cx.notify();
     }

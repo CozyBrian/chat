@@ -379,7 +379,7 @@ pub(super) fn pane_header(colors: Palette, glyph: impl Into<Icon>, path: &str, t
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .when(!dir.is_empty(), |s| {
-                    s.child(div().min_w_0().flex_shrink().overflow_hidden().text_ellipsis().text_color(rgb(colors.muted)).child(format!("{dir}/")))
+                    s.child(div().min_w_0().flex_shrink(1.).overflow_hidden().text_ellipsis().text_color(rgb(colors.muted)).child(format!("{dir}/")))
                 })
                 .child(div().flex_shrink_0().child(name.to_string())),
         )
@@ -576,10 +576,10 @@ fn code_cell(offset: Pixels, text: StyledText, guides: Guides, pick: Option<Pick
                 this.update(cx, |s, cx| {
                     s.place_cursor(&source, row, cx);
                     // ⌘-click on the Mac, Ctrl-click elsewhere, goes to definition.
-                    if !m.secondary() {
+                    if !m.secondary(cx) {
                         s.press_text(&source, e.position, e.click_count, m.shift, window, cx);
                     }
-                    match (m.secondary(), m.shift, m.alt || (if cfg!(target_os = "macos") { m.control } else { m.platform })) {
+                    match (m.secondary(cx), m.shift, m.alt || (if cfg!(target_os = "macos") { m.control } else { m.platform })) {
                     (true, true, false) => s.find_references_at(source, row, line, at, e.position, window, cx),
                     (true, false, false) => s.go_to_definition_at(source, row, line, at, e.position, window, cx),
                     (false, false, false) => s.pick_symbol(source, row, line, at, e.position, window, cx),
@@ -595,7 +595,7 @@ fn code_cell(offset: Pixels, text: StyledText, guides: Guides, pick: Option<Pick
                 if text.borrow().dragging {
                     return;
                 }
-                this.update(cx, |s, cx| s.hover_code(source, *row, line, at, e.modifiers.secondary(), e.position, cx)).ok();
+                this.update(cx, |s, cx| s.hover_code(source, *row, line, at, e.modifiers.secondary(cx), e.position, cx)).ok();
             })
             .on_hover(move |hovered: &bool, _, cx| {
                 if !*hovered {
@@ -807,7 +807,7 @@ impl Workspace {
             .child("Open with")
             .child(icon(IconName::ChevronDown).size(px(12.)));
         let path = path.to_path_buf();
-        self.popover_trigger(OPEN_WITH, trigger, Corner::TopRight, 220., None, move |s, _, _| {
+        self.popover_trigger(OPEN_WITH, trigger, Anchor::TopRight, 220., None, move |s, _, _| {
             super::chrome::open_with_entries(&s.editors, &path, false)
         }, cx)
     }
@@ -848,7 +848,7 @@ impl Workspace {
                     // A swipe moves one axis at a time, so code doesn't drift
                     // diagonally. Sideways ones are kept from the list beneath.
                     let (s1, k1, h1) = (store.clone(), key.clone(), hitbox.clone());
-                    window.on_mouse_event(move |e: &ScrollWheelEvent, phase, window, cx| {
+                    window.on_mouse_event(move |e: &ScrollEvent, phase, window, cx| {
                         if phase != DispatchPhase::Capture || !h1.should_handle_scroll(window) {
                             return;
                         }
@@ -1135,7 +1135,7 @@ impl Workspace {
         self.selection.borrow_mut().clear();
         self.code_text.borrow_mut().press_at(at, clicks, extend && same, false);
         // Away from the composer, so ⌘ C reaches the workspace.
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         cx.notify();
     }
 
@@ -1226,7 +1226,7 @@ impl Workspace {
             _ => self.line_selection = Some(LineSelection { source, anchor: n, head: n, dragging: true }),
         }
         // Away from the composer, so Escape reaches the workspace.
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         cx.notify();
     }
 

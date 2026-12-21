@@ -141,6 +141,9 @@ pub struct Settings {
     /// The font and size of open files and diffs; unset follows the code font.
     pub editor_font: Option<String>,
     pub editor_font_size: Option<f32>,
+    /// The font and size of terminals; unset follows the code font.
+    pub terminal_font: Option<String>,
+    pub terminal_font_size: Option<f32>,
     /// How messages sent during a running turn are delivered.
     pub follow_up_mode: FollowUpMode,
     /// How thinking and tool calls show in the transcript.
@@ -154,6 +157,8 @@ pub struct Settings {
     pub tab_width: Option<usize>,
     /// Whether code views draw indent guides; unset means they do.
     pub indent_guides: Option<bool>,
+    /// Whether editors wrap long lines to their width.
+    pub word_wrap: bool,
     /// When edited files are saved.
     pub save_mode: SaveMode,
     /// How long typing pauses before an edit is saved, with `AfterDelay`.
@@ -265,6 +270,7 @@ impl Settings {
         settings.ui_font_size = settings.ui_font_size.filter(|size| size.is_finite() && (11.0..=16.0).contains(size));
         settings.mono_font_size = settings.mono_font_size.filter(|size| size.is_finite() && (10.0..=16.0).contains(size));
         settings.editor_font_size = settings.editor_font_size.filter(|size| size.is_finite() && (10.0..=16.0).contains(size));
+        settings.terminal_font_size = settings.terminal_font_size.filter(|size| size.is_finite() && (10.0..=18.0).contains(size));
         settings.mono_font_weight = settings.mono_font_weight.filter(|w| (100..=900).contains(w) && w % 100 == 0);
         settings.tab_width = settings.tab_width.filter(|width| (1..=8).contains(width));
         settings.commit_box_height = settings.commit_box_height.filter(|h| h.is_finite() && *h >= COMMIT_BOX_MIN);

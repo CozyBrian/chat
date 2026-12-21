@@ -575,7 +575,7 @@ impl Workspace {
             .child(div().min_w_0().truncate().child(history.branch.clone().unwrap_or_else(|| "All branches".into())))
             .child(icon(IconName::ChevronDown).size(px(12.)).text_color(rgb(colors.muted)));
         let root = root.to_path_buf();
-        self.popover_trigger(BRANCH_MENU, trigger, Corner::TopLeft, 300., Some("Find a branch…"), move |s, weak, _| {
+        self.popover_trigger(BRANCH_MENU, trigger, Anchor::TopLeft, 300., Some("Find a branch…"), move |s, weak, _| {
             let Some(history) = s.histories.get(&root) else { return vec![] };
             let pick = |branch: Option<String>| {
                 let (weak, root) = (weak.clone(), root.clone());
@@ -677,7 +677,7 @@ impl Workspace {
                     .collect()
             }),
         )
-        .track_scroll(history.scroll.clone())
+        .track_scroll(&history.scroll.clone())
         .map(own_axis)
         .size_full();
         col().size_full().child(header).child(div().flex_1().min_h_0().child(list)).into_any_element()
@@ -828,7 +828,7 @@ impl Workspace {
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .child(div().flex_shrink_0().text_color(rgb(colors.text)).child(name.to_string()))
-                        .when(!dir.is_empty(), |s| s.child(div().min_w_0().flex_shrink().overflow_hidden().text_ellipsis().text_color(rgb(colors.quiet)).child(dir.to_string()))),
+                        .when(!dir.is_empty(), |s| s.child(div().min_w_0().flex_shrink(1.).overflow_hidden().text_ellipsis().text_color(rgb(colors.quiet)).child(dir.to_string()))),
                 )
                 .when_some(f.stat, |s, (a, d)| s.child(stat(colors, a, d)))
                 .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx))

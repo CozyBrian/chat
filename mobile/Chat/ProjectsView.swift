@@ -22,7 +22,7 @@ struct ProjectsView: View {
             }
         }
         // The list's own grouped background, behind the other states too.
-        .background(selection == nil ? Color(.systemGroupedBackground) : .clear)
+        .background(selection == nil ? Theme.well : Theme.sidebar)
         // The sidebar says whose projects these are in its Mac menu; no title beside it.
         .navigationTitle(selection == nil ? "Projects" : "")
         .navigationDestination(for: ProjectInfo.self) { ThreadsView(project: $0) }
@@ -136,6 +136,7 @@ struct ProjectsView: View {
             }
         }
         .listStyle(.sidebar)
+        .scrollContentBackground(.hidden)
         .refreshable { store.watch(project: selection.wrappedValue) }
     }
 
@@ -147,7 +148,7 @@ struct ProjectsView: View {
         .buttonStyle(.plain)
         .listRowBackground(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(chosen ? Color(.systemGray4).opacity(0.6) : .clear)
+                .fill(chosen ? Theme.sidebarSelection : .clear)
                 .padding(.horizontal, 8)
         )
         .accessibilityAddTraits(chosen ? .isSelected : [])
@@ -199,6 +200,7 @@ struct ProjectsView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .wellBackground()
         .refreshable { store.watch(project: nil) }
     }
 
@@ -227,6 +229,7 @@ struct ProjectsView: View {
                 }
             }
         }
+        .listRowBackground(Theme.card)
     }
 
     private func subtitle(_ p: ProjectInfo, needs: Bool) -> String {

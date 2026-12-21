@@ -31,7 +31,8 @@ impl Transcript {
     }
     /// How far it scrolls, as measured so far.
     pub(super) fn max_offset(&self) -> Size<Pixels> {
-        self.0.max_offset_for_scrollbar()
+        let max = self.0.max_offset_for_scrollbar();
+        size(max.x, max.y)
     }
     /// Show the end: the list lays out from it upwards on the next frame.
     pub(super) fn scroll_to_bottom(&self) {
@@ -147,7 +148,7 @@ impl Workspace {
                 .id("transcript")
                 .size_full()
                 // Any scroll up lets go of the end; reaching it again takes hold.
-                .on_scroll_wheel(cx.listener(|s, e: &ScrollWheelEvent, _, _| {
+                .on_scroll(cx.listener(|s, e: &ScrollEvent, _, _| {
                     let dy = e.delta.pixel_delta(px(16.)).y;
                     if dy > px(0.) {
                         s.follow = false;
@@ -163,7 +164,7 @@ impl Workspace {
                     s.code_text.borrow_mut().clear();
                     if s.selection.borrow_mut().press(e.position, e.click_count, e.modifiers.shift) {
                         // Away from the composer, so ⌘ C reaches the transcript.
-                        s.focus.focus(window);
+                        s.focus.focus(window, cx);
                     }
                     cx.notify();
                 }))
@@ -219,9 +220,9 @@ impl Workspace {
                 let view = self.transcript.bounds();
                 let visible = |p: &Point<Pixels>| p.y >= view.top() && p.y <= view.bottom();
                 let (corner, at) = match (end.filter(visible), start.filter(visible)) {
-                    (Some(end), _) => (Corner::TopLeft, point(end.x, end.y + px(6.))),
-                    (None, Some(start)) => (Corner::BottomLeft, point(start.x, start.y - px(6.))),
-                    (None, None) => (Corner::BottomRight, view.bottom_right() - point(px(16.), px(12.))),
+                    (Some(end), _) => (Anchor::TopLeft, point(end.x, end.y + px(6.))),
+                    (None, Some(start)) => (Anchor::BottomLeft, point(start.x, start.y - px(6.))),
+                    (None, None) => (Anchor::BottomRight, view.bottom_right() - point(px(16.), px(12.))),
                 };
                 s.child(
                     deferred(
@@ -327,8 +328,9 @@ impl Workspace {
     /// agent is working, what went wrong, and what the turn changed.
     fn transcript_footer(&self, colors: Palette, thread: &Thread, cx: &mut Context<Self>) -> Vec<Div> {
         let mut items = Vec::new();
+        let on_link = self.link_opener(cx);
         for (n, queued) in thread.queued.iter().enumerate() {
-            items.push(self.queued_block(colors, n, &queued.shown));
+            items.push(self.queued_block(colors, thread.id, n, queued, &on_link, cx));
         }
         if thread.state == ThreadState::Running {
             items.push(

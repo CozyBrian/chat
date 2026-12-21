@@ -676,7 +676,7 @@ impl RenderOnce for RetroMac {
             .w(px(WIDTH))
             .h(px(HEIGHT))
             .max_w_full()
-            .flex_shrink()
+            .flex_shrink(1.)
     }
 }
 
@@ -894,7 +894,7 @@ fn paint_screen(screen: &Screen, camera: &Camera, frame: &Frame, colors: Palette
             let shaped = window.text_system().shape_line(text, size, &runs, None);
             let center = camera.point(at);
             let origin = point(center.x - shaped.width / 2., center.y - size / 2.);
-            let _ = shaped.paint(origin, size, window, cx);
+            let _ = shaped.paint(origin, size, TextAlign::Left, None, window, cx);
         }
     }
 }

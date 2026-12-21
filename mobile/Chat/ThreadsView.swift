@@ -28,7 +28,7 @@ struct ThreadsView: View {
                     .contextMenu { menu(t) }
                     .listRowBackground(
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .fill(selection.wrappedValue == t.id ? Color(.systemGray5) : .clear)
+                            .fill(selection.wrappedValue == t.id ? Theme.selection : .clear)
                             .padding(.horizontal, 8)
                     )
                     .accessibilityAddTraits(selection.wrappedValue == t.id ? .isSelected : [])
@@ -38,12 +38,14 @@ struct ThreadsView: View {
                     Section(day) {
                         ForEach(items) { t in
                             NavigationLink(value: t.id) { row(t) }.contextMenu { menu(t) }
+                                .listRowBackground(Theme.card)
                         }
                     }
                 }
             }
         }
         .modifier(ListLook(plain: selection != nil))
+        .wellBackground()
         .overlay {
             if store.threads[project.key] == nil {
                 ProgressView()

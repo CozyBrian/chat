@@ -22,7 +22,10 @@ use gpui_component::{IconName, Sizable, input::{Input, InputState}};
 use std::sync::Arc;
 use super::ui::{icon, icon_button, row};
 
-const HEIGHT: f32 = 20.;
+/// The height of a row, from the terminal's font size.
+fn line_h() -> f32 {
+    crate::theme::terminal_line_height()
+}
 /// While output streams with the find bar open, look through the scrollback
 /// again at most this often; each look holds the terminal's lock.
 const REFIND: Duration = Duration::from_millis(150);
@@ -125,7 +128,7 @@ impl GridSize {
             num_lines: self.rows as u16,
             num_cols: self.cols as u16,
             cell_width: width as u16,
-            cell_height: HEIGHT as u16,
+            cell_height: line_h() as u16,
         }
     }
 }
@@ -295,7 +298,7 @@ impl TerminalView {
     fn cell(&self, position: Point<Pixels>) -> CellPoint {
         CellPoint::new(
             Line(
-                ((f32::from(position.y - self.bounds.origin.y) / HEIGHT).floor() as i32)
+                ((f32::from(position.y - self.bounds.origin.y) / line_h()).floor() as i32)
                     .clamp(0, self.size.rows as i32 - 1)
                     - self.term.lock().grid().display_offset() as i32,
             ),
@@ -572,7 +575,7 @@ impl TerminalView {
             find.matches.clear();
             find.current = None;
         }
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         cx.notify();
     }
 
@@ -755,7 +758,7 @@ impl TerminalView {
     fn edge_lines(&self) -> Option<i32> {
         let y = f32::from(self.drag_at.y);
         let (top, bottom) = (f32::from(self.bounds.top()), f32::from(self.bounds.bottom()));
-        let lines = |past: f32| (past / HEIGHT).ceil().clamp(1., 10.) as i32;
+        let lines = |past: f32| (past / line_h()).ceil().clamp(1., 10.) as i32;
         if y < top {
             Some(lines(top - y))
         } else if y > bottom {
@@ -883,7 +886,7 @@ impl TerminalView {
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.request_focus {
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
             self.request_focus = false;
         }
         if self.find.as_ref().is_some_and(|f| f.open && f.stale && f.found_at.elapsed() >= REFIND) {
@@ -938,10 +941,10 @@ impl Render for TerminalView {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|s, e: &MouseDownEvent, window, cx| {
-                            s.focus.focus(window);
+                            s.focus.focus(window, cx);
                             let point = s.cell(e.position);
                             // ⌘-click opens a link rather than starting a selection.
-                            if e.modifiers.secondary() {
+                            if e.modifiers.secondary(cx) {
                                 if let Some((_, url)) = s.link_at(point) {
                                     cx.open_url(&url);
                                     return;
@@ -962,11 +965,11 @@ impl Render for TerminalView {
                         }),
                     )
                     .on_modifiers_changed(cx.listener(|s, e: &ModifiersChangedEvent, _, cx| {
-                        s.hover_link(e.modifiers.secondary(), cx)
+                        s.hover_link(e.modifiers.secondary(cx), cx)
                     }))
                     .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
                         s.pointer = Some(e.position);
-                        s.hover_link(e.modifiers.secondary() && e.pressed_button.is_none(), cx);
+                        s.hover_link(e.modifiers.secondary(cx) && e.pressed_button.is_none(), cx);
                     }))
                     .on_hover(cx.listener(|s, hovered: &bool, _, cx| {
                         if !hovered {
@@ -975,10 +978,10 @@ impl Render for TerminalView {
                         }
                     }))
                     .when(self.link.is_some(), |s| s.cursor_pointer())
-                    .on_scroll_wheel(cx.listener(|s, e: &ScrollWheelEvent, _, cx| {
+                    .on_scroll(cx.listener(|s, e: &ScrollEvent, _, cx| {
                         let delta = match e.delta {
                             ScrollDelta::Lines(p) => p.y,
-                            ScrollDelta::Pixels(p) => f32::from(p.y) / HEIGHT,
+                            ScrollDelta::Pixels(p) => f32::from(p.y) / line_h(),
                         };
                         if s.term.lock().mode().contains(TermMode::ALT_SCREEN) {
                             let key = if delta > 0. { b"\x1bOA" } else { b"\x1bOB" };
@@ -994,12 +997,12 @@ impl Render for TerminalView {
                     .child(
                         canvas(
                             move |bounds, window, cx| {
-                                let font = crate::theme::mono_font();
+                                let font = crate::theme::terminal_font();
                                 let width = window
                                     .text_system()
                                     .advance(
                                         window.text_system().resolve_font(&font),
-                                        px(crate::theme::mono_size()),
+                                        px(crate::theme::terminal_size()),
                                         'm',
                                     )
                                     .map(|s| f32::from(s.width))
@@ -1008,7 +1011,7 @@ impl Render for TerminalView {
                                     s.bounds = bounds;
                                     s.cell_width = width;
                                     let size = GridSize {
-                                        rows: (f32::from(bounds.size.height) / HEIGHT)
+                                        rows: (f32::from(bounds.size.height) / line_h())
                                             .floor()
                                             .max(1.)
                                             as usize,
@@ -1058,7 +1061,7 @@ impl Render for TerminalView {
                                     let rows = s.size.rows;
                                     let cell_w = s.cell_width;
                                     let at = |row: i32, col: usize| {
-                                        bounds.origin + point(px(col as f32 * cell_w), px(row as f32 * HEIGHT))
+                                        bounds.origin + point(px(col as f32 * cell_w), px(row as f32 * line_h()))
                                     };
                                     // Matches on screen, by row: the columns each covers
                                     // (inclusive) and whether it's the lit one.
@@ -1169,13 +1172,13 @@ impl Render for TerminalView {
                                     }
                                     for (row, col, end, bg) in backgrounds {
                                         window.paint_quad(fill(
-                                            Bounds::new(at(row, col), size(px((end - col) as f32 * cell_w), px(HEIGHT))),
+                                            Bounds::new(at(row, col), size(px((end - col) as f32 * cell_w), px(line_h()))),
                                             rgb(bg),
                                         ));
                                     }
                                     for (row, col, end, lit) in tints {
                                         window.paint_quad(fill(
-                                            Bounds::new(at(row, col), size(px((end - col) as f32 * cell_w), px(HEIGHT))),
+                                            Bounds::new(at(row, col), size(px((end - col) as f32 * cell_w), px(line_h()))),
                                             if lit { current_tint } else { hit_tint },
                                         ));
                                     }
@@ -1186,8 +1189,8 @@ impl Render for TerminalView {
                                         for (x0, y0, x1, y1) in rects {
                                             let left = (f32::from(origin.x) + x0 * cell_w).round();
                                             let right = (f32::from(origin.x) + x1 * cell_w).round();
-                                            let top = (f32::from(origin.y) + y0 * HEIGHT).round();
-                                            let bottom = (f32::from(origin.y) + y1 * HEIGHT).round();
+                                            let top = (f32::from(origin.y) + y0 * line_h()).round();
+                                            let bottom = (f32::from(origin.y) + y1 * line_h()).round();
                                             window.paint_quad(fill(
                                                 Bounds::new(
                                                     point(px(left), px(top)),
@@ -1205,7 +1208,7 @@ impl Render for TerminalView {
                                         if text.is_empty() {
                                             continue;
                                         }
-                                        let mut font = crate::theme::mono_font();
+                                        let mut font = crate::theme::terminal_font();
                                         if style.bold {
                                             font.weight = FontWeight::BOLD;
                                         }
@@ -1226,22 +1229,22 @@ impl Render for TerminalView {
                                         };
                                         let line = window.text_system().shape_line(
                                             text.into(),
-                                            px(crate::theme::mono_size()),
+                                            px(crate::theme::terminal_size()),
                                             &[run],
                                             None,
                                         );
-                                        let _ = line.paint(at(row, col), px(HEIGHT), window, cx);
+                                        let _ = line.paint(at(row, col), px(line_h()), TextAlign::Left, None, window, cx);
                                     }
                                     if !s.marked.is_empty() && focus.is_focused(window) {
                                         let cursor = content.cursor.point;
                                         let origin = bounds.origin
                                             + point(
                                                 px(cursor.column.0 as f32 * s.cell_width),
-                                                px(cursor.line.0 as f32 * HEIGHT),
+                                                px(cursor.line.0 as f32 * line_h()),
                                             );
                                         let run = TextRun {
                                             len: s.marked.len(),
-                                            font: crate::theme::mono_font(),
+                                            font: crate::theme::terminal_font(),
                                             color: rgb(colors.code).into(),
                                             background_color: Some(rgb(colors.selected).into()),
                                             underline: Some(UnderlineStyle {
@@ -1253,11 +1256,11 @@ impl Render for TerminalView {
                                         };
                                         let line = window.text_system().shape_line(
                                             s.marked.clone().into(),
-                                            px(crate::theme::mono_size()),
+                                            px(crate::theme::terminal_size()),
                                             &[run],
                                             None,
                                         );
-                                        let _ = line.paint(origin, px(HEIGHT), window, cx);
+                                        let _ = line.paint(origin, px(line_h()), TextAlign::Left, None, window, cx);
                                     }
                                 });
                             },
@@ -1624,9 +1627,9 @@ impl EntityInputHandler for TerminalView {
             self.bounds.origin
                 + point(
                     px(cursor.column.0 as f32 * self.cell_width),
-                    px(cursor.line.0 as f32 * HEIGHT),
+                    px(cursor.line.0 as f32 * line_h()),
                 ),
-            size(px(self.cell_width), px(HEIGHT)),
+            size(px(self.cell_width), px(line_h())),
         ))
     }
     fn character_index_for_point(

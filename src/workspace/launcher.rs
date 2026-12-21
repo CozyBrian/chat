@@ -261,6 +261,7 @@ fn commands() -> Vec<(&'static str, Icon, Box<dyn Action>)> {
         ("Show Files", Glyph::Files.into(), Box::new(ShowFiles)),
         ("Toggle Threads Sidebar", IconName::PanelLeft.into(), Box::new(ToggleThreads)),
         ("Toggle Side Panel", IconName::PanelRight.into(), Box::new(ToggleSide)),
+        ("Toggle Word Wrap", Glyph::FileText.into(), Box::new(ToggleWordWrap)),
         ("Next Tab", IconName::ChevronRight.into(), Box::new(NextTab)),
         ("Previous Tab", IconName::ChevronLeft.into(), Box::new(PreviousTab)),
         ("Close Tab", IconName::Close.into(), Box::new(CloseTab)),
@@ -800,7 +801,7 @@ impl Workspace {
                             .when(n != selected, |s| s.hover(|s| s.bg(rgb(colors.hover))))
                             .child(icon(glyph).text_color(rgb(tint)))
                             // Its name in the code font, its whereabouts after in the interface's.
-                            .child(div().flex_shrink().min_w(px(40.)).truncate().mono_font().text_color(rgb(colors.text)).child(f.name.clone()))
+                            .child(div().flex_shrink(1.).min_w(px(40.)).truncate().mono_font().text_color(rgb(colors.text)).child(f.name.clone()))
                             .child(div().flex_1().min_w_0().truncate().text_color(rgb(colors.quiet)).child(f.detail.clone()))
                             .on_click(move |_, window, cx| {
                                 weak.update(cx, |s, cx| s.launcher_pick(Some(n), window, cx)).ok();
@@ -809,7 +810,7 @@ impl Workspace {
                 })
                 .collect()
         })
-        .track_scroll(symbols.scroll.clone())
+        .track_scroll(&symbols.scroll.clone())
         .map(own_axis)
         .py_1()
         .size_full();

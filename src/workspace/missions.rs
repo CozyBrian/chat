@@ -79,7 +79,7 @@ impl Workspace {
             if !self.mission_ui.shaking {
                 self.mission_ui.entry.clear();
             }
-            self.mission_ui.focus.focus(window);
+            self.mission_ui.focus.focus(window, cx);
             cx.notify();
         }
     }
@@ -222,11 +222,9 @@ impl Workspace {
                 .size(px(6.))
                 .rounded_full()
                 .bg(rgb(if due { colors.red } else { colors.orange }));
-            if due {
-                dot.with_animation("mission-due", Animation::new(Duration::from_millis(1600)).repeat().with_easing(pulsating_between(0.35, 1.)), |d, t| d.opacity(t))
-                    .into_any_element()
-            } else {
-                dot.into_any_element()
+            match due.then(|| self.pulse_phase(Duration::from_millis(1600))).flatten() {
+                Some(t) => dot.opacity(pulsating_between(0.35, 1.)(t)).into_any_element(),
+                None => dot.into_any_element(),
             }
         });
         let button = div()
@@ -262,7 +260,7 @@ impl Workspace {
         Some(
             deferred(
                 anchored()
-                    .anchor(Corner::BottomLeft)
+                    .anchor(Anchor::BottomLeft)
                     .position(at.unwrap_or_default())
                     .snap_to_window_with_margin(px(8.))
                     .child(self.mission_card(mission, cx)),

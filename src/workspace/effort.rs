@@ -171,7 +171,7 @@ impl Workspace {
                             .and_then(|w| w.read(cx).setting(Role::Model).map(|m| composer_view::choices(m, weak.clone(), false)))
                             .unwrap_or_default()
                     });
-                    s.open_popover("model", Point::default(), Corner::BottomRight, 300., None, build, window, cx);
+                    s.open_popover("model", Point::default(), Anchor::BottomRight, 300., None, build, window, cx);
                 }))
         });
         Some(

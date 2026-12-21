@@ -4,6 +4,7 @@ mod ask;
 mod saved_tabs;
 mod browser;
 mod browser_agent;
+mod webview;
 mod canvas_view;
 mod dev_servers;
 mod served;
@@ -67,9 +68,9 @@ use crate::{
 };
 use futures::StreamExt;
 use gpui::{prelude::FluentBuilder, *};
-use gpui_component::{input::InputState, resizable::ResizableState};
+use gpui_component::{input::{InputState, Textarea, TextareaState}, resizable::ResizableState};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
@@ -79,9 +80,11 @@ use std::{
 actions!(
     chat,
     [
+        About,
         Quit,
         ToggleThreads,
         ToggleSide,
+        ToggleWordWrap,
         NewThread,
         NewWindow,
         AddProject,
@@ -249,6 +252,12 @@ pub struct Workspace {
     /// Whether the window has focus: a thread that finishes while it doesn't
     /// hasn't been seen, even if it's the one showing.
     window_active: bool,
+    /// Set while drawing when something on show breathes (an agent at work, a
+    /// mission due), so `tick_pulses` keeps frames coming for it.
+    pulsing: Cell<bool>,
+    pulse_ticker: Option<Task<()>>,
+    /// Where every pulse's beat is counted from, so they breathe together.
+    pulse_epoch: Instant,
     settings: Settings,
     projects: Vec<Project>,
     project: usize,
@@ -345,6 +354,8 @@ pub struct Workspace {
     thread_scroll: ScrollHandle,
     /// The right panel's page (context or files) and the Git changes list.
     side_scroll: ScrollHandle,
+    /// The Files page's list of open tabs, scrolled apart from the tree.
+    open_tabs_scroll: ScrollHandle,
     git_changes_scroll: ScrollHandle,
     commands_dismissed: bool,
     /// Empty the composer on the next render, outside the action that sent it.
@@ -361,7 +372,7 @@ pub struct Workspace {
     tasks: Vec<crate::task::Task>,
     subagent_scroll: ScrollHandle,
     /// The composers of open child tabs, by the child's saved id.
-    child_inputs: HashMap<i64, Entity<InputState>>,
+    child_inputs: HashMap<i64, Entity<TextareaState>>,
     child_scroll: ScrollHandle,
     /// Keep the transcript pinned to its end as output streams in. Scrolling up
     /// lets go; scrolling back to the end, sending, or switching threads takes hold again.
@@ -374,10 +385,10 @@ pub struct Workspace {
     popup: Option<Entity<Menu>>,
     popup_position: Point<Pixels>,
     /// The popover's corner that sits at `popup_position`: menus low in the window open upward.
-    popup_corner: Corner,
+    popup_corner: Anchor,
     popup_anchor: Option<&'static str>,
     /// The editor the code menu was opened over, which gets focus back when it closes.
-    menu_editor: Option<Entity<gpui_component::input::InputState>>,
+    menu_editor: Option<Entity<gpui_component::input::EditorState>>,
     /// When the popover opened, and the point on its trigger its drop grows from.
     popup_opened: Instant,
     popup_from: Point<Pixels>,
@@ -448,7 +459,7 @@ pub struct Workspace {
     /// Worktrees picked in the Changes page, by thread and project folder. They
     /// win over what the thread's agent reported until it reports again.
     git_picks: HashMap<(Option<usize>, PathBuf), PathBuf>,
-    commit_message: Entity<InputState>,
+    commit_message: Entity<TextareaState>,
     clear_commit_message: Option<String>,
     /// An undone commit's message, to put back in an empty commit box.
     restore_commit_message: Option<String>,
@@ -632,7 +643,7 @@ impl Workspace {
         let history_search = cx.new(|cx| InputState::new(window, cx).placeholder("Find commits"));
         cx.subscribe(&history_search, |s, _, e: &gpui_component::input::InputEvent, cx| match e {
             gpui_component::input::InputEvent::Change => cx.notify(),
-            gpui_component::input::InputEvent::PressEnter { secondary } => s.next_commit_match(*secondary, cx),
+            gpui_component::input::InputEvent::PressEnter { secondary, .. } => s.next_commit_match(*secondary, cx),
             _ => {}
         })
         .detach();
@@ -726,6 +737,7 @@ impl Workspace {
             command_scroll: ScrollHandle::new(),
             thread_scroll: ScrollHandle::new(),
             side_scroll: ScrollHandle::new(),
+            open_tabs_scroll: ScrollHandle::new(),
             git_changes_scroll: ScrollHandle::new(),
             commands_dismissed: false,
             clear_composer: false,
@@ -742,7 +754,7 @@ impl Workspace {
             side_panels: cx.new(|_| ResizableState::default()),
             popup: None,
             popup_position: Point::default(),
-            popup_corner: Corner::TopLeft,
+            popup_corner: Anchor::TopLeft,
             popup_anchor: None,
             menu_editor: None,
             popup_opened: Instant::now(),
@@ -846,6 +858,9 @@ impl Workspace {
             limits: HashMap::new(),
             commit_height_unsaved: false,
             window_active: window.is_window_active(),
+            pulsing: Cell::new(false),
+            pulse_ticker: None,
+            pulse_epoch: Instant::now(),
             editors: Rc::default(),
             missions: crate::missions::Missions::from_saved(store.as_ref().map(|s| s.load_missions()).unwrap_or_default()),
             tasks: store.as_ref().map(|s| s.load_tasks()).unwrap_or_default(),
@@ -889,6 +904,7 @@ impl Workspace {
             cx,
         );
         crate::theme::set_editor_font(workspace.settings.editor_font.as_deref(), workspace.settings.editor_font_size, cx);
+        crate::theme::set_terminal_font(workspace.settings.terminal_font.as_deref(), workspace.settings.terminal_font_size, cx);
         syntax::set_indentation(
             workspace.settings.tab_width.unwrap_or(syntax::DEFAULT_TAB_WIDTH),
             workspace.settings.indent_guides.unwrap_or(true),
@@ -914,6 +930,8 @@ impl Workspace {
         workspace.find_own_repo(cx);
         cx.observe_window_activation(window, |s, window, cx| {
             s.window_active = window.is_window_active();
+            // Pulses hold still behind other windows and breathe again on return.
+            cx.notify();
             // Leaving the window is a change of focus too.
             if !s.window_active && s.settings.save_mode == SaveMode::FocusChange {
                 s.save_all_edits(cx);
@@ -1941,23 +1959,33 @@ impl Workspace {
     }
     /// Read an open file's gutter marks and blame off the main thread.
     pub(super) fn load_file_git(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.load_files_git(vec![path], cx);
+    }
+    /// The same for several files, read one after another in a single task:
+    /// each read runs a few git processes, and a refresh with many tabs open
+    /// reading them all at once ran out of file descriptors.
+    pub(super) fn load_files_git(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
         cx.spawn(async move |this, cx| {
-            let read = path.clone();
-            let info = cx.background_executor().spawn(async move { crate::git::file_info(&read) }).await;
+            let infos = cx.background_executor().spawn(async move { paths.into_iter().map(|p| { let info = crate::git::file_info(&p); (p, info) }).collect::<Vec<_>>() }).await;
             let _ = this.update(cx, |s, cx| {
-                // The tab may have closed meanwhile.
-                if !s.files.contains_key(&path) {
-                    return;
+                for (path, info) in infos {
+                    // The tab may have closed meanwhile.
+                    if !s.files.contains_key(&path) {
+                        continue;
+                    }
+                    // Changes still there stay open; the rest close.
+                    if let Some(open) = s.hunks_open.get_mut(&path) {
+                        let hunks = info.as_ref().map(|i| i.hunks.as_slice()).unwrap_or_default();
+                        open.retain(|start| hunks.iter().any(|h| h.new.start == *start && !h.old.is_empty()));
+                    }
+                    match info {
+                        Some(info) => s.file_git.insert(path, Rc::new(info)),
+                        None => s.file_git.remove(&path),
+                    };
                 }
-                // Changes still there stay open; the rest close.
-                if let Some(open) = s.hunks_open.get_mut(&path) {
-                    let hunks = info.as_ref().map(|i| i.hunks.as_slice()).unwrap_or_default();
-                    open.retain(|start| hunks.iter().any(|h| h.new.start == *start && !h.old.is_empty()));
-                }
-                match info {
-                    Some(info) => s.file_git.insert(path, Rc::new(info)),
-                    None => s.file_git.remove(&path),
-                };
                 cx.notify();
             });
         })
@@ -2012,7 +2040,7 @@ impl Workspace {
             }
             entries
         });
-        self.open_popover(TERMINAL_BUTTON, Point::default(), Corner::TopRight, 240., None, build, window, cx);
+        self.open_popover(TERMINAL_BUTTON, Point::default(), Anchor::TopRight, 240., None, build, window, cx);
     }
     fn close(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.tabs.get(index).is_none_or(Tab::fixed) {
@@ -2237,7 +2265,7 @@ impl Workspace {
         &mut self,
         anchor: &'static str,
         fallback: Point<Pixels>,
-        corner: Corner,
+        corner: Anchor,
         width: f32,
         search: Option<&str>,
         build: popover::Builder,
@@ -2266,15 +2294,15 @@ impl Workspace {
                 // A file's code: the caret stays in it.
                 editor.update(cx, |i, cx| i.focus(window, cx));
             } else if s.prefs_window == Some(window.window_handle()) {
-                s.prefs_focus.focus(window);
+                s.prefs_focus.focus(window, cx);
             } else if s.main_window.is_some_and(|main| main != window.window_handle()) {
                 // A detached file's window: back to its code.
-                s.focus.focus(window);
+                s.focus.focus(window, cx);
             } else if s.renaming.is_some() || s.creating.is_some() {
                 // The menu's item has just put the caret in the name field.
             } else if s.dismissed.is_some_and(|(a, _)| a == lsp::LOCATIONS) {
                 // Back to the code the list was opened from.
-                s.focus.focus(window);
+                s.focus.focus(window, cx);
             } else {
                 s.composer.update(cx, |c, cx| c.focus(window, cx));
             }
@@ -2291,10 +2319,12 @@ impl Workspace {
             .get(anchor)
             .filter(|_| painted_here)
             .map(|b| match corner {
-                Corner::TopLeft => b.bottom_left() + point(px(0.), px(4.)),
-                Corner::TopRight => b.bottom_right() + point(px(0.), px(4.)),
-                Corner::BottomLeft => b.origin - point(px(0.), px(4.)),
-                Corner::BottomRight => b.top_right() - point(px(0.), px(4.)),
+                Anchor::TopLeft => b.bottom_left() + point(px(0.), px(4.)),
+                Anchor::TopRight => b.bottom_right() + point(px(0.), px(4.)),
+                Anchor::BottomLeft => b.origin - point(px(0.), px(4.)),
+                Anchor::BottomRight => b.top_right() - point(px(0.), px(4.)),
+                // Menus open from a corner; the edge centres aren't used.
+                _ => b.bottom_left() + point(px(0.), px(4.)),
             })
             .unwrap_or(fallback);
         // The drop grows from the trigger's edge that faces the menu.
@@ -2304,8 +2334,9 @@ impl Workspace {
             .get(anchor)
             .filter(|_| painted_here)
             .map(|b| match corner {
-                Corner::TopLeft | Corner::TopRight => point(b.center().x, b.bottom() - px(4.)),
-                Corner::BottomLeft | Corner::BottomRight => point(b.center().x, b.top() + px(4.)),
+                Anchor::TopLeft | Anchor::TopRight => point(b.center().x, b.bottom() - px(4.)),
+                Anchor::BottomLeft | Anchor::BottomRight | Anchor::BottomCenter => point(b.center().x, b.top() + px(4.)),
+                _ => point(b.center().x, b.bottom() - px(4.)),
             })
             .unwrap_or(fallback);
         self.popup_opened = Instant::now();
@@ -2443,9 +2474,49 @@ impl Workspace {
     }
 }
 
+/// How often a pulse is redrawn. Each frame redraws the whole window, so
+/// following the display (up to 120Hz) would keep the CPU busy for as long as
+/// an agent works; 30 frames a second still reads as a smooth breath.
+const PULSE_FRAME: Duration = Duration::from_millis(33);
+
+impl Workspace {
+    /// How far through a beat of `period` the pulses are, from 0 to 1, or
+    /// `None` when they should hold still: behind other windows nobody is
+    /// watching, and redrawing for them would only drain the battery.
+    fn pulse_phase(&self, period: Duration) -> Option<f32> {
+        if !self.window_active {
+            return None;
+        }
+        self.pulsing.set(true);
+        let beat = period.as_secs_f32();
+        Some(self.pulse_epoch.elapsed().as_secs_f32() % beat / beat)
+    }
+
+    /// Keeps frames coming, at `PULSE_FRAME`, while a pulse was drawn this
+    /// frame, and stops them once none is.
+    fn tick_pulses(&mut self, cx: &mut Context<Self>) {
+        if !self.pulsing.get() {
+            self.pulse_ticker = None;
+            return;
+        }
+        if self.pulse_ticker.is_some() {
+            return;
+        }
+        self.pulse_ticker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PULSE_FRAME).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_component::resizable::{h_resizable, resizable_panel};
+        self.pulsing.set(false);
         self.main_window.get_or_insert(window.window_handle());
         if self.main_window == Some(window.window_handle()) {
             self.sync_browsers(cx);
@@ -2460,9 +2531,11 @@ impl Render for Workspace {
         browser::reclaim_keys(window);
         // With nothing focused, keys would stop at the window root; the workspace takes them instead.
         if window.focused(cx).is_none() {
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
         }
         self.prepare_ask_inputs(window, cx);
+        // Thread links in what's drawn show each thread's name now.
+        md::set_thread_names(self.projects.iter().flat_map(|p| &p.threads).filter_map(|t| Some((t.stored?, t.title.clone()))).collect());
         if std::mem::take(&mut self.focus_ask) {
             // Not while a message is being typed: the card can wait for a click or Tab.
             let typing = self.composer.read(cx).is_focused(window) && !self.composer.read(cx).value().trim().is_empty();
@@ -2546,7 +2619,7 @@ impl Render for Workspace {
         } else {
             body
         };
-        ui::col()
+        let root = ui::col()
             .relative()
             .size_full()
             .bg(rgb(colors.background))
@@ -2567,6 +2640,7 @@ impl Render for Workspace {
                 s.side_open = !s.side_open;
                 cx.notify();
             }))
+            .on_action(cx.listener(|s, _: &ToggleWordWrap, window, cx| s.toggle_word_wrap(window, cx)))
             .on_action(cx.listener(|s, _: &CloseTab, _, cx| s.close(s.active, cx)))
             .on_action(cx.listener(|s, _: &Save, _, cx| {
                 if let Some(TabKind::File(path)) = s.tabs.get(s.active).map(|t| t.kind.clone()) {
@@ -2614,14 +2688,14 @@ impl Render for Workspace {
             .on_action(cx.listener(|s, _: &GoToSymbolInFile, window, cx| s.open_launcher_with("@", window, cx)))
             .on_mouse_move(cx.listener(|s, _: &MouseMoveEvent, window, _| s.pointer_window = Some(window.window_handle())))
             // Letting go of ⌘ takes the link away from the word under the pointer.
-            .on_modifiers_changed(cx.listener(|s, e: &ModifiersChangedEvent, _, cx| s.lsp_modifiers(e.modifiers.secondary(), cx)))
+            .on_modifiers_changed(cx.listener(|s, e: &ModifiersChangedEvent, _, cx| s.lsp_modifiers(e.modifiers.secondary(cx), cx)))
             // A click is the natural way to get the keys back, so it always does.
             .capture_any_mouse_down(|_, window, _| browser::reclaim_keys(window))
             // Escape interrupts the agent, as the transcript says it will.
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, window, cx| {
                 let key = e.keystroke.key.as_str();
                 // ⌘ C copies the transcript's selection once a click there took focus from the composer.
-                if key == "c" && e.keystroke.modifiers.secondary() && s.focus.is_focused(window) {
+                if key == "c" && e.keystroke.modifiers.secondary(cx) && s.focus.is_focused(window) {
                     // What's selected in a hover card comes first: it was selected last.
                     let card = s.servers.card_selection.borrow().text().filter(|_| s.servers.hover.is_some());
                     if let Some(text) = card.or_else(|| s.code_text_selected()).or_else(|| s.selection.borrow().text()) {
@@ -2632,7 +2706,7 @@ impl Render for Workspace {
                 // Typing or pasting with nothing else taking keys starts the message in the composer.
                 let m = e.keystroke.modifiers;
                 // ⌘ alone, or Ctrl alone off the Mac.
-                let only_secondary = m.secondary() && !(m.alt || m.shift || m.function) && !(if cfg!(target_os = "macos") { m.control } else { m.platform });
+                let only_secondary = m.secondary(cx) && !(m.alt || m.shift || m.function) && !(if cfg!(target_os = "macos") { m.control } else { m.platform });
                 // ⌘ ⌫ on the Files page sends the row last clicked to the Trash
                 // (Ctrl ⌫, or Delete, on Windows).
                 let trash_key = (key == "backspace" && only_secondary) || (cfg!(windows) && key == "delete" && !m.modified());
@@ -2719,7 +2793,7 @@ impl Render for Workspace {
                 root.child(
                     deferred(
                         anchored()
-                            .anchor(Corner::BottomRight)
+                            .anchor(Anchor::BottomRight)
                             .position(at.unwrap_or_default())
                             .snap_to_window_with_margin(px(8.))
                             .child(view),
@@ -2732,7 +2806,7 @@ impl Render for Workspace {
                 root.child(
                     deferred(
                         anchored()
-                            .anchor(Corner::BottomLeft)
+                            .anchor(Anchor::BottomLeft)
                             .position(at.unwrap_or_default())
                             .snap_to_window_with_margin(px(8.))
                             .child(self.remote_view(cx)),
@@ -2745,7 +2819,7 @@ impl Render for Workspace {
                 root.child(
                     deferred(
                         anchored()
-                            .anchor(Corner::BottomRight)
+                            .anchor(Anchor::BottomRight)
                             .position(at.unwrap_or_default())
                             .snap_to_window_with_margin(px(8.))
                             .child(view),
@@ -2758,7 +2832,7 @@ impl Render for Workspace {
                 root.child(
                     deferred(
                         anchored()
-                            .anchor(Corner::BottomRight)
+                            .anchor(Anchor::BottomRight)
                             .position(at.unwrap_or_default())
                             .snap_to_window_with_margin(px(8.))
                             .child(view),
@@ -2770,7 +2844,7 @@ impl Render for Workspace {
                 root.child(
                     deferred(
                         anchored()
-                            .anchor(Corner::TopLeft)
+                            .anchor(Anchor::TopLeft)
                             .position(self.create_position)
                             .snap_to_window_with_margin(px(8.))
                             .child(view),
@@ -2782,7 +2856,7 @@ impl Render for Workspace {
                 root.child(
                     deferred(
                         anchored()
-                            .anchor(Corner::TopLeft)
+                            .anchor(Anchor::TopLeft)
                             .position(self.rename_position)
                             .snap_to_window_with_margin(px(8.))
                             .child(view),
@@ -2796,8 +2870,8 @@ impl Render for Workspace {
             .when_some(self.comment.as_ref().filter(|c| !c.in_transcript()), |root, pending| {
                 let viewport = window.viewport_size();
                 let (corner, at) = match pending.at() {
-                    Some(at) => (Corner::TopLeft, at + point(px(4.), px(12.))),
-                    None => (Corner::BottomLeft, point((viewport.width - px(340.)) / 2., viewport.height - px(130.))),
+                    Some(at) => (Anchor::TopLeft, at + point(px(4.), px(12.))),
+                    None => (Anchor::BottomLeft, point((viewport.width - px(340.)) / 2., viewport.height - px(130.))),
                 };
                 root.child(
                     deferred(anchored().anchor(corner).position(at).snap_to_window_with_margin(px(8.)).child(self.comment_box(pending, cx)))
@@ -2808,7 +2882,9 @@ impl Render for Workspace {
             .when_some(self.mission_overlay(cx), |root, card| root.child(card))
             .when_some(self.toast_view(cx), |root, toast| root.child(toast))
             .when_some(self.confetti_overlay(), |root, burst| root.child(burst))
-            .children(self.window_overlays(window.window_handle(), cx))
+            .children(self.window_overlays(window.window_handle(), cx));
+        self.tick_pulses(cx);
+        root
     }
 }
 

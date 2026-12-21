@@ -360,12 +360,6 @@ pub fn selectable(state: &Shared, key: Key, layout: TextLayout, text: impl Into<
     Selectable { key, child, layout, text: text.into(), state: state.clone(), color, cursor: true }
 }
 
-impl IntoElement for Selectable {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
 
 impl Element for Selectable {
     type RequestLayoutState = ();
@@ -472,7 +466,7 @@ fn paint_flag(window: &mut Window, cx: &mut App, at: Point<Pixels>, line: Pixels
     );
     let glyph_side = px(8.);
     let glyph = Bounds::new(point(cloth.left() + pole + (cloth_w - pole - glyph_side) / 2., cloth.top() + (cloth_h - glyph_side) / 2.), size(glyph_side, glyph_side));
-    let _ = window.paint_svg(glyph, crate::icons::Glyph::Message.path(), TransformationMatrix::unit(), quote.glyph, cx);
+    let _ = window.paint_svg(glyph, crate::icons::Glyph::Message.path(), None, TransformationMatrix::unit(), quote.glyph, cx);
 }
 
 /// Rectangles covering `range` of the laid-out text, a line at a time.
