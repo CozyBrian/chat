@@ -313,6 +313,18 @@ impl Workspace {
         Duration::from_millis(self.settings.save_delay_ms.unwrap_or(preferences::DEFAULT_SAVE_DELAY).clamp(100, 60_000))
     }
 
+    /// Wrap long lines in every open editor, or stop, and keep the choice.
+    pub(super) fn toggle_word_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let wrap = !self.settings.word_wrap;
+        self.settings.word_wrap = wrap;
+        let _ = self.settings.save();
+        for edit in self.edits.values() {
+            edit.input.update(cx, |s, cx| s.set_soft_wrap(wrap, window, cx));
+        }
+        cx.set_menus(crate::app_menus(wrap));
+        cx.notify();
+    }
+
     /// Whether `path` is open in an editor.
     pub(super) fn editing(&self, path: &Path) -> bool {
         self.edits.contains_key(path)
@@ -334,9 +346,10 @@ impl Workspace {
             let text = file.text.clone();
             let language = syntax::language(&path.to_string_lossy()).unwrap_or("text");
             let tab = TabSize { tab_size: syntax::tab_width(), hard_tabs: hard_tabs(&text) };
+            let wrap = self.settings.word_wrap;
             let mut hooks = None;
             let input = cx.new(|cx| {
-                let mut state = EditorState::new(window, cx).language(language).line_number(true).folding(false).tab_size(tab).soft_wrap(false);
+                let mut state = EditorState::new(window, cx).language(language).line_number(true).folding(false).tab_size(tab).soft_wrap(wrap);
                 state.set_value(text.clone(), window, cx);
                 hooks = Some(Hooks::new(&mut state, cx));
                 state

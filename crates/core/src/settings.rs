@@ -157,6 +157,8 @@ pub struct Settings {
     pub tab_width: Option<usize>,
     /// Whether code views draw indent guides; unset means they do.
     pub indent_guides: Option<bool>,
+    /// Whether editors wrap long lines to their width.
+    pub word_wrap: bool,
     /// When edited files are saved.
     pub save_mode: SaveMode,
     /// How long typing pauses before an edit is saved, with `AfterDelay`.

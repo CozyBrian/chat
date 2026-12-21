@@ -381,7 +381,8 @@ impl Workspace {
         }
     }
 
-    pub(super) fn queued_block(&self, colors: Palette, n: usize, text: &SharedString) -> Div {
+    pub(super) fn queued_block(&self, colors: Palette, thread: usize, n: usize, queued: &crate::model::QueuedMessage, on_link: &md::OnLink, cx: &mut Context<Self>) -> Div {
+        let from = self.sender_row(colors, thread, usize::MAX - n, &queued.from, cx);
         col()
             .mt_2()
             .px_3()
@@ -391,8 +392,13 @@ impl Workspace {
             .border_1()
             .border_color(rgb(colors.border))
             .bg(rgb(colors.panel))
-            .child(div().text_size(px(crate::theme::scaled_ui(11.))).text_color(rgb(colors.quiet)).child("Queued"))
-            .child(md::render(SharedString::from(format!("queued-{n}")), text, md::Breaks::Hard, colors, mono(), px(crate::theme::mono_size()), None, None))
+            .child(
+                row()
+                    .gap(px(6.))
+                    .child(div().flex_shrink_0().text_size(px(crate::theme::scaled_ui(11.))).text_color(rgb(colors.quiet)).child("Queued"))
+                    .when_some(from, |s, from| s.min_w_0().child(from.px_0().min_w_0())),
+            )
+            .child(md::render(SharedString::from(format!("queued-{n}")), &queued.shown, md::Breaks::Hard, colors, mono(), px(crate::theme::mono_size()), None, Some(on_link.clone())))
     }
 
     /// Thought progress stays one row tall. Each short vertical marker stands
@@ -1165,6 +1171,9 @@ impl Workspace {
                     this.update(cx, |s, cx| s.open_at(path, lines, cx)).ok();
                 }
                 Some((path, _)) if path.exists() => cx.reveal_path(&path),
+                _ if let Some(row) = md::thread_link(url) => {
+                    this.update(cx, |s, cx| s.open_thread_row(row, cx)).ok();
+                }
                 // Some other app's scheme, such as `vscode://` or `zed://`.
                 _ if url.contains("://") => cx.open_url(url),
                 _ => {}

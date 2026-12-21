@@ -328,8 +328,9 @@ impl Workspace {
     /// agent is working, what went wrong, and what the turn changed.
     fn transcript_footer(&self, colors: Palette, thread: &Thread, cx: &mut Context<Self>) -> Vec<Div> {
         let mut items = Vec::new();
+        let on_link = self.link_opener(cx);
         for (n, queued) in thread.queued.iter().enumerate() {
-            items.push(self.queued_block(colors, n, &queued.shown));
+            items.push(self.queued_block(colors, thread.id, n, queued, &on_link, cx));
         }
         if thread.state == ThreadState::Running {
             items.push(

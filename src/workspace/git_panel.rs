@@ -605,6 +605,29 @@ impl Workspace {
         })
         .detach();
     }
+    /// `git init` a folder that isn't in a repository yet.
+    fn git_init(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        if self.git_busy {
+            return;
+        }
+        self.git_busy = true;
+        self.git_revision += 1;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let target = folder.clone();
+            let result = cx.background_executor().spawn(async move { git::init(&target) }).await;
+            let _ = this.update(cx, |s, cx| {
+                s.git_busy = false;
+                s.git_revision += 1;
+                if let Err(error) = result {
+                    s.git_failed(folder, "Init", error, cx);
+                }
+                s.refresh_git(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
     pub(super) fn git_operation(&mut self, operation: Operation, cx: &mut Context<Self>) {
         if self.git_busy {
             return;
@@ -1551,7 +1574,15 @@ impl Workspace {
             Some(Err(error)) => {
                 return page
                     .child(row().h(px(34.)).pl_3().pr_1().children(self.folder_picker(colors, cx)))
-                    .child(empty(colors, Glyph::Branch, "Git unavailable", error.clone()));
+                    .child(empty(colors, Glyph::Branch, "Git unavailable", error.clone()).when(error.contains("not a git repository"), |s| {
+                        let busy = self.git_busy;
+                        s.child(
+                            div().pt_2().child(
+                                bar_button(colors, "git-init", None, if busy { "Initializing…" } else { "Initialize Repository" }, !busy)
+                                    .when(!busy, |s| s.on_click(cx.listener(move |s, _, _, cx| s.git_init(tree.clone(), cx)))),
+                            ),
+                        )
+                    }));
             }
             Some(Ok(s)) => s,
         };
@@ -1834,9 +1865,10 @@ impl Workspace {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .px(px(14.))
-                    .pt(px(12.))
-                    .pb(px(6.))
+                    // The textarea pads its own text 10px across and 8px down,
+                    // so this only makes up the rest: 14px in, 12px from the top.
+                    .px(px(4.))
+                    .pt(px(4.))
                     .debug_selector(|| "commit-field".into())
                     // Commit messages are set in the code font, as in a terminal.
                     .mono_font()

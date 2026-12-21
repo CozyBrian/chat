@@ -541,7 +541,7 @@ impl Workspace {
 
     /// A tab's right-click menu. The tab is found by id when an item is picked,
     /// as its place in the strip may have changed since the menu opened.
-    fn tab_menu(&mut self, id: usize, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn tab_menu(&mut self, id: usize, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.iter().find(|t| t.id == id) else { return };
         let (kind, pinned) = (tab.kind.clone(), tab.pinned);
         let others = self.tabs.iter().any(|t| t.id != id && !t.fixed());

@@ -39,6 +39,25 @@ struct Ctx {
 /// What clicking a link does; without one, only web and mail links open.
 pub type OnLink = std::rc::Rc<dyn Fn(&str, &mut Window, &mut App)>;
 
+/// How agents link to a thread: `[its title](chat://thread/<id>)`, by the
+/// thread's saved id. Drawn as a chip with the thread's name now.
+pub const THREAD_LINK: &str = "chat://thread/";
+
+/// The thread a `chat://thread/<id>` link points to.
+pub fn thread_link(url: &str) -> Option<i64> {
+    url.strip_prefix(THREAD_LINK)?.trim_end_matches('/').parse().ok()
+}
+
+thread_local! {
+    /// Every thread's name by its saved id, as the app last told us.
+    static THREAD_NAMES: std::cell::RefCell<std::collections::HashMap<i64, SharedString>> = Default::default();
+}
+
+/// Tell thread links what each thread is called now.
+pub fn set_thread_names(names: std::collections::HashMap<i64, SharedString>) {
+    THREAD_NAMES.with_borrow_mut(|n| *n = names);
+}
+
 /// Whether `url` belongs in the browser (or mail client) rather than the app.
 pub fn is_web(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:")
@@ -183,6 +202,23 @@ impl Inline {
                     } else if let Some(image) = image {
                         self.chip_images.push((start..self.text.len(), image));
                     }
+                }
+                // Another thread, by its name now; struck through once it's gone.
+                Node::Link(l) if let Some(id) = thread_link(&l.url) => {
+                    let name = THREAD_NAMES.with_borrow(|n| n.get(&id).cloned());
+                    let shown = match &name {
+                        Some(name) if !name.trim().is_empty() => name.to_string(),
+                        Some(_) => "Untitled thread".to_string(),
+                        None => {
+                            let mut written = Inline::default();
+                            written.walk(&l.children, &Style::default(), Breaks::Soft);
+                            if written.text.trim().is_empty() { format!("thread {id}") } else { written.text }
+                        }
+                    };
+                    let start = self.text.len();
+                    let chip = Style { chip: true, link: name.is_some().then(|| l.url.clone()), strike: name.is_none(), ..Style::default() };
+                    self.push(&format!("{}{}{}", CHIP_LEAD, shown.replace(' ', "\u{a0}"), CHIP_TRAIL), &chip);
+                    self.chips.push((start..self.text.len(), "app-icons/message.svg".into()));
                 }
                 Node::Link(l) => self.walk(
                     &l.children,
@@ -330,7 +366,7 @@ impl Inline {
                     },
                     style: if s.italic { FontStyle::Italic } else { FontStyle::Normal },
                 },
-                color: rgb(if s.link.is_some() {
+                color: rgb(if s.link.is_some() && !s.chip {
                     colors.blue
                 } else {
                     colors.text
@@ -338,7 +374,7 @@ impl Inline {
                 .into(),
                 // A chip's fill is its pill, drawn by `Chips`; a run's would be square.
                 background_color: s.code.then(|| rgb(colors.hover).into()),
-                underline: s.link.as_ref().map(|_| UnderlineStyle {
+                underline: s.link.as_ref().filter(|_| !s.chip).map(|_| UnderlineStyle {
                     thickness: px(1.),
                     color: Some(Hsla::from(rgb(colors.blue)).opacity(0.4)),
                     wavy: false,
@@ -1659,6 +1695,18 @@ mod tests {
         assert_eq!(i.chips[0].1.as_ref(), "app-icons/file-code.svg");
         assert!(i.text[i.chips[0].0.clone()].contains("my\u{a0}file.rs"));
         assert!(i.links.is_empty() && i.text.starts_with("see ") && i.text.ends_with(" now"));
+    }
+    #[test]
+    fn thread_links_become_chips_named_as_the_thread_is_now() {
+        super::set_thread_names([(376, gpui::SharedString::from("iOS typing"))].into());
+        let i = flatten("from [old name](chat://thread/376) and [gone](chat://thread/9)", Breaks::Hard);
+        assert_eq!(i.chips.len(), 2);
+        assert!(i.text[i.chips[0].0.clone()].contains("iOS\u{a0}typing"), "{:?}", i.text);
+        assert_eq!(i.links.iter().map(|(_, u)| u.as_str()).collect::<Vec<_>>(), ["chat://thread/376"], "a thread that's gone isn't a link");
+        assert!(i.text[i.chips[1].0.clone()].contains("gone"));
+        assert_eq!(super::thread_link("chat://thread/12"), Some(12));
+        assert_eq!(super::thread_link("chat://files/a"), None);
+        super::set_thread_names(Default::default());
     }
     #[test]
     fn finds_paths_in_text() {
