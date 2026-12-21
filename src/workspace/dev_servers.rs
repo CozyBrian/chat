@@ -199,6 +199,8 @@ mod tests {
         assert_eq!(found.into_iter().collect::<Vec<_>>(), [(100, "42-7".to_string())]);
     }
 
+    // Found with lsof, as above.
+    #[cfg(unix)]
     #[test]
     fn finds_a_server_by_its_threads_tag() {
         let dir = std::env::temp_dir();
@@ -224,6 +226,8 @@ mod tests {
         assert_eq!(found.get(&tag).map(|s| s.iter().map(|s| s.port).collect::<Vec<_>>()), Some(vec![port]), "{found:?}");
     }
 
+    // Found with lsof, as above.
+    #[cfg(unix)]
     #[test]
     fn finds_a_server_running_in_the_project() {
         let dir = std::env::temp_dir().join(format!("chat-dev-{}", std::process::id()));

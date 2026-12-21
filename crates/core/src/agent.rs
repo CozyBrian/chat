@@ -1942,10 +1942,8 @@ mod tests {
     #[test]
     fn answers_the_mock_agents_question() {
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/mock-agent.py");
-        if std::process::Command::new("python3").arg("--version").output().is_err() {
-            return;
-        }
-        let spec = AgentSpec::new("Mock", "python3", &[script]);
+        let Some(python) = python() else { return };
+        let spec = AgentSpec::new("Mock", python, &[script]);
         let (commands, mut events, run) = connect(spec, std::env::temp_dir(), Vec::new(), None, Vec::new(), None, None);
         std::thread::spawn(move || block_on(run));
         let mut next = move || block_on(events.next()).expect("connection closed early");
@@ -1981,11 +1979,18 @@ mod tests {
         }
     }
 
+    /// The Python the mock agent runs on, if there's one that runs: `python` on
+    /// Windows, where `python3` may be the Store's stand-in.
+    fn python() -> Option<&'static str> {
+        let name = if cfg!(windows) { "python" } else { "python3" };
+        std::process::Command::new(name).arg("--version").output().ok().filter(|o| o.status.success()).map(|_| name)
+    }
+
     /// A session started with a mode to run in, sent its prompt at once.
     fn mock_with_mode(mode: &str) -> Option<impl FnMut() -> Event> {
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/mock-agent.py");
-        std::process::Command::new("python3").arg("--version").output().ok()?;
-        let spec = AgentSpec::new("Mock", "python3", &[script]);
+        let python = python()?;
+        let spec = AgentSpec::new("Mock", python, &[script]);
         let picks = vec![(MODE_PICK.to_owned(), mode.to_owned())];
         let (commands, mut events, run) = connect(spec, std::env::temp_dir(), Vec::new(), None, picks, None, None);
         commands.unbounded_send(Command::Prompt("edit the file".into())).unwrap();
@@ -2027,10 +2032,8 @@ mod tests {
     #[test]
     fn talks_to_the_mock_agent() {
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/mock-agent.py");
-        if std::process::Command::new("python3").arg("--version").output().is_err() {
-            return;
-        }
-        let spec = AgentSpec::new("Mock", "python3", &[script]);
+        let Some(python) = python() else { return };
+        let spec = AgentSpec::new("Mock", python, &[script]);
         let (commands, mut events, run) = connect(spec, std::env::temp_dir(), Vec::new(), None, Vec::new(), None, None);
         std::thread::spawn(move || block_on(run));
         let mut next = move || block_on(events.next()).expect("connection closed early");
@@ -2114,6 +2117,7 @@ npm error path C:\Users\me\AppData\Local\npm-cache\_npx\d820eb7d96bc2600\node_mo
     }
 
     /// An agent whose npx cache is broken is started again once it's cleared.
+    #[cfg(unix)]
     #[test]
     fn starts_again_after_clearing_a_broken_npx_cache() {
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/mock-agent.py");
@@ -2141,10 +2145,8 @@ npm error path C:\Users\me\AppData\Local\npm-cache\_npx\d820eb7d96bc2600\node_mo
     #[test]
     fn reopens_a_session_without_its_replay() {
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/mock-agent.py");
-        if std::process::Command::new("python3").arg("--version").output().is_err() {
-            return;
-        }
-        let spec = AgentSpec::new("Mock", "python3", &[script]);
+        let Some(python) = python() else { return };
+        let spec = AgentSpec::new("Mock", python, &[script]);
         let (commands, mut events, run) = connect(spec, std::env::temp_dir(), Vec::new(), Some("mock-7".into()), Vec::new(), None, None);
         std::thread::spawn(move || block_on(run));
         let mut next = move || block_on(events.next()).expect("connection closed early");
