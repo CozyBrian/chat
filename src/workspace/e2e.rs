@@ -210,8 +210,9 @@ impl Driver<'_> {
     }
 }
 
+/// The platform's shortcut modifier: ⌘ on the Mac, Ctrl elsewhere.
 fn cmd() -> Modifiers {
-    Modifiers::command()
+    if cfg!(target_os = "macos") { Modifiers::command() } else { Modifiers::control() }
 }
 
 #[gpui::test]
@@ -377,7 +378,7 @@ fn drives_code_review_with_rust_analyzer(cx: &mut TestAppContext) {
     assert!(d.read(|s| s.servers.hover.is_none()));
 
     // ── ⌘⇧-click lists references; Escape closes the list. ──────────────────
-    d.click(1, 8, Modifiers::command_shift());
+    d.click(1, 8, Modifiers { shift: true, ..cmd() });
     d.wait("the references list", 30, |d| d.read(|s| s.popup.is_some()));
     d.keys("escape");
     assert!(d.read(|s| s.popup.is_none()), "Escape closes the list");
@@ -386,7 +387,7 @@ fn drives_code_review_with_rust_analyzer(cx: &mut TestAppContext) {
     let mut landed = Vec::new();
     for k in 1..=3 {
         d.act(|s, cx| s.open(TabKind::File(util_rs.clone()), cx));
-        d.click(1, 8, Modifiers::command_shift());
+        d.click(1, 8, Modifiers { shift: true, ..cmd() });
         d.wait("the references list again", 30, |d| d.read(|s| s.popup.is_some()));
         d.act(|s, _| s.servers.at = None);
         d.keys(&format!("{}enter", "down ".repeat(k)));
