@@ -1747,7 +1747,7 @@ mod tests {
         t.apply(Event::TurnEnded(Ok(Stop::Finished)));
         assert_eq!(t.turn_senders, vec![Sender::Thread { id: 7, title: "Plan".into() }]);
         let sent = prompts(&mut rx);
-        assert!(sent[1].starts_with("[Chat: the agent in thread \"Plan\" (7)"), "{sent:?}");
+        assert!(sent[1].starts_with("[Chat: the agent in thread \"Plan\" (id 7, link it as [Plan](chat://thread/7))"), "{sent:?}");
     }
 
     #[test]
