@@ -1402,7 +1402,11 @@ mod tests {
         let folders = [a.clone(), b.clone()];
         assert_eq!(media_path("out/demo.webm", &folders), Some(b.join("out/demo.webm")), "the folder that has it");
         assert_eq!(media_path("out/gone.mp4", &folders), Some(a.join("out/gone.mp4")), "else the first, to say it's gone");
-        assert_eq!(media_path("file:///tmp/My%20Shot.png", &folders), Some(PathBuf::from("/tmp/My Shot.png")));
+        if cfg!(windows) {
+            assert_eq!(media_path("file:///C:/tmp/My%20Shot.png", &folders), Some(PathBuf::from(r"C:\tmp\My Shot.png")));
+        } else {
+            assert_eq!(media_path("file:///tmp/My%20Shot.png", &folders), Some(PathBuf::from("/tmp/My Shot.png")));
+        }
         assert_eq!(media_path("<~/Movies/a.mov>", &folders), std::env::home_dir().map(|h| h.join("Movies/a.mov")));
         assert_eq!(media_path("src/main.rs", &folders), None, "not media");
         assert_eq!(media_path("https://x.dev/a.png", &folders), None, "not on this Mac");

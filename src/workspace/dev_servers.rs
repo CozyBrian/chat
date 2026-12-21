@@ -180,6 +180,8 @@ pub(super) fn place(server: &DevServer, roots: &[PathBuf]) -> String {
 mod tests {
     use super::*;
 
+    // lsof is a Unix tool; Windows finds no dev servers this way.
+    #[cfg(unix)]
     #[test]
     fn reads_lsof() {
         let listening = listeners("p100\ncnode\nf23\nn*:5173\nf24\nn[::1]:5173\np200\ncpython3\nn127.0.0.1:8000\np300\ncpostgres\nn*:5432\n");

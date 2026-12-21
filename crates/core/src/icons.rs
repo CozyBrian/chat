@@ -96,7 +96,7 @@ const PREFIX: &str = "app-icons/";
 
 impl Glyph {
     #[cfg(test)]
-    pub const ALL: [Glyph; 66] = [
+    pub const ALL: [Glyph; 67] = [
         Self::Message,
         Self::Compose,
         Self::Branch,

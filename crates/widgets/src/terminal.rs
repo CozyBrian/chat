@@ -1498,6 +1498,7 @@ mod tests {
         assert_eq!(find(&term, "1.5.").len(), 0);
     }
 
+    #[cfg(unix)]
     #[::core::prelude::v1::test]
     fn pty_runs_a_real_shell_in_the_requested_directory() {
         let (tx, _rx) = unbounded();
@@ -1553,6 +1554,53 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        let _ = sender.send(Msg::Shutdown);
+        thread.join().unwrap();
+    }
+
+    /// Windows: a console program in a ConPTY, in the folder asked for, and
+    /// reading what's typed.
+    #[cfg(windows)]
+    #[::core::prelude::v1::test]
+    fn pty_runs_a_real_shell_in_the_requested_directory() {
+        let (tx, _rx) = unbounded();
+        let listener = Listener(tx);
+        let size = GridSize { rows: 10, cols: 100 };
+        let term = Arc::new(FairMutex::new(Term::new(Config::default(), &size, listener.clone())));
+        let dir = std::env::temp_dir();
+        let options = tty::Options {
+            shell: Some(tty::Shell::new("cmd.exe".into(), vec!["/d".into(), "/q".into(), "/k".into(), "echo PTY_OK".into()])),
+            working_directory: Some(dir.clone()),
+            drain_on_exit: true,
+            ..Default::default()
+        };
+        let pty = tty::new(&options, size.window(8.), 0).expect("allocate PTY");
+        let io = EventLoop::new(term.clone(), listener, pty, true, false).unwrap();
+        let sender = io.channel();
+        let thread = io.spawn();
+        let mut enter = Keystroke::parse("enter").unwrap();
+        enter.key_char = Some("\n".into());
+        let typed = |text: &str| {
+            let mut bytes = text.as_bytes().to_vec();
+            bytes.extend(key_bytes(&enter, false).unwrap());
+            Msg::Input(bytes.into())
+        };
+        sender.send(typed("echo ENTER_%CD%")).unwrap();
+        let wanted = format!("ENTER_{}", dir.to_string_lossy().trim_end_matches('\\'));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut output;
+        loop {
+            output = term.lock().renderable_content().display_iter.map(|c| c.c).collect::<String>();
+            if output.contains("PTY_OK") && output.contains(&wanted) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = sender.send(Msg::Shutdown);
+                panic!("PTY output missing {wanted:?}: {output:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = sender.send(typed("exit"));
         let _ = sender.send(Msg::Shutdown);
         thread.join().unwrap();
     }

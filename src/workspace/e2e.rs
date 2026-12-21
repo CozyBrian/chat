@@ -26,7 +26,12 @@ fn sh(dir: &Path, args: &[&str]) {
 /// A Cargo project committed once, then edited, and a config folder that
 /// opens it with the stand-in agent.
 fn fixture() -> (PathBuf, PathBuf) {
-    let base = std::env::temp_dir().join(format!("chat-e2e-{}", std::process::id()));
+    // A folder of its own each time: on Windows the last test's folder can't
+    // always be removed while what it started lets go of its files, and a
+    // project left in it has nothing new to commit.
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!("chat-e2e-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let project = base.join("demo");
     std::fs::create_dir_all(project.join("src")).unwrap();
@@ -56,7 +61,8 @@ fn config_for(base: &Path, project: &Path) -> PathBuf {
     let mock = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/mock-agent.py");
     let settings = serde_json::json!({
         "projects": [project],
-        "agents": [{ "name": "Mock", "command": "python3", "args": [mock] }],
+        // Python on Windows is `python`; `python3` there is the Store's stand-in.
+        "agents": [{ "name": "Mock", "command": if cfg!(windows) { "python" } else { "python3" }, "args": [mock] }],
     });
     std::fs::write(config.join("settings.json"), settings.to_string()).unwrap();
     config

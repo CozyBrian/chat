@@ -225,7 +225,9 @@ fn nested_targets(root: &Path) -> Vec<String> {
         .filter(|e| e.file_name() == "Cargo.toml" && e.depth() > 1)
         .filter_map(|e| {
             let target = e.path().parent()?.join("target");
-            target.is_dir().then(|| target.strip_prefix(root).ok().map(|p| p.to_string_lossy().into_owned()))?
+            // `/`-separated on every system, as settings files write paths.
+            let relative = |p: &Path| p.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+            target.is_dir().then(|| target.strip_prefix(root).ok().map(relative))?
         })
         .collect();
     found.sort();

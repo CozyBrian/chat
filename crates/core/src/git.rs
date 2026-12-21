@@ -1689,6 +1689,8 @@ mod tests {
             run(&root, &["config", "user.name", "Test"]).unwrap();
             run(&root, &["config", "user.email", "test@example.com"]).unwrap();
             run(&root, &["config", "commit.gpgsign", "false"]).unwrap();
+            // Git for Windows checks out with CRLF by default; the tests compare text as written.
+            run(&root, &["config", "core.autocrlf", "false"]).unwrap();
             Self(root)
         }
         fn write(&self, name: &str, text: &str) {
@@ -1847,7 +1849,9 @@ mod tests {
     #[test]
     fn unborn_unstage_literal_paths_and_rename() {
         let r = Repo::new();
-        let name = ":(glob)* space\nfile";
+        // Pathspec magic and glob characters, taken literally. Windows allows
+        // no `:`, `*` or newline in a name, but brackets are a glob too.
+        let name = if cfg!(windows) { "[a] (glob) space file" } else { ":(glob)* space\nfile" };
         r.write(name, "hello\n");
         r.write("other", "untouched\n");
         r.stage(name);

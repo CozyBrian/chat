@@ -462,7 +462,7 @@ mod tests {
     fn kinds(dir: &Path) -> Vec<(String, &'static str)> {
         suggest(&[dir.to_path_buf()])
             .into_iter()
-            .map(|s| (s.path.strip_prefix(dir).unwrap().to_string_lossy().into_owned(), s.kind))
+            .map(|s| (s.path.strip_prefix(dir).unwrap().to_string_lossy().replace('\\', "/"), s.kind))
             .collect()
     }
 

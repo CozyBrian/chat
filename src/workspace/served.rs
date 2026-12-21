@@ -239,6 +239,18 @@ mod tests {
         (response.status().as_u16(), kind, String::from_utf8_lossy(response.body()).into_owned())
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn urls_and_paths_round_trip() {
+        let path = Path::new(r"C:\tmp\a b\ü.html");
+        assert_eq!(local_url(path), "http://chat.files/C:/tmp/a%20b/%C3%BC.html");
+        assert_eq!(local_path(&local_url(path)).as_deref(), Some(path));
+        assert_eq!(local_path("file:///C:/tmp/x.html?v=1#top").as_deref(), Some(Path::new(r"C:\tmp\x.html")));
+        assert_eq!(local_path("http://chat.files/C:/tmp/../etc/passwd"), None);
+        assert_eq!(local_path("https://example.com/"), None);
+    }
+
+    #[cfg(not(windows))]
     #[test]
     fn urls_and_paths_round_trip() {
         let path = Path::new("/tmp/a b/ü.html");

@@ -1602,8 +1602,13 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("index.html"), "<p>hi</p>").unwrap();
         assert_eq!(normalize("index.html", Some(&dir)), local_url(&dir.join("index.html")));
-        assert_eq!(normalize("file:///a%20b/c.html", None), "chat://files/a%20b/c.html");
-        assert!(local_url(Path::new("/a b/c.html")).ends_with("/a%20b/c.html"));
+        if cfg!(windows) {
+            assert_eq!(normalize("file:///C:/a%20b/c.html", None), "http://chat.files/C:/a%20b/c.html");
+            assert!(local_url(Path::new(r"C:\a b\c.html")).ends_with("/a%20b/c.html"));
+        } else {
+            assert_eq!(normalize("file:///a%20b/c.html", None), "chat://files/a%20b/c.html");
+            assert!(local_url(Path::new("/a b/c.html")).ends_with("/a%20b/c.html"));
+        }
     }
 
     fn annotation() -> Annotation {
@@ -1669,8 +1674,9 @@ mod tests {
 
     #[test]
     fn names_the_canvas_screen_an_annotation_is_in() {
-        let root = std::path::Path::new("/work/app");
-        let page = local_url(&root.join(".chat/canvases/recipes/screens/recipe.html"));
+        let root = std::path::Path::new(if cfg!(windows) { r"C:\work\app" } else { "/work/app" });
+        let page = local_url(&root.join(".chat").join("canvases").join("recipes").join("screens").join("recipe.html"));
+        let file = if cfg!(windows) { r".chat\canvases\recipes\screens\recipe.html" } else { ".chat/canvases/recipes/screens/recipe.html" };
         let a = Annotation {
             url: page,
             title: "Recipe".into(),
@@ -1683,10 +1689,10 @@ mod tests {
         let m = annotation_mention(&Note { annotation: a, image: None, n: 1 }, Some(root));
         assert_eq!(m.reference, "Annotation 1 on Recipe › button.cta — Make this bigger…");
         for part in [
-            "Annotation 1 on the “Recipe” screen (@.chat/canvases/recipes/screens/recipe.html) of the canvas “Recipe app”",
-            "Box: 120×48 at (40, 300) in a 393×852 screen",
+            format!("Annotation 1 on the “Recipe” screen (@{file}) of the canvas “Recipe app”"),
+            "Box: 120×48 at (40, 300) in a 393×852 screen".to_string(),
         ] {
-            assert!(m.sent.contains(part), "missing {part:?} in:\n{}", m.sent);
+            assert!(m.sent.contains(part.as_str()), "missing {part:?} in:\n{}", m.sent);
         }
         assert!(!m.sent.contains("chat://"), "{}", m.sent);
     }

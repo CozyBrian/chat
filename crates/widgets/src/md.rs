@@ -1651,11 +1651,13 @@ mod tests {
 
     #[test]
     fn local_images_leave_the_text() {
-        let i = flatten("See ![chart](/tmp/chart.png) and ![remote](https://x.dev/a.png) and ![v](/tmp/a.mp4)", Breaks::Soft);
+        // An absolute path on this system.
+        let root = if cfg!(windows) { "C:/tmp" } else { "/tmp" };
+        let i = flatten(&format!("See ![chart]({root}/chart.png) and ![remote](https://x.dev/a.png) and ![v]({root}/a.mp4)"), Breaks::Soft);
         assert_eq!(
             i.images,
             [
-                ("/tmp/chart.png".to_string(), super::Picture::Local(std::path::PathBuf::from("/tmp/chart.png")), super::Sizing::default()),
+                (format!("{root}/chart.png"), super::Picture::Local(std::path::PathBuf::from(format!("{root}/chart.png"))), super::Sizing::default()),
                 ("https://x.dev/a.png".to_string(), super::Picture::Web("remote".to_string()), super::Sizing::default()),
             ]
         );

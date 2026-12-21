@@ -1372,10 +1372,12 @@ fn prompt(text: String, images: bool) -> Vec<ContentBlock> {
 /// may have spaces (Application Support does), so a name is read only after it:
 /// stored names are hex and an extension, ending at anything else.
 fn mentioned_images(text: &str, dir: &Path) -> Vec<PathBuf> {
-    let marker = format!("@{}/", dir.display());
+    let marker = format!("@{}", dir.display());
     let mut seen = Vec::new();
     for (at, _) in text.match_indices(&marker) {
-        let name = &text[at + marker.len()..];
+        // The folder, then a separator: `/`, or on Windows also `\`.
+        let rest = &text[at + marker.len()..];
+        let Some(name) = rest.strip_prefix('/').or_else(|| if cfg!(windows) { rest.strip_prefix('\\') } else { None }) else { continue };
         let end = name.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))).unwrap_or(name.len());
         let path = dir.join(name[..end].trim_end_matches('.'));
         if end > 0 && !seen.contains(&path) {
@@ -1626,9 +1628,10 @@ fn broken_npx_cache(message: &str) -> Option<PathBuf> {
     if !message.contains("ENOTEMPTY") {
         return None;
     }
-    let at = message.find("/_npx/")?;
+    // npm's cache is `…/_npx/<hash>`, and on Windows `…\_npx\<hash>`.
+    let (at, marker) = ["/_npx/", "\\_npx\\"].into_iter().filter_map(|m| Some((message.find(m)?, m))).min()?;
     let start = message[..at].rfind(|c: char| c.is_whitespace() || c == '\'' || c == '"').map_or(0, |i| i + 1);
-    let rest = &message[at + "/_npx/".len()..];
+    let rest = &message[at + marker.len()..];
     let hash = &rest[..rest.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(rest.len())];
     let dir = PathBuf::from(&message[start..at]).join("_npx").join(hash);
     (!hash.is_empty() && dir.is_absolute()).then_some(dir)
@@ -2089,6 +2092,16 @@ mod tests {
         assert_eq!(next(), Event::TurnEnded(Err(Failure::SignedOut { agent: "Mock".into(), command: None })));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn finds_the_broken_npx_cache_in_a_windows_enotempty_failure() {
+        let message = r"npm error code ENOTEMPTY
+npm error syscall rename
+npm error path C:\Users\me\AppData\Local\npm-cache\_npx\d820eb7d96bc2600\node_modules\@anthropic-ai\x";
+        assert_eq!(broken_npx_cache(message), Some(PathBuf::from(r"C:\Users\me\AppData\Local\npm-cache\_npx\d820eb7d96bc2600")));
+    }
+
+    #[cfg(unix)]
     #[test]
     fn finds_the_broken_npx_cache_in_an_enotempty_failure() {
         let message = r#"Internal error: "Process exited with exit status: 190: npm error code ENOTEMPTY\nnpm error syscall rename\nnpm error path /Users/me/.npm/_npx/d820eb7d96bc2600/node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64\nnpm error dest /Users/me/.npm/_npx/d820eb7d96bc2600/node_modules/@anthropic-ai/.claude-agent-sdk-darwin-arm64-uUso6wUG\nnpm error errno -66""#;
