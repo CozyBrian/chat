@@ -40,7 +40,7 @@ pub fn trash(file: &Path) -> Result<(), String> {
 #[cfg(all(windows, not(test)))]
 pub fn trash(file: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::UI::Shell::{FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW, SHFileOperationW};
+    use windows_sys::Win32::UI::Shell::{FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW, SHFileOperationW};
     // The shell wants a full path, ended by two nulls (it takes a list).
     let full = std::path::absolute(file).map_err(|e| e.to_string())?;
     let mut from: Vec<u16> = full.as_os_str().encode_wide().collect();
@@ -48,7 +48,10 @@ pub fn trash(file: &Path) -> Result<(), String> {
     let mut op = SHFILEOPSTRUCTW {
         wFunc: FO_DELETE,
         pFrom: from.as_ptr(),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT) as u16,
+        // Without asking, a file the Recycle Bin can't take (too big, or on a
+        // drive without one) is deleted for good. With the nuke warning the
+        // shell asks first, and saying no cancels.
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOF_WANTNUKEWARNING) as u16,
         ..Default::default()
     };
     // SAFETY: `from` outlives the call and is double-null-terminated; every

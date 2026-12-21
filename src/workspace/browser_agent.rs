@@ -192,7 +192,7 @@ impl Workspace {
         let roots = self.projects[project].roots();
         // In the project, `/`-separated; a canvas found from the page is
         // resolved (`\\?\C:\…` on Windows), so the project is compared resolved too.
-        let resolved = root.canonicalize().ok();
+        let resolved = dunce::canonicalize(&root).ok();
         let shown_as = |dir: &Path| {
             let inside = dir.strip_prefix(&root).ok().or_else(|| dir.strip_prefix(resolved.as_deref()?).ok());
             match inside {
@@ -302,7 +302,7 @@ impl Workspace {
                     }
                     None => {
                         let url = super::served::local_url(&dir) + "/";
-                        let showing = open.as_ref().is_some_and(|b| b.read(cx).canvas_dir().as_deref() == dir.canonicalize().ok().as_deref());
+                        let showing = open.as_ref().is_some_and(|b| b.read(cx).canvas_dir().as_deref() == dunce::canonicalize(&dir).ok().as_deref());
                         let opened = match open.filter(|_| showing) {
                             Some(b) => Task::ready(Ok(b)),
                             None => self.agent_open(thread, project, &url, false, window, cx),

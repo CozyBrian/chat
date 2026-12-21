@@ -93,7 +93,7 @@ fn lsof(args: &[&str]) -> Option<String> {
 /// The dev servers running in `roots`, other than this app. Blocks for a
 /// moment: call it off the main thread.
 pub(super) fn dev_servers(roots: &[PathBuf]) -> Vec<DevServer> {
-    let roots: Vec<PathBuf> = roots.iter().map(|r| r.canonicalize().unwrap_or_else(|_| r.clone())).collect();
+    let roots: Vec<PathBuf> = roots.iter().map(|r| dunce::canonicalize(&r).unwrap_or_else(|_| r.clone())).collect();
     let Some(output) = lsof(&["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"]) else { return Vec::new() };
     let mut listening = listeners(&output);
     listening.remove(&std::process::id());
@@ -154,8 +154,10 @@ pub(super) fn by_thread(prefix: &str) -> BTreeMap<String, Vec<DevServer>> {
 
 /// Ask a server to stop.
 pub(super) fn stop(server: &DevServer) {
+    // Without /F, taskkill only asks windows to close, and a console server
+    // (node, python) has none to ask.
     #[cfg(windows)]
-    let _ = Command::new("taskkill").args(["/T", "/PID", &server.pid.to_string()]).status();
+    let _ = Command::new("taskkill").args(["/F", "/T", "/PID", &server.pid.to_string()]).status();
     #[cfg(not(windows))]
     let _ = Command::new("kill").args(["-TERM", &server.pid.to_string()]).status();
 }
@@ -165,7 +167,7 @@ pub(super) fn place(server: &DevServer, roots: &[PathBuf]) -> String {
     roots
         .iter()
         .find_map(|r| {
-            let r = r.canonicalize().unwrap_or_else(|_| r.clone());
+            let r = dunce::canonicalize(&r).unwrap_or_else(|_| r.clone());
             server.dir.strip_prefix(&r).ok().map(|rel| {
                 let name = r.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 if rel.as_os_str().is_empty() { name } else { Path::new(&name).join(rel).to_string_lossy().into_owned() }

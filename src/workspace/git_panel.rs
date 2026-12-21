@@ -249,7 +249,7 @@ fn status_color(colors: Palette, status: u8) -> u32 {
 
 /// Whether two paths name the same folder, however they are spelled.
 fn same_dir(a: &Path, b: &Path) -> bool {
-    a == b || std::fs::canonicalize(a).ok().zip(std::fs::canonicalize(b).ok()).is_some_and(|(a, b)| a == b)
+    a == b || dunce::canonicalize(a).ok().zip(dunce::canonicalize(b).ok()).is_some_and(|(a, b)| a == b)
 }
 
 /// What a checkbox does: unstage what is under Staged, stage what is under Unstaged.

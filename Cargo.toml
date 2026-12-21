@@ -12,6 +12,7 @@ rust-version = "1.88"
 chat-core = { path = "crates/core" }
 chat-widgets = { path = "crates/widgets" }
 gpui = "=0.3.0"
+dunce = "1"
 # As gpui-kit builds it. Shaders compile at launch: precompiling needs Xcode's
 # Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`).
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
@@ -67,6 +68,7 @@ rust-version.workspace = true
 description = "A native GPUI agent IDE: projects, threads, and a tabbed workspace around the chat"
 
 [dependencies]
+dunce.workspace = true
 chat-core.workspace = true
 chat-widgets.workspace = true
 gpui.workspace = true

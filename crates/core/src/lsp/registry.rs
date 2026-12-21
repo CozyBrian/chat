@@ -197,7 +197,7 @@ pub fn proxy_missing(found: &Path) -> bool {
 }
 
 fn ask_proxy(found: &Path) -> bool {
-    let Ok(real) = std::fs::canonicalize(found) else { return false };
+    let Ok(real) = dunce::canonicalize(found) else { return false };
     if real.file_stem().is_none_or(|n| n != "rustup") {
         return false;
     }
@@ -249,7 +249,7 @@ pub fn unique<R: PartialEq + Clone>(found: Vec<(PathBuf, R)>) -> Vec<(PathBuf, R
     let mut seen: Vec<(PathBuf, R)> = Vec::new();
     let mut out = Vec::new();
     for (path, range) in found {
-        let real = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let real = dunce::canonicalize(&path).unwrap_or_else(|_| path.clone());
         if !seen.iter().any(|(p, r)| *p == real && *r == range) {
             seen.push((real, range.clone()));
             out.push((path, range));

@@ -6,6 +6,7 @@ rust-version.workspace = true
 description = "Chat's non-UI half: agents, threads, storage, settings, git, language servers"
 
 [dependencies]
+dunce.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true
 gpui-kit-assets.workspace = true

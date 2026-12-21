@@ -16,7 +16,31 @@ pub struct Listener {
     #[cfg(not(unix))]
     inner: std::net::TcpListener,
     #[cfg(not(unix))]
-    token: String,
+    token: std::sync::Arc<str>,
+}
+
+/// What a connection has to show before it's served: nothing on Unix, where
+/// the socket's file guards it; the token on Windows. Checked on the
+/// connection's own thread, so a client that connects and says nothing holds
+/// up only itself, not everyone after it.
+#[derive(Clone)]
+pub struct Gate {
+    #[cfg(not(unix))]
+    token: std::sync::Arc<str>,
+}
+
+impl Gate {
+    pub fn admits(&self, stream: &Stream) -> bool {
+        #[cfg(unix)]
+        {
+            let _ = stream;
+            true
+        }
+        #[cfg(not(unix))]
+        {
+            authorized(stream, &self.token)
+        }
+    }
 }
 
 /// Listen at `path`, replacing whatever an earlier run left there.
@@ -31,23 +55,20 @@ pub fn bind(path: &Path) -> io::Result<Listener> {
         let inner = std::net::TcpListener::bind(("127.0.0.1", 0))?;
         let token = hex::encode(rand::random::<[u8; 32]>());
         std::fs::write(path, format!("{} {token}", inner.local_addr()?))?;
-        Ok(Listener { inner, token })
+        Ok(Listener { inner, token: token.into() })
     }
 }
 
 impl Listener {
-    /// Connections as they come; on Windows only those that gave the token.
+    /// Connections as they come, each to be let in by [`Gate::admits`].
     pub fn incoming(&self) -> impl Iterator<Item = io::Result<Stream>> + '_ {
-        #[cfg(unix)]
-        {
-            self.inner.incoming()
-        }
-        #[cfg(not(unix))]
-        {
-            self.inner.incoming().filter(|stream| match stream {
-                Ok(stream) => authorized(stream, &self.token),
-                Err(_) => true,
-            })
+        self.inner.incoming()
+    }
+
+    pub fn gate(&self) -> Gate {
+        Gate {
+            #[cfg(not(unix))]
+            token: self.token.clone(),
         }
     }
 }
@@ -86,5 +107,6 @@ fn authorized(stream: &Stream, token: &str) -> bool {
         }
     }
     let _ = stream.set_read_timeout(None);
-    line == token.as_bytes()
+    // Every byte compared, so how long it takes says nothing about how much matched.
+    line.len() == token.len() && line.iter().zip(token.as_bytes()).fold(0, |diff, (a, b)| diff | (a ^ b)) == 0
 }

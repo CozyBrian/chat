@@ -106,13 +106,27 @@ fn running(pid: u32) -> bool {
 #[cfg(windows)]
 fn sweep(root: u32, spared: &[u32]) {
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE},
         System::{
             Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS},
-            Threading::{OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject},
+            Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject},
         },
     };
-    let mut table = String::new();
+    // When a process started, where Windows will say.
+    let started = |pid: u32| -> Option<u64> {
+        // SAFETY: the handle is used only when OpenProcess returned one, and closed after.
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return None;
+            }
+            let (mut created, mut exited, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+            let ok = GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) != 0;
+            CloseHandle(process);
+            ok.then(|| (created.dwHighDateTime as u64) << 32 | created.dwLowDateTime as u64)
+        }
+    };
+    let mut entries = Vec::new();
     // SAFETY: the snapshot is closed below; each entry is a local with its size set.
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -122,10 +136,23 @@ fn sweep(root: u32, spared: &[u32]) {
         let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
         let mut more = Process32FirstW(snapshot, &mut entry) != 0;
         while more {
-            table.push_str(&format!("{} {}\n", entry.th32ProcessID, entry.th32ParentProcessID));
+            entries.push((entry.th32ProcessID, entry.th32ParentProcessID));
             more = Process32NextW(snapshot, &mut entry) != 0;
         }
         CloseHandle(snapshot);
+    }
+    // A process keeps naming its parent after that parent exits, and Windows
+    // soon gives the number to another process: perhaps this one, or one of
+    // its children. A process older than the one it names isn't its child.
+    let times: HashMap<u32, u64> = entries.iter().filter_map(|&(pid, _)| Some((pid, started(pid)?))).collect();
+    let mut table = String::new();
+    for (pid, parent) in entries {
+        if let (Some(child), Some(parent_started)) = (times.get(&pid), times.get(&parent))
+            && child < parent_started
+        {
+            continue;
+        }
+        table.push_str(&format!("{pid} {parent}\n"));
     }
     let mut pids = started_by(&table, root, spared);
     pids.retain(|p| *p != std::process::id());

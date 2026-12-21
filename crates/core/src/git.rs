@@ -1340,7 +1340,7 @@ fn parse_blame(bytes: &[u8]) -> (Vec<Commit>, Vec<Option<usize>>) {
 /// for an ignored file.
 pub fn file_info(file: &Path) -> Option<FileInfo> {
     // Git reports the top level with symlinks resolved.
-    let file = &std::fs::canonicalize(file).ok()?;
+    let file = &dunce::canonicalize(file).ok()?;
     let folder = file.parent()?;
     let top = run(folder, &["rev-parse", "--show-toplevel"]).ok()?;
     let root = path(top.trim_ascii_end());
@@ -1368,7 +1368,7 @@ pub fn file_info(file: &Path) -> Option<FileInfo> {
 pub fn blame_text(file: &Path, text: &str) -> Option<FileInfo> {
     use std::io::Write;
     // The file may be gone, as one a diff deletes, but its folder usually isn't.
-    let folder = std::fs::canonicalize(file.parent()?).ok()?;
+    let folder = dunce::canonicalize(file.parent()?).ok()?;
     let top = run(&folder, &["rev-parse", "--show-toplevel"]).ok()?;
     let root = path(top.trim_ascii_end());
     let relative = folder.join(file.file_name()?);
@@ -1619,7 +1619,7 @@ pub fn remote_link(file: &Path, lines: Option<(usize, usize)>, permalink: bool) 
     let dir = if file.is_dir() { file } else { file.parent().ok_or("No folder.")? };
     let text = |root: &Path, args: &[&str]| run(root, args).map(|out| String::from_utf8_lossy(&out).trim().to_owned());
     let root = PathBuf::from(text(dir, &["rev-parse", "--show-toplevel"]).map_err(|_| "Not in a Git repository.")?);
-    let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let canonical = |p: &Path| dunce::canonicalize(&p).unwrap_or_else(|_| p.to_path_buf());
     let relative = canonical(file)
         .strip_prefix(canonical(&root))
         .map_err(|_| "Outside the repository.")?

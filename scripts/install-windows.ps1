@@ -9,7 +9,7 @@
 #
 # Needs: Rust (rustup, MSVC toolchain), Git, and Visual Studio Build Tools with
 # "Desktop development with C++" (the C compiler and the Windows SDK, whose
-# fxc.exe compiles GPUI's shaders). Agents also need Node.js for npx.
+# fxc.exe compiles GPUI's shaders); on ARM64 also clang (LLVM). Agents also need Node.js for npx.
 # CHAT_INSTALL_DIR overrides where it goes (default %LOCALAPPDATA%\Programs\Chat).
 param(
     [switch]$Restart,
@@ -27,9 +27,24 @@ function Need($command, $hint) {
 if (-not $SkipBuild) {
     Need cargo "Install Rust from https://rustup.rs (the default MSVC toolchain)."
     Need git "Install Git from https://git-scm.com/download/win."
+    $arm = $env:PROCESSOR_ARCHITECTURE -eq "ARM64"
+    $tools = if ($arm) { "Microsoft.VisualStudio.Component.VC.Tools.ARM64" } else { "Microsoft.VisualStudio.Component.VC.Tools.x86.x64" }
     $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
-    if ((Test-Path $vswhere) -and -not (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)) {
-        Write-Error "Visual Studio Build Tools has no C++ tools. Add the ""Desktop development with C++"" workload in the Visual Studio Installer."
+    if (-not (Test-Path $vswhere)) {
+        Write-Error "Visual Studio Build Tools isn't installed. Install it from https://visualstudio.microsoft.com/visual-cpp-build-tools/ with ""Desktop development with C++""."
+    }
+    if (-not (& $vswhere -latest -products * -requires $tools -property installationPath)) {
+        $which = if ($arm) { "C++ ARM64 build tools" } else { "C++ x64/x86 build tools" }
+        Write-Error "Visual Studio Build Tools has no $which. Add the ""Desktop development with C++"" workload (with the $which) in the Visual Studio Installer."
+    }
+    # ring, which the TLS stack uses, builds its ARM64 assembly with clang.
+    if ($arm -and -not (Get-Command clang -ErrorAction SilentlyContinue)) {
+        $llvm = Join-Path $env:ProgramFiles "LLVM\bin"
+        if (Test-Path (Join-Path $llvm "clang.exe")) {
+            $env:PATH = "$llvm;$env:PATH"
+        } else {
+            Write-Error "On ARM64, building needs clang. Install LLVM (winget install LLVM.LLVM) or add ""C++ Clang tools"" in the Visual Studio Installer."
+        }
     }
     Write-Host "Building Chat (release)..."
     cargo build --release
@@ -44,11 +59,15 @@ $dir = if ($env:CHAT_INSTALL_DIR) { $env:CHAT_INSTALL_DIR } else { Join-Path $en
 $exe = Join-Path $dir "chat.exe"
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 
-$running = @(Get-Process chat -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe })
+# This install's Chat, including an earlier build set aside while it ran.
+$running = @(Get-Process chat, chat.old-* -ErrorAction SilentlyContinue | Where-Object { $_.Path -and (Split-Path $_.Path) -eq $dir })
 if ($Restart -and $running) {
     Write-Host "Quitting Chat..."
-    $running | Stop-Process -Force
+    # Asked to close first, so it stops its agents and servers on the way out;
+    # forced only if it doesn't.
+    $running | ForEach-Object { [void]$_.CloseMainWindow() }
     $running | Wait-Process -Timeout 15 -ErrorAction SilentlyContinue
+    $running | Where-Object { -not $_.HasExited } | Stop-Process -Force
     $running = @()
 }
 

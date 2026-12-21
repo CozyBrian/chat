@@ -40,7 +40,7 @@ impl Allowed {
 
     /// Let the page read `dir` and what's in it.
     pub(super) fn allow(&self, dir: &Path) {
-        let Ok(dir) = dir.canonicalize() else { return };
+        let Ok(dir) = dunce::canonicalize(&dir) else { return };
         let mut dirs = self.dirs.lock().unwrap_or_else(|e| e.into_inner());
         if !dirs.iter().any(|d| dir.starts_with(d)) {
             dirs.retain(|d| !d.starts_with(&dir));
@@ -203,7 +203,7 @@ fn listing(dir: &Path) -> String {
 pub(super) fn serve(allowed: &Allowed, request: Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
     let not_found = || respond(StatusCode::NOT_FOUND, "text/plain; charset=utf-8", b"Not found".to_vec());
     let url = format!("{PREFIX}{}", request.uri().path());
-    let Some(path) = local_path(&url).and_then(|p| p.canonicalize().ok()) else { return not_found() };
+    let Some(path) = local_path(&url).and_then(|p| dunce::canonicalize(&p).ok()) else { return not_found() };
     if !allowed.permits(&path) {
         return respond(StatusCode::FORBIDDEN, "text/plain; charset=utf-8", b"This page can't read files outside the folders opened in it.".to_vec());
     }
@@ -220,7 +220,7 @@ pub(super) fn serve(allowed: &Allowed, request: Request<Vec<u8>>) -> Response<Co
     let file = if path.is_dir() { path.join("index.html") } else { path.clone() };
     match std::fs::read(&file) {
         Ok(bytes) => {
-            allowed.served().insert(file.canonicalize().unwrap_or(file.clone()));
+            allowed.served().insert(dunce::canonicalize(&file).unwrap_or(file.clone()));
             respond(StatusCode::OK, mime(&file), bytes)
         }
         Err(_) if path.is_dir() => respond(StatusCode::OK, "text/html; charset=utf-8", listing(&path).into_bytes()),
@@ -258,7 +258,7 @@ mod tests {
         std::fs::write(base.join("site/index.html"), "<h1>hi</h1>").unwrap();
         std::fs::write(base.join("site/css/app.css"), "h1{}").unwrap();
         std::fs::write(base.join("secret/key"), "shh").unwrap();
-        let base = base.canonicalize().unwrap();
+        let base = dunce::canonicalize(&base).unwrap();
         let allowed = Allowed::default();
         allowed.allow_url(&local_url(&base.join("site/index.html")));
 

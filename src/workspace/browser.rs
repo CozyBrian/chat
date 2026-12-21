@@ -460,7 +460,7 @@ impl BrowserView {
             room: Rc::default(),
             viewport_trigger: Rc::default(),
             canvas_platform: served::local_path(url)
-                .and_then(|p| p.canonicalize().ok())
+                .and_then(|p| dunce::canonicalize(&p).ok())
                 .and_then(|dir| crate::canvas::load(&dir).ok())
                 .map(|c| c.platform),
             allowed,
@@ -628,7 +628,7 @@ impl BrowserView {
 
     /// The canvas the page shows, if it's a canvas: its folder, resolved.
     pub(super) fn canvas_dir(&self) -> Option<PathBuf> {
-        let dir = served::local_path(&self.url)?.canonicalize().ok()?;
+        let dir = dunce::canonicalize(served::local_path(&self.url)?).ok()?;
         dir.join(crate::canvas::MANIFEST).is_file().then_some(dir)
     }
 
@@ -1508,7 +1508,7 @@ impl Workspace {
 
     /// Show a canvas: the tab already showing it, or a new one.
     pub(super) fn open_canvas(&mut self, dir: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let dir = dunce::canonicalize(&dir).unwrap_or_else(|_| dir.to_path_buf());
         let showing = self.tabs.iter().position(|t| match &t.kind {
             TabKind::Browser(id) => self.browsers.get(id).and_then(|b| b.as_ref().ok()).is_some_and(|b| b.read(cx).canvas_dir().as_deref() == Some(dir.as_path())),
             _ => false,

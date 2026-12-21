@@ -25,12 +25,16 @@ const SUGGESTED_MONO: &[&str] = &[
     "Berkeley Mono",
     "IBM Plex Mono",
     "Cascadia Code",
+    "Cascadia Mono",
+    "Consolas",
     "Source Code Pro",
     "Geist Mono",
     "Commit Mono",
     "Iosevka",
     "Hack",
 ];
+/// The code font's entry when none is chosen.
+const DEFAULT_MONO_LABEL: &str = if cfg!(windows) { "Consolas (default)" } else { "Menlo (default)" };
 /// The page's width, and the control column inside it. Descriptions get what
 /// is left as a fixed width: wrapped text in a flex column is measured before
 /// the column has its width, and runs into the control.
@@ -657,7 +661,7 @@ impl Workspace {
         };
         let (default, default_family, suggested) = match role {
             FontRole::Ui => ("System default", SYSTEM_UI, SUGGESTED_UI),
-            FontRole::Mono => ("Menlo (default)", DEFAULT_MONO, SUGGESTED_MONO),
+            FontRole::Mono => (DEFAULT_MONO_LABEL, DEFAULT_MONO, SUGGESTED_MONO),
             FontRole::Editor | FontRole::Terminal => ("Same as code font", self.settings.mono_font.as_deref().unwrap_or(DEFAULT_MONO), SUGGESTED_MONO),
         };
         let mut out = vec![item(default.into(), None, Some(default_family.into()))];

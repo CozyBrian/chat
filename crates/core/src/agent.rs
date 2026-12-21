@@ -1297,7 +1297,7 @@ pub fn keep_dropped_image(path: &Path) -> Option<PathBuf> {
 
 fn keep_temp_image_in(path: &Path, temp: &Path, dir: &Path) -> Option<PathBuf> {
     // `/var` is a link to `/private/var`, so compare where both really are.
-    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let real = |p: &Path| dunce::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     if !is_image(&path.to_string_lossy()) || !real(path).starts_with(real(temp)) {
         return None;
     }

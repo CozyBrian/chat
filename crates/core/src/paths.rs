@@ -15,7 +15,10 @@ pub fn from_url_path(path: &str) -> PathBuf {
     {
         let bytes = path.as_bytes();
         if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
-            return PathBuf::from(path[1..].replace('/', "\\"));
+            // Node-based servers write the drive in lower case (`/c:/…`); the
+            // rest of the app has it as Windows does, in upper case.
+            let path = format!("{}{}", path[1..2].to_ascii_uppercase(), &path[2..]);
+            return PathBuf::from(path.replace('/', "\\"));
         }
     }
     PathBuf::from(path)
@@ -57,6 +60,7 @@ mod tests {
     #[test]
     fn windows_drives_lose_and_gain_the_slash() {
         assert_eq!(from_url_path("/C:/Users/me/a.rs"), PathBuf::from(r"C:\Users\me\a.rs"));
+        assert_eq!(from_url_path("/c:/Users/me/a.rs"), PathBuf::from(r"C:\Users\me\a.rs"));
         assert_eq!(to_url_path(Path::new(r"C:\Users\me\a.rs")), "/C:/Users/me/a.rs");
         assert_eq!(to_url_path(Path::new(r"\\?\C:\Users\me")), "/C:/Users/me");
     }

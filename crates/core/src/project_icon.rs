@@ -77,7 +77,7 @@ fn rank(mut found: Vec<Suggestion>) -> Vec<Suggestion> {
     let mut seen_bytes = HashSet::new();
     found
         .into_iter()
-        .filter(|s| seen_paths.insert(s.path.canonicalize().unwrap_or_else(|_| s.path.clone())))
+        .filter(|s| seen_paths.insert(dunce::canonicalize(&s.path).unwrap_or_else(|_| s.path.clone())))
         .filter(|s| fingerprint(&s.path).is_none_or(|f| seen_bytes.insert(f)))
         .take(LIMIT)
         .collect()

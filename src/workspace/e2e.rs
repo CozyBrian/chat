@@ -32,7 +32,7 @@ fn fixture() -> (PathBuf, PathBuf) {
     std::fs::create_dir_all(project.join("src")).unwrap();
     // macOS reaches the temporary folder through a symlink; git and the
     // server report the real path, so the test uses it too.
-    let project = std::fs::canonicalize(&project).unwrap();
+    let project = dunce::canonicalize(&project).unwrap();
     std::fs::write(project.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
     std::fs::write(project.join("src/main.rs"), COMMITTED_MAIN).unwrap();
     std::fs::write(project.join("src/util.rs"), UTIL).unwrap();
@@ -563,7 +563,7 @@ fn installs_and_drives_typescript_and_json(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&base);
     let project = base.join("web");
     std::fs::create_dir_all(project.join("src")).unwrap();
-    let project = std::fs::canonicalize(&project).unwrap();
+    let project = dunce::canonicalize(&project).unwrap();
     let files = [
         ("package.json", "{\n  \"name\": \"web\",\n  \"version\": \"1.0.0\",\n  \"private\": true\n}\n"),
         ("tsconfig.json", "{\n  \"compilerOptions\": { \"strict\": true, \"target\": \"es2020\", \"module\": \"esnext\", \"moduleResolution\": \"bundler\" },\n  \"include\": [\"src\"]\n}\n"),
