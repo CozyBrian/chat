@@ -99,6 +99,60 @@ fn running(pid: u32) -> bool {
     }
 }
 
+/// Every process as `pid ppid rss` lines, resident memory in kilobytes, as
+/// `ps -A -o pid=,ppid=,rss=` prints it.
+#[cfg(unix)]
+pub fn memory_table() -> Option<String> {
+    let out = Command::new("ps").args(["-A", "-o", "pid=,ppid=,rss="]).output().ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Every process as `pid ppid rss` lines, as `ps` would print them: Windows'
+/// working set stands for resident memory. Processes this user can't open
+/// count as none.
+#[cfg(windows)]
+pub fn memory_table() -> Option<String> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        System::{
+            Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS},
+            ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+            Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+        },
+    };
+    let resident = |pid: u32| -> u64 {
+        // SAFETY: the handle is used only when OpenProcess returned one, and closed after.
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return 0;
+            }
+            let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            let mut counters = PROCESS_MEMORY_COUNTERS { cb: size, ..Default::default() };
+            let ok = K32GetProcessMemoryInfo(process, &mut counters, size) != 0;
+            CloseHandle(process);
+            if ok { counters.WorkingSetSize as u64 / 1024 } else { 0 }
+        }
+    };
+    let mut table = String::new();
+    // SAFETY: the snapshot is closed below; each entry is a local with its size set.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+        while more {
+            let (pid, parent) = (entry.th32ProcessID, entry.th32ParentProcessID);
+            table.push_str(&format!("{pid} {parent} {}\n", resident(pid)));
+            more = Process32NextW(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+    Some(table)
+}
+
 /// Windows: everything descended from `root`, by the parent each process
 /// names, ended at once. Windows has no polite stop to send a console
 /// process, and an agent's environment can't be read from outside, so
@@ -226,6 +280,14 @@ fn started_by(table: &str, root: u32, spared: &[u32]) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_this_process_memory() {
+        let table = memory_table().unwrap();
+        let me = std::process::id();
+        let row = table.lines().map(|l| l.split_whitespace().filter_map(|f| f.parse::<u64>().ok()).collect::<Vec<_>>()).find(|f| f.first() == Some(&u64::from(me)));
+        assert!(row.is_some_and(|f| f.len() == 3 && f[2] > 0), "{me} in {table}");
+    }
 
     #[test]
     fn finds_descendants_and_detached_by_tag() {
