@@ -1015,6 +1015,8 @@ dependencies = [
  "chat-core",
  "chat-widgets",
  "chrono",
+ "dunce",
+ "embed-resource",
  "futures",
  "gpui",
  "gpui-base",
@@ -1038,6 +1040,8 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "similar",
+ "webview2-com",
+ "windows 0.61.3",
 ]
 
 [[package]]
@@ -1051,6 +1055,7 @@ dependencies = [
  "chrono",
  "cocoa",
  "data-encoding",
+ "dunce",
  "futures",
  "gpui",
  "gpui-component",
@@ -1074,6 +1079,7 @@ dependencies = [
  "signal-hook",
  "similar",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

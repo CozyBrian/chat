@@ -105,7 +105,7 @@ impl Workspace {
     pub(super) fn chat_view(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
         let Some(thread) = self.current_thread() else {
-            return empty(colors, Glyph::Message, "No thread selected", "Pick a thread on the left, or start a new one with ⌘ N.").into_any_element();
+            return empty(colors, Glyph::Message, "No thread selected", chat_core::text!("Pick a thread on the left, or start a new one with {}.", keys("secondary-n"))).into_any_element();
         };
         // Where the selection was last painted, for its "Add to chat" button,
         // before text records where it lands this time.

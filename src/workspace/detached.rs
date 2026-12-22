@@ -95,7 +95,9 @@ impl Workspace {
 
     /// Move the tab at `index` into a window of its own.
     pub(super) fn detach(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(index).filter(|t| !t.fixed()).and_then(|t| pop_tab(&t.kind)) else { return };
+        let Some(tab) = self.tabs.get(index).filter(|t| t.kind != TabKind::Chat).and_then(|t| pop_tab(&t.kind)) else { return };
+        // A pinned tab can leave too: its window holds it now.
+        self.tabs[index].pinned = false;
         self.show_tab(tab, None, None, cx);
     }
 
@@ -1022,12 +1024,12 @@ impl Render for PopoutView {
             })
             .on_modifiers_changed({
                 let ws = self.workspace.clone();
-                move |e: &ModifiersChangedEvent, _, cx| ws.update(cx, |s, cx| s.lsp_modifiers(e.modifiers.platform, cx))
+                move |e: &ModifiersChangedEvent, _, cx| ws.update(cx, |s, cx| s.lsp_modifiers(e.modifiers.secondary(cx), cx))
             })
             .when(file, |s| {
                 s.on_key_down(move |e: &KeyDownEvent, window, cx| {
                     let key = e.keystroke.key.as_str();
-                    if key == "c" && e.keystroke.modifiers.platform {
+                    if key == "c" && e.keystroke.modifiers.secondary(cx) {
                         if let Some(text) = copy.read(cx).code_text_selected() {
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
                         }
@@ -1050,7 +1052,8 @@ impl Render for PopoutView {
                         .gap(px(6.))
                         .text_size(px(crate::theme::scaled_ui(13.)))
                         .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().font_weight(FontWeight::MEDIUM).child(self.title.clone()))
-                        .child(
+                        // A click, not part of the title bar Windows drags by.
+                        .child(div().occlude().child(
                             Button::new("attach")
                                 .ghost()
                                 .xsmall()
@@ -1066,7 +1069,7 @@ impl Render for PopoutView {
                                         PopTab::Thread(row) => s.attach_thread(row, cx),
                                     });
                                 }),
-                        ),
+                        )),
                 ),
             )
             // Under the title bar, not in it: a press there moves the window,

@@ -1233,7 +1233,7 @@ fn fetch_remote_image_in(dir: &Path, url: &str) -> Option<PathBuf> {
 pub fn local_image(url: &str) -> Option<PathBuf> {
     let url = url.strip_prefix('<').and_then(|u| u.strip_suffix('>')).unwrap_or(url);
     let path = if let Some(rest) = url.strip_prefix("file://") {
-        PathBuf::from(rest.replace("%20", " "))
+        crate::paths::from_url_path(&rest.replace("%20", " "))
     } else if let Some(rest) = url.strip_prefix("~/") {
         std::env::home_dir()?.join(rest)
     } else {
@@ -1297,7 +1297,7 @@ pub fn keep_dropped_image(path: &Path) -> Option<PathBuf> {
 
 fn keep_temp_image_in(path: &Path, temp: &Path, dir: &Path) -> Option<PathBuf> {
     // `/var` is a link to `/private/var`, so compare where both really are.
-    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let real = |p: &Path| dunce::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     if !is_image(&path.to_string_lossy()) || !real(path).starts_with(real(temp)) {
         return None;
     }
@@ -1372,10 +1372,12 @@ fn prompt(text: String, images: bool) -> Vec<ContentBlock> {
 /// may have spaces (Application Support does), so a name is read only after it:
 /// stored names are hex and an extension, ending at anything else.
 fn mentioned_images(text: &str, dir: &Path) -> Vec<PathBuf> {
-    let marker = format!("@{}/", dir.display());
+    let marker = format!("@{}", dir.display());
     let mut seen = Vec::new();
     for (at, _) in text.match_indices(&marker) {
-        let name = &text[at + marker.len()..];
+        // The folder, then a separator: `/`, or on Windows also `\`.
+        let rest = &text[at + marker.len()..];
+        let Some(name) = rest.strip_prefix('/').or_else(|| if cfg!(windows) { rest.strip_prefix('\\') } else { None }) else { continue };
         let end = name.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))).unwrap_or(name.len());
         let path = dir.join(name[..end].trim_end_matches('.'));
         if end > 0 && !seen.contains(&path) {
@@ -1626,9 +1628,10 @@ fn broken_npx_cache(message: &str) -> Option<PathBuf> {
     if !message.contains("ENOTEMPTY") {
         return None;
     }
-    let at = message.find("/_npx/")?;
+    // npm's cache is `…/_npx/<hash>`, and on Windows `…\_npx\<hash>`.
+    let (at, marker) = ["/_npx/", "\\_npx\\"].into_iter().filter_map(|m| Some((message.find(m)?, m))).min()?;
     let start = message[..at].rfind(|c: char| c.is_whitespace() || c == '\'' || c == '"').map_or(0, |i| i + 1);
-    let rest = &message[at + "/_npx/".len()..];
+    let rest = &message[at + marker.len()..];
     let hash = &rest[..rest.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(rest.len())];
     let dir = PathBuf::from(&message[start..at]).join("_npx").join(hash);
     (!hash.is_empty() && dir.is_absolute()).then_some(dir)
@@ -1939,10 +1942,8 @@ mod tests {
     #[test]
     fn answers_the_mock_agents_question() {
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/mock-agent.py");
-        if std::process::Command::new("python3").arg("--version").output().is_err() {
-            return;
-        }
-        let spec = AgentSpec::new("Mock", "python3", &[script]);
+        let Some(python) = python() else { return };
+        let spec = AgentSpec::new("Mock", python, &[script]);
         let (commands, mut events, run) = connect(spec, std::env::temp_dir(), Vec::new(), None, Vec::new(), None, None);
         std::thread::spawn(move || block_on(run));
         let mut next = move || block_on(events.next()).expect("connection closed early");
@@ -1978,11 +1979,18 @@ mod tests {
         }
     }
 
+    /// The Python the mock agent runs on, if there's one that runs: `python` on
+    /// Windows, where `python3` may be the Store's stand-in.
+    fn python() -> Option<&'static str> {
+        let name = if cfg!(windows) { "python" } else { "python3" };
+        std::process::Command::new(name).arg("--version").output().ok().filter(|o| o.status.success()).map(|_| name)
+    }
+
     /// A session started with a mode to run in, sent its prompt at once.
     fn mock_with_mode(mode: &str) -> Option<impl FnMut() -> Event> {
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/mock-agent.py");
-        std::process::Command::new("python3").arg("--version").output().ok()?;
-        let spec = AgentSpec::new("Mock", "python3", &[script]);
+        let python = python()?;
+        let spec = AgentSpec::new("Mock", python, &[script]);
         let picks = vec![(MODE_PICK.to_owned(), mode.to_owned())];
         let (commands, mut events, run) = connect(spec, std::env::temp_dir(), Vec::new(), None, picks, None, None);
         commands.unbounded_send(Command::Prompt("edit the file".into())).unwrap();
@@ -2024,10 +2032,8 @@ mod tests {
     #[test]
     fn talks_to_the_mock_agent() {
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/mock-agent.py");
-        if std::process::Command::new("python3").arg("--version").output().is_err() {
-            return;
-        }
-        let spec = AgentSpec::new("Mock", "python3", &[script]);
+        let Some(python) = python() else { return };
+        let spec = AgentSpec::new("Mock", python, &[script]);
         let (commands, mut events, run) = connect(spec, std::env::temp_dir(), Vec::new(), None, Vec::new(), None, None);
         std::thread::spawn(move || block_on(run));
         let mut next = move || block_on(events.next()).expect("connection closed early");
@@ -2089,6 +2095,16 @@ mod tests {
         assert_eq!(next(), Event::TurnEnded(Err(Failure::SignedOut { agent: "Mock".into(), command: None })));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn finds_the_broken_npx_cache_in_a_windows_enotempty_failure() {
+        let message = r"npm error code ENOTEMPTY
+npm error syscall rename
+npm error path C:\Users\me\AppData\Local\npm-cache\_npx\d820eb7d96bc2600\node_modules\@anthropic-ai\x";
+        assert_eq!(broken_npx_cache(message), Some(PathBuf::from(r"C:\Users\me\AppData\Local\npm-cache\_npx\d820eb7d96bc2600")));
+    }
+
+    #[cfg(unix)]
     #[test]
     fn finds_the_broken_npx_cache_in_an_enotempty_failure() {
         let message = r#"Internal error: "Process exited with exit status: 190: npm error code ENOTEMPTY\nnpm error syscall rename\nnpm error path /Users/me/.npm/_npx/d820eb7d96bc2600/node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64\nnpm error dest /Users/me/.npm/_npx/d820eb7d96bc2600/node_modules/@anthropic-ai/.claude-agent-sdk-darwin-arm64-uUso6wUG\nnpm error errno -66""#;
@@ -2101,6 +2117,7 @@ mod tests {
     }
 
     /// An agent whose npx cache is broken is started again once it's cleared.
+    #[cfg(unix)]
     #[test]
     fn starts_again_after_clearing_a_broken_npx_cache() {
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/mock-agent.py");
@@ -2128,10 +2145,8 @@ mod tests {
     #[test]
     fn reopens_a_session_without_its_replay() {
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/mock-agent.py");
-        if std::process::Command::new("python3").arg("--version").output().is_err() {
-            return;
-        }
-        let spec = AgentSpec::new("Mock", "python3", &[script]);
+        let Some(python) = python() else { return };
+        let spec = AgentSpec::new("Mock", python, &[script]);
         let (commands, mut events, run) = connect(spec, std::env::temp_dir(), Vec::new(), Some("mock-7".into()), Vec::new(), None, None);
         std::thread::spawn(move || block_on(run));
         let mut next = move || block_on(events.next()).expect("connection closed early");

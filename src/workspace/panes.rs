@@ -575,10 +575,11 @@ fn code_cell(offset: Pixels, text: StyledText, guides: Guides, pick: Option<Pick
                 let (source, row) = (source.clone(), *row);
                 this.update(cx, |s, cx| {
                     s.place_cursor(&source, row, cx);
-                    if !m.platform {
+                    // ⌘-click on the Mac, Ctrl-click elsewhere, goes to definition.
+                    if !m.secondary(cx) {
                         s.press_text(&source, e.position, e.click_count, m.shift, window, cx);
                     }
-                    match (m.platform, m.shift, m.alt || m.control) {
+                    match (m.secondary(cx), m.shift, m.alt || (if cfg!(target_os = "macos") { m.control } else { m.platform })) {
                     (true, true, false) => s.find_references_at(source, row, line, at, e.position, window, cx),
                     (true, false, false) => s.go_to_definition_at(source, row, line, at, e.position, window, cx),
                     (false, false, false) => s.pick_symbol(source, row, line, at, e.position, window, cx),
@@ -594,7 +595,7 @@ fn code_cell(offset: Pixels, text: StyledText, guides: Guides, pick: Option<Pick
                 if text.borrow().dragging {
                     return;
                 }
-                this.update(cx, |s, cx| s.hover_code(source, *row, line, at, e.modifiers.platform, e.position, cx)).ok();
+                this.update(cx, |s, cx| s.hover_code(source, *row, line, at, e.modifiers.secondary(cx), e.position, cx)).ok();
             })
             .on_hover(move |hovered: &bool, _, cx| {
                 if !*hovered {

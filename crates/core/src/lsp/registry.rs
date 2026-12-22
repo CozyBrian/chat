@@ -132,16 +132,48 @@ pub fn root_for(file: &Path, markers: &[String], projects: &[PathBuf]) -> PathBu
 }
 
 /// Where `command` is found on `path`, if anywhere. A path with a slash is
-/// taken as it is.
+/// taken as it is. On Windows a bare name also matches the extensions in
+/// `PATHEXT` (`npx` is `npx.cmd` there).
 pub fn which(command: &str, path: Option<&str>) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let runnable = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
-    if command.contains('/') {
-        let p = PathBuf::from(command);
-        return runnable(&p).then_some(p);
+    if command.contains('/') || (cfg!(windows) && command.contains('\\')) {
+        return with_extensions(&PathBuf::from(command)).into_iter().find(|p| runnable(p));
     }
     let path = path.map(str::to_string).or_else(|| std::env::var("PATH").ok())?;
-    std::env::split_paths(&path).map(|dir| dir.join(command)).find(|p| runnable(p))
+    std::env::split_paths(&path).flat_map(|dir| with_extensions(&dir.join(command))).find(|p| runnable(p))
+}
+
+/// The names `path` may run as: itself, and on Windows with each `PATHEXT`
+/// extension added when it has none of its own.
+fn with_extensions(path: &Path) -> Vec<PathBuf> {
+    let mut names = vec![path.to_path_buf()];
+    if cfg!(windows) && path.extension().is_none() {
+        let exts = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+        names.extend(exts.split(';').filter(|e| !e.is_empty()).map(|e| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(e.to_ascii_lowercase());
+            PathBuf::from(name)
+        }));
+    }
+    names
+}
+
+/// Whether `path` is a file that can be run: executable on Unix, and on
+/// Windows a file with one of the `PATHEXT` extensions.
+pub fn runnable(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else { return false };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let exts = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into()).to_ascii_lowercase();
+        path.extension().is_some_and(|e| exts.split(';').any(|x| x.strip_prefix('.') == Some(&*e.to_string_lossy().to_ascii_lowercase())))
+    }
 }
 
 /// A rustup proxy stands in for components that may not be installed: it's on
@@ -165,8 +197,8 @@ pub fn proxy_missing(found: &Path) -> bool {
 }
 
 fn ask_proxy(found: &Path) -> bool {
-    let Ok(real) = std::fs::canonicalize(found) else { return false };
-    if real.file_name().is_none_or(|n| n != "rustup") {
+    let Ok(real) = dunce::canonicalize(found) else { return false };
+    if real.file_stem().is_none_or(|n| n != "rustup") {
         return false;
     }
     let Some(name) = found.file_name() else { return false };
@@ -177,9 +209,13 @@ fn ask_proxy(found: &Path) -> bool {
 /// `file://` URI for an absolute path, percent-encoding what a URI can't hold.
 pub fn uri(path: &Path) -> Option<lsp_types::Uri> {
     let mut out = String::from("file://");
-    for b in path.to_str()?.bytes() {
+    path.to_str()?;
+    let text = crate::paths::to_url_path(path);
+    for (i, b) in text.bytes().enumerate() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            // A Windows drive's colon: `/C:/…`.
+            b':' if cfg!(windows) && i == 2 => out.push(':'),
             _ => out.push_str(&format!("%{b:02X}")),
         }
     }
@@ -203,7 +239,7 @@ pub fn path(uri: &lsp_types::Uri) -> Option<PathBuf> {
         out.push(bytes[i]);
         i += 1;
     }
-    Some(PathBuf::from(String::from_utf8(out).ok()?))
+    Some(crate::paths::from_url_path(&String::from_utf8(out).ok()?))
 }
 
 /// Places with the same file reached through different paths (a symlinked
@@ -213,7 +249,7 @@ pub fn unique<R: PartialEq + Clone>(found: Vec<(PathBuf, R)>) -> Vec<(PathBuf, R
     let mut seen: Vec<(PathBuf, R)> = Vec::new();
     let mut out = Vec::new();
     for (path, range) in found {
-        let real = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let real = dunce::canonicalize(&path).unwrap_or_else(|_| path.clone());
         if !seen.iter().any(|(p, r)| *p == real && *r == range) {
             seen.push((real, range.clone()));
             out.push((path, range));

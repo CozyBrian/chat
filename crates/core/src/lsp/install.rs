@@ -30,13 +30,15 @@ impl Installer {
         }
     }
 
-    /// Where the server's command ends up, under `root`.
+    /// Where the server's command ends up, under `root`. On Windows npm
+    /// leaves a `.cmd` beside its shell script, and `go install` an `.exe`.
     fn bin_in(self, root: &Path) -> PathBuf {
         let dir = root.join(self.dir());
+        let ext = |bin: &str, ext: &str| if cfg!(windows) { format!("{bin}.{ext}") } else { bin.to_string() };
         match self {
-            Self::Npm { bin, .. } => dir.join("node_modules/.bin").join(bin),
-            Self::Release { bin, .. } => dir.join(bin),
-            Self::Go { bin, .. } => dir.join("bin").join(bin),
+            Self::Npm { bin, .. } => dir.join("node_modules").join(".bin").join(ext(bin, "cmd")),
+            Self::Release { bin, .. } => dir.join(ext(bin, "exe")),
+            Self::Go { bin, .. } => dir.join("bin").join(ext(bin, "exe")),
         }
     }
 
@@ -223,7 +225,9 @@ fn nested_targets(root: &Path) -> Vec<String> {
         .filter(|e| e.file_name() == "Cargo.toml" && e.depth() > 1)
         .filter_map(|e| {
             let target = e.path().parent()?.join("target");
-            target.is_dir().then(|| target.strip_prefix(root).ok().map(|p| p.to_string_lossy().into_owned()))?
+            // `/`-separated on every system, as settings files write paths.
+            let relative = |p: &Path| p.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+            target.is_dir().then(|| target.strip_prefix(root).ok().map(relative))?
         })
         .collect();
     found.sort();
@@ -248,8 +252,7 @@ fn dir_has_typescript(root: &Path, dir: &str) -> bool {
 }
 
 fn runnable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    registry::runnable(path)
 }
 
 /// The command a server Chat installed runs as, if it's there.
@@ -387,14 +390,18 @@ mod tests {
         assert!(matches!(installer(&spec("terraform-ls")), Some(Installer::Go { .. })));
         assert!(matches!(installer(&spec("prisma-language-server")), Some(Installer::Npm { .. })));
         assert!(matches!(installer(&spec("astro-ls")), Some(Installer::Npm { packages, .. }) if packages.contains(&"typescript@6")));
-        assert!(matches!(installer(&spec("marksman")), Some(Installer::Release { .. })));
-        assert!(matches!(installer(&spec("lemminx")), Some(Installer::Release { .. })));
+        // Release binaries are for macOS and Linux; on Windows these come from PATH.
+        if cfg!(not(windows)) {
+            assert!(matches!(installer(&spec("marksman")), Some(Installer::Release { .. })));
+            assert!(matches!(installer(&spec("lemminx")), Some(Installer::Release { .. })));
+        }
         // A server pointed at another command is the user's own.
         let mut own = spec("typescript-language-server");
         own.command = "/opt/tsls".into();
         assert!(installer(&own).is_none());
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn puts_commands_where_installers_leave_them() {
         let root = Path::new("/x");
@@ -405,6 +412,17 @@ mod tests {
         assert_eq!(installer(&spec("gopls")).unwrap().bin_in(root), Path::new("/x/gopls/bin/gopls"));
         assert_eq!(installer(&spec("astro-ls")).unwrap().bin_in(root), Path::new("/x/astro-ls/node_modules/.bin/astro-ls"));
         assert_eq!(installer(&spec("lemminx")).unwrap().bin_in(root), Path::new("/x/lemminx/lemminx"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn puts_commands_where_installers_leave_them() {
+        let root = Path::new(r"C:\x");
+        assert_eq!(
+            installer(&spec("vscode-css-language-server")).unwrap().bin_in(root),
+            Path::new(r"C:\x\vscode-langservers-extracted\node_modules\.bin\vscode-css-language-server.cmd")
+        );
+        assert_eq!(installer(&spec("gopls")).unwrap().bin_in(root), Path::new(r"C:\x\gopls\bin\gopls.exe"));
     }
 
     #[test]

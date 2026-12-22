@@ -1,6 +1,7 @@
 //! Stamps the build with the commit it was made from, as `CHAT_COMMIT`, so the
 //! install button can tell when the repository has moved past it. Empty when
-//! built outside a Git checkout.
+//! built outside a Git checkout. On Windows, also embeds the app icon
+//! (assets/AppIcon.ico) in chat.exe.
 use std::process::Command;
 
 fn git(args: &[&str]) -> Option<String> {
@@ -23,5 +24,13 @@ fn main() {
         if std::path::Path::new(&path).exists() {
             println!("cargo:rerun-if-changed={path}");
         }
+    }
+
+    println!("cargo:rerun-if-changed=assets/windows.rc");
+    println!("cargo:rerun-if-changed=assets/AppIcon.ico");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        embed_resource::compile("assets/windows.rc", embed_resource::NONE)
+            .manifest_optional()
+            .expect("the Windows icon resource to compile");
     }
 }

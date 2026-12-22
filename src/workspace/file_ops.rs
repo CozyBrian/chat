@@ -33,12 +33,12 @@ impl Workspace {
         let name = path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy());
         let unsaved = self.edits.iter().any(|(p, e)| e.dirty && p.starts_with(&path));
         let detail = match (path.is_dir() && !path.is_symlink(), unsaved) {
-            (true, false) => "Everything inside goes with it. You can get it back from the Trash.",
-            (true, true) => "Everything inside goes with it, and unsaved edits to its files are lost. You can get the rest back from the Trash.",
-            (false, false) => "You can get it back from the Trash.",
-            (false, true) => "Your unsaved edits are lost. You can get the rest back from the Trash.",
+            (true, false) => chat_core::text!("Everything inside goes with it. You can get it back from the {TRASH}."),
+            (true, true) => chat_core::text!("Everything inside goes with it, and unsaved edits to its files are lost. You can get the rest back from the {TRASH}."),
+            (false, false) => chat_core::text!("You can get it back from the {TRASH}."),
+            (false, true) => chat_core::text!("Your unsaved edits are lost. You can get the rest back from the {TRASH}."),
         };
-        let answer = window.prompt(PromptLevel::Warning, &format!("Move “{name}” to the Trash?"), Some(detail), &["Move to Trash", "Cancel"], cx);
+        let answer = window.prompt(PromptLevel::Warning, &format!("Move “{name}” to the {}?", chat_core::platform::TRASH), Some(detail), &[chat_core::text!("Move to {TRASH}"), "Cancel"], cx);
         let at = window.mouse_position();
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
@@ -51,7 +51,7 @@ impl Workspace {
     /// Send `path` to the Trash, closing what was open on it or inside it.
     pub(super) fn trash_path(&mut self, path: &Path, at: Point<Pixels>, cx: &mut Context<Self>) {
         if let Err(e) = trash(path) {
-            return self.notice(format!("Couldn't move to the Trash: {e}"), at, cx);
+            return self.notice(format!("Couldn't move to the {}: {e}", chat_core::platform::TRASH), at, cx);
         }
         // Dropped before anything closes: closing would save them, and write the file back.
         self.edits.retain(|p, _| !p.starts_with(path));
@@ -218,7 +218,7 @@ impl Workspace {
             .on_action(cx.listener(|s, _: &gpui_component::input::Enter, window, cx| s.finish_create(true, window, cx)))
             .child(label(colors, format!("New {} in {place}", if folder { "folder" } else { "file" })).px_1())
             .child(gpui_component::Sizable::small(gpui_component::input::Input::new(&self.create_input)))
-            .child(label(colors, "↵ to create · esc to cancel").px_1().text_size(px(crate::theme::scaled_ui(11.))).text_color(rgb(colors.quiet)))
+            .child(label(colors, chat_core::text!("{} to create · Esc to cancel", keys("enter"))).px_1().text_size(px(crate::theme::scaled_ui(11.))).text_color(rgb(colors.quiet)))
             .into_any_element()
     }
 

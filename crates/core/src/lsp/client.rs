@@ -188,6 +188,16 @@ fn stop(mut child: Child) {
             .stderr(Stdio::null())
             .status();
     }
+    // Windows: end the server and everything under it.
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
     let _ = child.kill();
     let _ = child.wait();
 }

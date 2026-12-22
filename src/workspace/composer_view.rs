@@ -276,13 +276,13 @@ impl Workspace {
             .map(|s| if resume { s.child(icon(Glyph::Play).size(px(12.))) } else { s.child(icon(IconName::ArrowUp)) })
             .tooltip(move |w, cx| {
                 let tip = if resume {
-                    "Continue · ↵"
+                    chat_core::text!("Continue · {}", keys("enter"))
                 } else if !busy {
-                    "Send · ↵"
+                    chat_core::text!("Send · {}", keys("enter"))
                 } else if follow_up == FollowUpMode::Queue || !supports_steering {
-                    "Queue message · ↵"
+                    chat_core::text!("Queue message · {}", keys("enter"))
                 } else {
-                    "Steer agent · ↵"
+                    chat_core::text!("Steer agent · {}", keys("enter"))
                 };
                 Tooltip::new(tip).build(w, cx)
             })

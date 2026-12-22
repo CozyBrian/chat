@@ -712,7 +712,7 @@ impl Workspace {
                         .text_size(px(crate::theme::scaled_ui(12.)))
                         .text_color(rgb(colors.muted))
                         .child(div().size(px(7.)).rounded_full().bg(rgb(colors.amber)))
-                        .child(if manual { "Unsaved · ⌘ S" } else { "Unsaved" }),
+                        .child(if manual { chat_core::text!("Unsaved · {}", keys("secondary-s")) } else { "Unsaved" }),
                 )
                 .child(
                     Button::new("revert-edit")
@@ -973,7 +973,7 @@ impl Workspace {
             };
             let (m, point, clicks) = (mouse.modifiers, mouse.position, mouse.click_count);
             let (taken, kind) = match mouse.kind {
-                TextMouseKind::Down(MouseButton::Left) if m.platform && !(m.alt || m.control) => (true, mouse.kind),
+                TextMouseKind::Down(MouseButton::Left) if m.secondary(cx) && !(m.alt || (if cfg!(target_os = "macos") { m.control } else { m.platform })) => (true, mouse.kind),
                 TextMouseKind::Down(MouseButton::Right) => (true, mouse.kind),
                 TextMouseKind::Down(MouseButton::Left) => (false, mouse.kind),
                 TextMouseKind::Move => (false, mouse.kind),
@@ -982,8 +982,8 @@ impl Workspace {
             let path = path.clone();
             window.defer(cx, move |window, cx| {
                 ws.update(cx, |s, cx| match kind {
-                    TextMouseKind::Down(MouseButton::Left) if m.platform && m.shift => s.find_references_at(source, row, &line, Some(at), point, window, cx),
-                    TextMouseKind::Down(MouseButton::Left) if m.platform => s.go_to_definition_at(source, row, &line, Some(at), point, window, cx),
+                    TextMouseKind::Down(MouseButton::Left) if m.secondary(cx) && m.shift => s.find_references_at(source, row, &line, Some(at), point, window, cx),
+                    TextMouseKind::Down(MouseButton::Left) if m.secondary(cx) => s.go_to_definition_at(source, row, &line, Some(at), point, window, cx),
                     TextMouseKind::Down(MouseButton::Left) => {
                         s.line_selection = None;
                         s.place_cursor(&source, row, cx);
@@ -1002,7 +1002,7 @@ impl Workspace {
                             s.code_hover = Some((path.clone(), row));
                             cx.notify();
                         }
-                        s.hover_code(&source, row, &line, Some(at), m.platform, point, cx);
+                        s.hover_code(&source, row, &line, Some(at), m.secondary(cx), point, cx);
                     }
                 });
             });

@@ -6,7 +6,13 @@ use std::cell::RefCell;
 
 /// The platform's own interface font.
 pub const SYSTEM_UI: &str = ".SystemUIFont";
+/// The code font when none is chosen: one every install of the system has.
+/// Windows has no Menlo; asked for it, GPUI falls back to the proportional
+/// interface font, and the terminal's grid no longer lines up.
+#[cfg(not(windows))]
 pub const DEFAULT_MONO: &str = "Menlo";
+#[cfg(windows)]
+pub const DEFAULT_MONO: &str = "Consolas";
 pub const UI_SIZE: f32 = 13.;
 pub const MONO_SIZE: f32 = 12.;
 
