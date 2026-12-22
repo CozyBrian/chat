@@ -2,16 +2,20 @@
 //! language servers. Its own crate so editing the interface doesn't recompile it.
 pub mod agent;
 pub mod canvas;
+pub mod console;
 pub mod copy;
 pub mod editors;
 pub mod git;
 pub mod git_watch;
 pub mod graph;
 pub mod icons;
+pub mod local_socket;
 pub mod lsp;
 pub mod missions;
 pub mod model;
 pub mod notify;
+pub mod paths;
+pub mod platform;
 pub mod pasteboard;
 pub mod project_icon;
 pub mod project_search;
@@ -30,6 +34,11 @@ pub mod worktree_tool;
 /// which a burst of git, language servers, terminals and agents runs past
 /// ("Too many open files"). macOS refuses more than `OPEN_MAX` (10240) for one
 /// process, whatever the hard limit says.
+/// Windows has no such limit to lift.
+#[cfg(not(unix))]
+pub fn raise_open_files() {}
+
+#[cfg(unix)]
 pub fn raise_open_files() {
     const OPEN_MAX: libc::rlim_t = 10240;
     unsafe {

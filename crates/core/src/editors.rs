@@ -54,8 +54,8 @@ pub const FINDER: &str = "/System/Library/CoreServices/Finder.app";
 
 fn search_dirs() -> Vec<PathBuf> {
     let mut dirs = vec![PathBuf::from("/Applications")];
-    if let Some(home) = std::env::var_os("HOME") {
-        dirs.push(PathBuf::from(home).join("Applications"));
+    if let Some(home) = crate::paths::home() {
+        dirs.push(home.join("Applications"));
     }
     dirs.push("/System/Applications".into());
     dirs
@@ -79,8 +79,10 @@ pub fn installed() -> Vec<Editor> {
 
 /// An app's icon as a PNG, converted from its `.icns` into the cache once.
 pub fn icon(app: &Path) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let cache = PathBuf::from(home).join("Library/Caches/Chat/app-icons");
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let cache = crate::paths::home()?.join("Library/Caches/Chat/app-icons");
     let name = app.file_stem()?.to_string_lossy().into_owned();
     let out = cache.join(format!("{name}.png"));
     let plist = app.join("Contents/Info.plist");

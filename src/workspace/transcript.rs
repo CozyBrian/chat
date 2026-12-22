@@ -23,11 +23,11 @@ fn link_path(url: &str, root: Option<&Path>) -> Option<(PathBuf, Option<(usize, 
         None => (raw, None),
     };
     let raw = raw.split('?').next().unwrap_or(raw);
-    let mut raw = percent_decode(raw);
-    if let Some(rest) = raw.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
+    let mut raw = chat_core::paths::from_url_path(&percent_decode(raw)).to_string_lossy().into_owned();
+    if raw.starts_with("~/")
+        && let Some(home) = chat_core::paths::expand_tilde(&raw)
     {
-        raw = format!("{home}/{rest}");
+        raw = home.to_string_lossy().into_owned();
     }
     if raw.is_empty() || raw.contains("://") {
         return None;
@@ -311,8 +311,10 @@ fn image_line(line: &str) -> Option<std::path::PathBuf> {
     let (_, target) = rest.split_once("](")?;
     let target = target.strip_suffix(')')?;
     let target = target.strip_prefix('<').and_then(|t| t.strip_suffix('>')).unwrap_or(target);
-    let target = target.strip_prefix("file://").unwrap_or(target);
-    let path = std::path::PathBuf::from(target);
+    let path = match target.strip_prefix("file://") {
+        Some(rest) => chat_core::paths::from_url_path(rest),
+        None => std::path::PathBuf::from(target),
+    };
     (path.is_absolute() && path.is_file()).then_some(path)
 }
 
@@ -860,7 +862,7 @@ impl Workspace {
     /// it in a code block, so it can be copied.
     fn sign_in_block(&self, colors: Palette, thread: usize, index: usize, agent: &str, command: Option<&str>) -> Div {
         let steps = match command {
-            Some(_) => "Run this in a terminal (⌃ `), finish signing in in your browser, then send your message again.",
+            Some(_) => chat_core::text!("Run this in a terminal ({}), finish signing in in your browser, then send your message again.", keys("ctrl-`")),
             None => "Sign in with its own command-line tool, then send your message again.",
         };
         row()
@@ -1144,7 +1146,7 @@ impl Workspace {
                 .child(button("Submit", true).on_click(cx.listener(move |s, _, _, cx| s.reply(thread, id, false, cx))))
                 .child(button("Skip", false).on_click(cx.listener(move |s, _, _, cx| s.reply(thread, id, true, cx))))
                 .when(keyed, |s| {
-                    s.child(div().flex_1()).child(label(colors, "↑↓ choose · Space pick · Tab next · ⌘↩ send · Esc skip").text_color(rgb(colors.quiet)))
+                    s.child(div().flex_1()).child(label(colors, chat_core::text!("↑↓ choose · Space pick · Tab next · {} send · Esc skip", keys("secondary-enter"))).text_color(rgb(colors.quiet)))
                 }),
         );
         card(colors)
@@ -1166,7 +1168,7 @@ impl Workspace {
                 return cx.open_url(url);
             }
             match link_path(url, root.as_deref()) {
-                Some((path, _)) if window.modifiers().platform && path.exists() => cx.reveal_path(&path),
+                Some((path, _)) if window.modifiers().secondary(cx) && path.exists() => cx.reveal_path(&path),
                 Some((path, lines)) if path.is_file() => {
                     this.update(cx, |s, cx| s.open_at(path, lines, cx)).ok();
                 }

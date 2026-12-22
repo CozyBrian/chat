@@ -3,12 +3,12 @@
 //! the thread is called (`set_title`); and tools to use the browser tab beside
 //! the chat (`browser_*`). The agent starts this binary again as a stdio MCP
 //! server (`chat --worktree-tool …`); a call is checked and passed to the
-//! running app over a Unix socket. Reports are answered at once; browser calls
+//! running app over a local socket (see [`crate::local_socket`]). Reports are answered at once; browser calls
 //! wait for the app to answer.
 use serde_json::{Value, json};
+use crate::local_socket::{self, Stream};
 use std::{
     io::{BufRead, BufReader, Write},
-    os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
     process::Command,
     sync::OnceLock,
@@ -94,21 +94,25 @@ pub fn socket() -> Option<&'static Path> {
 /// and nothing else.
 pub fn listen(send: impl Fn(Message, Option<Answer>) + Send + Sync + 'static) -> std::io::Result<()> {
     let path = std::env::temp_dir().join(format!("chat-{}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path)?;
+    let listener = local_socket::bind(&path)?;
     let _ = SOCKET.set(path);
     let send = std::sync::Arc::new(send);
     std::thread::Builder::new().name("worktree-tool".into()).spawn(move || {
+        let gate = listener.gate();
         for stream in listener.incoming().flatten() {
             // A browser call can take a while: one thread each, so reports aren't held up.
-            let send = send.clone();
-            let _ = std::thread::Builder::new().name("worktree-tool-call".into()).spawn(move || answer(&stream, &*send));
+            let (send, gate) = (send.clone(), gate.clone());
+            let _ = std::thread::Builder::new().name("worktree-tool-call".into()).spawn(move || {
+                if gate.admits(&stream) {
+                    answer(&stream, &*send)
+                }
+            });
         }
     })?;
     Ok(())
 }
 
-fn answer(stream: &UnixStream, send: &dyn Fn(Message, Option<Answer>)) {
+fn answer(stream: &Stream, send: &dyn Fn(Message, Option<Answer>)) {
     let mut line = String::new();
     if BufReader::new(stream).read_line(&mut line).is_err() {
         return;
@@ -153,8 +157,8 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 fn checkout(dir: &Path) -> Option<(PathBuf, PathBuf)> {
     let out = git(dir, &["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"])?;
     let mut lines = out.lines();
-    let top = std::fs::canonicalize(lines.next()?).ok()?;
-    let common = std::fs::canonicalize(lines.next()?).ok()?;
+    let top = dunce::canonicalize(lines.next()?).ok()?;
+    let common = dunce::canonicalize(lines.next()?).ok()?;
     Some((top, common))
 }
 
@@ -166,10 +170,10 @@ fn resolve(folders: &[PathBuf], folder: Option<&str>, worktree: &str) -> Result<
         return Err(format!("`worktree` must be an absolute path, not {worktree:?}."));
     }
     let (top, common) = checkout(path).ok_or_else(|| format!("{worktree} is not inside a Git checkout."))?;
-    let wanted = folder.map(|f| std::fs::canonicalize(f).unwrap_or_else(|_| PathBuf::from(f)));
+    let wanted = folder.map(|f| dunce::canonicalize(f).unwrap_or_else(|_| PathBuf::from(f)));
     let mut matches = folders.iter().filter_map(|f| {
         let (own, repo) = checkout(f)?;
-        let named = wanted.as_ref().is_none_or(|w| std::fs::canonicalize(f).is_ok_and(|c| &c == w));
+        let named = wanted.as_ref().is_none_or(|w| dunce::canonicalize(f).is_ok_and(|c| &c == w));
         (repo == common && named).then(|| (f.clone(), own))
     });
     let Some((folder, own)) = matches.next() else {
@@ -184,7 +188,7 @@ fn resolve(folders: &[PathBuf], folder: Option<&str>, worktree: &str) -> Result<
 
 /// Send one message and read the app's one-line answer.
 fn exchange(socket: &Path, message: &Message) -> Result<String, String> {
-    let mut stream = UnixStream::connect(socket).map_err(|e| format!("The app isn't listening: {e}"))?;
+    let mut stream = local_socket::connect(socket).map_err(|e| format!("The app isn't listening: {e}"))?;
     let mut line = serde_json::to_string(message).map_err(|e| e.to_string())?;
     line.push('\n');
     stream.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
@@ -481,7 +485,7 @@ mod tests {
         ] {
             assert!(Command::new("git").arg("-C").arg(&main).args(args).status().unwrap().success());
         }
-        std::fs::canonicalize(root).unwrap()
+        dunce::canonicalize(root).unwrap()
     }
 
     #[test]
@@ -551,11 +555,11 @@ mod tests {
     #[test]
     fn browser_calls_wait_for_the_app() {
         let socket = std::env::temp_dir().join(format!("chat-bt-{}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&socket);
-        let listener = UnixListener::bind(&socket).unwrap();
+        let listener = local_socket::bind(&socket).unwrap();
         // A stand-in app: answers a browser call with a picture, a report with ok.
         std::thread::spawn(move || {
-            for stream in listener.incoming().flatten().take(2) {
+            let gate = listener.gate();
+            for stream in listener.incoming().flatten().filter(|s| gate.admits(s)).take(2) {
                 answer(&stream, &|message, reply| {
                     if let (Message::Browser { call: BrowserCall::Screenshot { .. }, .. }, Some(reply)) = (message, reply) {
                         let _ = reply.send(BrowserReply { text: "Looks fine.".into(), image: Some("iVBOR".into()), error: false });

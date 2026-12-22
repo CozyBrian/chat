@@ -93,7 +93,7 @@ fn lsof(args: &[&str]) -> Option<String> {
 /// The dev servers running in `roots`, other than this app. Blocks for a
 /// moment: call it off the main thread.
 pub(super) fn dev_servers(roots: &[PathBuf]) -> Vec<DevServer> {
-    let roots: Vec<PathBuf> = roots.iter().map(|r| r.canonicalize().unwrap_or_else(|_| r.clone())).collect();
+    let roots: Vec<PathBuf> = roots.iter().map(|r| dunce::canonicalize(&r).unwrap_or_else(|_| r.clone())).collect();
     let Some(output) = lsof(&["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"]) else { return Vec::new() };
     let mut listening = listeners(&output);
     listening.remove(&std::process::id());
@@ -154,6 +154,11 @@ pub(super) fn by_thread(prefix: &str) -> BTreeMap<String, Vec<DevServer>> {
 
 /// Ask a server to stop.
 pub(super) fn stop(server: &DevServer) {
+    // Without /F, taskkill only asks windows to close, and a console server
+    // (node, python) has none to ask.
+    #[cfg(windows)]
+    let _ = Command::new("taskkill").args(["/F", "/T", "/PID", &server.pid.to_string()]).status();
+    #[cfg(not(windows))]
     let _ = Command::new("kill").args(["-TERM", &server.pid.to_string()]).status();
 }
 
@@ -162,7 +167,7 @@ pub(super) fn place(server: &DevServer, roots: &[PathBuf]) -> String {
     roots
         .iter()
         .find_map(|r| {
-            let r = r.canonicalize().unwrap_or_else(|_| r.clone());
+            let r = dunce::canonicalize(&r).unwrap_or_else(|_| r.clone());
             server.dir.strip_prefix(&r).ok().map(|rel| {
                 let name = r.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 if rel.as_os_str().is_empty() { name } else { Path::new(&name).join(rel).to_string_lossy().into_owned() }
@@ -175,6 +180,8 @@ pub(super) fn place(server: &DevServer, roots: &[PathBuf]) -> String {
 mod tests {
     use super::*;
 
+    // lsof is a Unix tool; Windows finds no dev servers this way.
+    #[cfg(unix)]
     #[test]
     fn reads_lsof() {
         let listening = listeners("p100\ncnode\nf23\nn*:5173\nf24\nn[::1]:5173\np200\ncpython3\nn127.0.0.1:8000\np300\ncpostgres\nn*:5432\n");
@@ -192,6 +199,8 @@ mod tests {
         assert_eq!(found.into_iter().collect::<Vec<_>>(), [(100, "42-7".to_string())]);
     }
 
+    // Found with lsof, as above.
+    #[cfg(unix)]
     #[test]
     fn finds_a_server_by_its_threads_tag() {
         let dir = std::env::temp_dir();
@@ -217,6 +226,8 @@ mod tests {
         assert_eq!(found.get(&tag).map(|s| s.iter().map(|s| s.port).collect::<Vec<_>>()), Some(vec![port]), "{found:?}");
     }
 
+    // Found with lsof, as above.
+    #[cfg(unix)]
     #[test]
     fn finds_a_server_running_in_the_project() {
         let dir = std::env::temp_dir().join(format!("chat-dev-{}", std::process::id()));

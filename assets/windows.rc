@@ -1,0 +1,3 @@
+// Windows resources for chat.exe. GPUI loads icon 1 for its windows and the
+// taskbar; Explorer and shortcuts use it too.
+1 ICON "AppIcon.ico"

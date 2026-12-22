@@ -1010,7 +1010,7 @@ self.diff_rows(source)?.lines.get(row).map(|l| l.text.clone().into())
             self.servers.forward.clear();
         }
         // The same file through another path (a symlink) is the tab already open.
-        let real = std::fs::canonicalize(&path).ok();
+        let real = dunce::canonicalize(&path).ok();
         let path = self
             .tabs
             .iter()
@@ -1018,7 +1018,7 @@ self.diff_rows(source)?.lines.get(row).map(|l| l.text.clone().into())
                 TabKind::File(p) | TabKind::Diff(p) | TabKind::GitDiff(p, _) => Some(p),
                 _ => None,
             })
-            .find(|p| **p != path && real.is_some() && std::fs::canonicalize(p).ok() == real)
+            .find(|p| **p != path && real.is_some() && dunce::canonicalize(p).ok() == real)
             .cloned()
             .unwrap_or(path);
         self.servers.adopted.entry(path.clone()).or_insert(id);

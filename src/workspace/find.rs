@@ -327,11 +327,11 @@ impl Workspace {
                     .child(count),
             )
             .child(
-                icon_button("find-previous", IconName::ChevronUp, "Previous match · ⇧ ↵")
+                icon_button("find-previous", IconName::ChevronUp, chat_core::text!("Previous match · {}", keys("shift-enter")))
                     .on_click(cx.listener(|s, _, _, cx| s.thread_find_step(false, cx))),
             )
             .child(
-                icon_button("find-next", IconName::ChevronDown, "Next match · ↵")
+                icon_button("find-next", IconName::ChevronDown, chat_core::text!("Next match · {}", keys("enter")))
                     .on_click(cx.listener(|s, _, _, cx| s.thread_find_step(true, cx))),
             )
             .child(

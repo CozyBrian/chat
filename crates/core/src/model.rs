@@ -1216,7 +1216,7 @@ pub fn folder_name(path: &Path) -> String {
 
 /// `~/…` for paths under the home directory.
 pub fn tilde(path: &Path) -> String {
-    match std::env::var_os("HOME").and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf)) {
+    match crate::paths::home().and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf)) {
         Some(rest) => format!("~/{}", rest.display()),
         None => path.display().to_string(),
     }
@@ -1683,7 +1683,7 @@ mod tests {
         t.apply(Event::TurnEnded(Ok(Stop::Finished)));
         assert_eq!(t.turn_senders, vec![Sender::Thread { id: 7, title: "Plan".into() }]);
         let sent = prompts(&mut rx);
-        assert!(sent[1].starts_with("[Chat: the agent in thread \"Plan\" (7)"), "{sent:?}");
+        assert!(sent[1].starts_with("[Chat: the agent in thread \"Plan\" (id 7,"), "{sent:?}");
     }
 
     #[test]
