@@ -780,7 +780,7 @@ impl Workspace {
                         .icon(if sub { gpui_component::Icon::from(Glyph::Submodule) } else { gpui_component::Icon::from(IconName::Folder) })
                         .checked(current.as_ref() == Some(&path));
                     if let Some(detail) = detail(&path) {
-                        item = item.detail(detail);
+                        item = item.detail(detail).keep_detail_end();
                     } else if sub {
                         item = item.detail("submodule");
                     }
@@ -810,8 +810,8 @@ impl Workspace {
             .cursor_pointer()
             .hover(|s| s.bg(rgb(colors.hover)))
             .child(icon(Glyph::Worktree).size(px(13.)).text_color(rgb(if main { colors.muted } else { colors.blue })))
-            .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(if main { colors.text } else { colors.blue })).child(name))
-            .when(following, |s| s.child(label(colors, "· this thread").text_size(px(crate::theme::scaled_ui(11.)))))
+            .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).text_color(rgb(if main { colors.text } else { colors.blue })).child(name))
+            .when(following, |s| s.child(label(colors, "· this thread").flex_shrink_0().text_size(px(crate::theme::scaled_ui(11.)))))
             .child(icon(IconName::ChevronDown).size(px(11.)).text_color(rgb(colors.quiet)));
         let folder = folder.to_path_buf();
         self.popover_trigger("worktree", trigger, Anchor::TopRight, 300., None, move |s, weak, _| {
@@ -832,6 +832,7 @@ impl Workspace {
                 let item = crate::menu::Item::new(title)
                     .icon(Glyph::Worktree)
                     .detail(detail)
+                    .keep_detail_end()
                     .checked(same_dir(&tree.path, &snapshot.root))
                     .on_click(move |_, cx| {
                         let _ = weak.update(cx, |s, cx| {
@@ -1604,7 +1605,8 @@ impl Workspace {
                 .border_color(rgb(colors.row_border))
                 .children(self.folder_picker(colors, cx))
                 .child(div().flex_1())
-                .child(self.worktree_picker(colors, &folder, snapshot, cx)),
+                // A long worktree name gives way to the folder beside it.
+                .child(self.worktree_picker(colors, &folder, snapshot, cx).flex_shrink(1.).min_w_0()),
         );
 
         let sections = Section::ALL.map(|section| (section, section.entries(snapshot)));

@@ -14,9 +14,11 @@ use gpui_component::{Icon, IconName, scroll::ScrollableElement, input::Input, to
 const TOOL_OUTPUT_LINES: usize = 200;
 
 /// The file a link points at, and the 1-based lines it names, if any:
-/// `file://` URLs and paths, absolute or relative to `root`, ending in
-/// `:12`, `:12:3`, `:12-20`, `#L12` or `#L12-L20`.
-fn link_path(url: &str, root: Option<&Path>) -> Option<(PathBuf, Option<(usize, usize)>)> {
+/// `file://` URLs and paths, absolute or relative, ending in `:12`, `:12:3`,
+/// `:12-20`, `#L12` or `#L12-L20`. A relative path is looked for under each
+/// of `roots` (see [`under_roots`]), then wherever `elsewhere` finds it; one
+/// that is nowhere reads as under the first root.
+fn link_path(url: &str, roots: &[PathBuf], elsewhere: &dyn Fn(&Path) -> Option<PathBuf>) -> Option<(PathBuf, Option<(usize, usize)>)> {
     let raw = url.strip_prefix("file://").unwrap_or(url);
     let (raw, anchor) = match raw.split_once('#') {
         Some((p, a)) => (p, Some(a)),
@@ -32,25 +34,27 @@ fn link_path(url: &str, root: Option<&Path>) -> Option<(PathBuf, Option<(usize, 
     if raw.is_empty() || raw.contains("://") {
         return None;
     }
-    let resolve = |p: &str| -> PathBuf {
+    let find = |p: &str| -> Option<PathBuf> {
         let p = Path::new(p);
-        match root {
-            Some(root) if p.is_relative() => root.join(p),
-            _ => p.to_path_buf(),
+        if p.is_absolute() {
+            return p.exists().then(|| p.to_path_buf());
         }
+        under_roots(p, roots).or_else(|| elsewhere(p))
     };
     let mut lines = anchor.and_then(anchor_lines);
     // A trailing `:line`, `:line:col` or `:line-line`, unless it's the file's name.
     let mut candidate = raw.as_str();
     let mut suffix = Vec::new();
+    let mut found = find(candidate);
     for _ in 0..2 {
-        if resolve(candidate).exists() {
+        if found.is_some() {
             break;
         }
         match candidate.rsplit_once(':') {
             Some((head, tail)) if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit() || b == b'-') => {
                 suffix.insert(0, tail);
                 candidate = head;
+                found = find(candidate);
             }
             _ => break,
         }
@@ -60,7 +64,40 @@ fn link_path(url: &str, root: Option<&Path>) -> Option<(PathBuf, Option<(usize, 
     {
         lines = line_range(first);
     }
-    Some((resolve(candidate), lines))
+    let path = found.unwrap_or_else(|| match roots.first() {
+        Some(root) if Path::new(candidate).is_relative() => root.join(candidate),
+        _ => PathBuf::from(candidate),
+    });
+    Some((path, lines))
+}
+
+/// A relative path that exists under one of a project's folders, the first
+/// such folder winning. Agents also write a folder's own name in front, as
+/// the app shows paths in an added folder (`backend/src/x.rs`).
+fn under_roots(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+    let joined = roots.iter().map(|root| root.join(path)).find(|p| p.exists());
+    joined.or_else(|| {
+        let mut parts = path.components();
+        let first = parts.next()?;
+        let rest = parts.as_path();
+        roots.iter().filter(|root| root.file_name() == Some(first.as_os_str())).map(|root| root.join(rest)).find(|p| p.exists())
+    })
+}
+
+/// The one of `files` that `path` is the end of, as `src/x.rs` is of
+/// `/repo/packages/api/src/x.rs`: the first of those nearest a root.
+fn ending_in(path: &Path, files: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    let mut best: Option<(usize, PathBuf)> = None;
+    for file in files {
+        if !file.ends_with(path) {
+            continue;
+        }
+        let depth = file.components().count();
+        if best.as_ref().is_none_or(|(d, _)| depth < *d) {
+            best = Some((depth, file));
+        }
+    }
+    best.map(|(_, file)| file)
 }
 
 /// `12` or `12-20` as a range of lines.
@@ -1154,18 +1191,44 @@ impl Workspace {
             .child(body)
     }
 
+    /// Where a path written in the current thread is on disk, and the lines
+    /// it names. A relative one is looked for in the thread's worktrees and the
+    /// project's folders, then among the files the thread touched, then among
+    /// all the project's files, by its ending: in a project of several folders
+    /// or packages, agents write paths from whichever one they work in.
+    fn link_target(&self, url: &str) -> Option<(PathBuf, Option<(usize, usize)>)> {
+        let mut roots = if self.current_thread().is_some() { self.thread_folders(self.project, self.thread) } else { Vec::new() };
+        for root in self.current_project().roots() {
+            if !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+        let elsewhere = |path: &Path| {
+            // A path that climbs out of where it starts ends nothing.
+            if path.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+                return None;
+            }
+            let touched = self.current_thread().map(|t| t.files()).unwrap_or_default();
+            touched
+                .into_iter()
+                .map(|(file, _)| file)
+                .find(|file| file.ends_with(path) && file.exists())
+                .or_else(|| ending_in(path, roots.iter().flat_map(|root| mentions::files_in(root))))
+        };
+        link_path(url, &roots, &elsewhere)
+    }
+
     /// Clicking a link in the transcript: web links go to the browser, paths to
     /// the project's files (agents link them as `src/x.rs`, `src/x.rs:12` or
     /// `file:///…`, or just write them), opened in a tab beside the chat.
     /// ⌘-click shows the path in Finder instead.
     pub(super) fn link_opener(&self, cx: &mut Context<Self>) -> md::OnLink {
-        let root = self.current_project().path.clone();
         let this = cx.entity().downgrade();
         std::rc::Rc::new(move |url: &str, window: &mut Window, cx: &mut App| {
             if md::is_web(url) {
                 return cx.open_url(url);
             }
-            match link_path(url, root.as_deref()) {
+            match this.read_with(cx, |s, _| s.link_target(url)).ok().flatten() {
                 Some((path, _)) if window.modifiers().platform && path.exists() => cx.reveal_path(&path),
                 Some((path, lines)) if path.is_file() => {
                     this.update(cx, |s, cx| s.open_at(path, lines, cx)).ok();
@@ -1394,6 +1457,7 @@ mod tests {
     #[test]
     fn file_links_resolve_against_the_project() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let roots = [root.to_path_buf()];
         let md = root.join("src/workspace/md.rs");
         for (url, lines) in [
             ("src/workspace/md.rs", None),
@@ -1403,12 +1467,35 @@ mod tests {
             ("src/workspace/md.rs#L12", Some((12, 12))),
             ("src/workspace/md.rs#L12-L20", Some((12, 20))),
         ] {
-            assert_eq!(super::link_path(url, Some(root)), Some((md.clone(), lines)), "{url}");
+            assert_eq!(super::link_path(url, &roots, &|_| None), Some((md.clone(), lines)), "{url}");
         }
         let file_url = format!("file://{}#L3", md.display());
-        assert_eq!(super::link_path(&file_url, None), Some((md.clone(), Some((3, 3)))));
-        assert_eq!(super::link_path("/tmp/a%20b.txt", None), Some((std::path::PathBuf::from("/tmp/a b.txt"), None)));
-        assert_eq!(super::link_path("zed://file", Some(root)), None);
+        assert_eq!(super::link_path(&file_url, &[], &|_| None), Some((md.clone(), Some((3, 3)))));
+        assert_eq!(super::link_path("/tmp/a%20b.txt", &[], &|_| None), Some((std::path::PathBuf::from("/tmp/a b.txt"), None)));
+        assert_eq!(super::link_path("zed://file", &roots, &|_| None), None);
+    }
+
+    #[test]
+    fn file_links_resolve_in_any_of_a_projects_folders() {
+        let dir = std::env::temp_dir().join(format!("chat-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (web, api) = (dir.join("web"), dir.join("api"));
+        let migration = api.join("packages/db/src/migrations/1-create.ts");
+        std::fs::create_dir_all(web.join("src")).unwrap();
+        std::fs::create_dir_all(migration.parent().unwrap()).unwrap();
+        std::fs::write(&migration, "").unwrap();
+        std::fs::write(api.join("package.json"), "").unwrap();
+        let roots = [web.clone(), api.clone()];
+        let files = || vec![web.join("src/migrations/1-create.ts.bak"), migration.clone(), api.join("package.json")];
+        let elsewhere = |path: &Path| super::ending_in(path, files());
+        // Under a folder that isn't the main one, with or without its name in front.
+        assert_eq!(super::link_path("package.json:3", &roots, &|_| None), Some((api.join("package.json"), Some((3, 3)))));
+        assert_eq!(super::link_path("api/package.json", &roots, &|_| None), Some((api.join("package.json"), None)));
+        // From a package inside one: found by how the path ends.
+        assert_eq!(super::link_path("src/migrations/1-create.ts#L2", &roots, &elsewhere), Some((migration.clone(), Some((2, 2)))));
+        assert_eq!(super::link_path("1-create.ts:7:1", &roots, &elsewhere), Some((migration.clone(), Some((7, 7)))));
+        // Whole components only, and nowhere still reads as under the main folder.
+        assert_eq!(super::link_path("create.ts", &roots, &elsewhere), Some((web.join("create.ts"), None)));
     }
 
     #[test]

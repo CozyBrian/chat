@@ -1019,7 +1019,7 @@ impl Workspace {
 
     /// The folders a thread works in: each of its project's, or the worktree
     /// the agent said it uses for one.
-    fn thread_folders(&self, p: usize, i: usize) -> Vec<PathBuf> {
+    pub(super) fn thread_folders(&self, p: usize, i: usize) -> Vec<PathBuf> {
         let t = &self.projects[p].threads[i];
         self.projects[p].roots().into_iter().map(|root| t.worktrees.get(&root).cloned().unwrap_or(root)).collect()
     }

@@ -1582,6 +1582,8 @@ fn submodule_opens_from_its_row(cx: &mut TestAppContext) {
     std::fs::write(kit.join("lib.rs"), "two\n").unwrap();
     git(&kit, &["commit", "-qam", "two"]);
     git(&kit, &["checkout", "-q", "--detach"]);
+    // A branch too long for the repository menu's row.
+    git(&project, &["checkout", "-qb", "someone/a-branch-with-a-name-far-too-long-for-the-menu"]);
 
     let mut d = boot(cx, &config);
     d.settle();
@@ -1599,6 +1601,9 @@ fn submodule_opens_from_its_row(cx: &mut TestAppContext) {
     d.cx.simulate_click(button.center(), Modifiers::none());
     d.settle();
     assert_eq!(d.read(|s| s.popup_anchor), Some("repo"));
+    // The long branch gives way; the folder's name keeps its width.
+    let label = d.cx.debug_bounds("menu-label demo").expect("the folder is listed");
+    assert!(label.size.width >= px(24.), "the folder's name is cut short: {label:?}");
     d.keys("escape");
 
     d.cx.simulate_click(row.center(), Modifiers::none());
