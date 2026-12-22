@@ -31,14 +31,14 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 alacritty_terminal = "0.25"
 lsp-types = "0.97"
-notify = "7"
+notify = "9"
 ignore = "0.4"
 base64 = "0.22"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 imagesize = "0.13"
 image = { version = "0.25", default-features = false, features = ["png", "tiff"] }
 # The version and features GPUI already builds, for drawing SVG files ourselves.
-resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
+resvg = { version = "0.49", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 # Mermaid diagrams in Markdown, drawn to SVG without a browser.
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 iroh = "1.5"
@@ -121,10 +121,19 @@ debug = 0
 [profile.dev.package."*"]
 opt-level = 2
 
+# Built for quick installs: the in-app update rebuilds this. No LTO (thin LTO with
+# one codegen unit took 162s per rebuild for a 7% smaller binary), and incremental
+# so a rebuild only redoes the code that changed.
 [profile.release]
-lto = "thin"
-codegen-units = 1
+incremental = true
 strip = true
+
+# The fork changes rarely and draws every frame: keep it out of the incremental
+# cache, whose many small codegen units optimize less.
+[profile.release.package.gpui-component]
+incremental = false
+[profile.release.package.gpui-base]
+incremental = false
 
 # gpui-kit (gpui-component, gpui-base and friends) from the fork in
 # vendor/gpui-kit, a submodule on its `chat` branch: v1.0.0 plus the hooks the
