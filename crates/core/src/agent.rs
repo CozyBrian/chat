@@ -586,9 +586,9 @@ pub fn connect(
         let stderr = Arc::new(Mutex::new(String::new()));
         let mut result = attempt(stderr.clone()).await;
         // An install npx was cut off in leaves its cache unable to install
-        // again; cleared, the agent starts the next time.
+        // again, or missing a part; cleared, the agent starts the next time.
         if let Err(error) = &result
-            && let Some(dir) = npx_cache_failure(error, &stderr).await
+            && let Some(dir) = npx_cache_failure(&spec, error, &stderr).await
             && repair_npx_cache(dir).await
         {
             result = attempt(Arc::default()).await;
@@ -1652,11 +1652,60 @@ fn keep_tail(kept: &mut String, line: &str) {
     }
 }
 
+/// The package `spec` has npx run, when it runs one through npx.
+fn npx_package(spec: &AgentSpec) -> Option<&str> {
+    let stem = Path::new(&spec.command).file_stem()?.to_str()?;
+    if !stem.eq_ignore_ascii_case("npx") {
+        return None;
+    }
+    spec.args.iter().find(|a| !a.starts_with('-')).map(String::as_str)
+}
+
+/// Where npm keeps its cache: as configured in the environment, else npm's default.
+fn npm_cache_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = ["npm_config_cache", "NPM_CONFIG_CACHE"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    if cfg!(windows) {
+        roots.extend(std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("npm-cache")));
+    } else {
+        roots.extend(crate::paths::home().map(|h| h.join(".npm")));
+    }
+    roots
+}
+
+/// The npx cache folder under one of `roots` that npx installed `package`
+/// into: npx records what each folder is for in its `package.json`.
+fn npx_cache_for(package: &str, roots: &[PathBuf]) -> Option<PathBuf> {
+    roots.iter().filter_map(|root| std::fs::read_dir(root.join("_npx")).ok()).flatten().flatten().map(|e| e.path()).find(|dir| {
+        let Ok(text) = std::fs::read_to_string(dir.join("package.json")) else { return false };
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else { return false };
+        json["_npx"]["packages"].as_array().is_some_and(|p| p.iter().any(|p| p.as_str() == Some(package)))
+    })
+}
+
+/// The npx cache folder `spec` runs from, when the agent says the native
+/// binary its package needs is missing. npm installs that binary as an
+/// optional dependency, which an install cut off can leave out; npx then
+/// reuses the folder as it is, and the agent fails the same way every time.
+fn missing_native_binary(spec: &AgentSpec, message: &str) -> Option<PathBuf> {
+    if !message.contains("native binary not found") {
+        return None;
+    }
+    npx_cache_for(npx_package(spec)?, &npm_cache_roots())
+}
+
 /// The broken npx cache behind a failed start, from the error or the agent's
 /// stderr. A process that died can be reported before its stderr is all
 /// read, so that is given a moment to arrive.
-async fn npx_cache_failure(error: &agent_client_protocol::Error, stderr: &Mutex<String>) -> Option<PathBuf> {
+async fn npx_cache_failure(spec: &AgentSpec, error: &agent_client_protocol::Error, stderr: &Mutex<String>) -> Option<PathBuf> {
     let error = error.to_string();
+    if let Some(dir) = missing_native_binary(spec, &error) {
+        return Some(dir);
+    }
     let found = || broken_npx_cache(&error).or_else(|| broken_npx_cache(&stderr.lock().unwrap_or_else(|e| e.into_inner())));
     if !error.contains("transport closed") {
         return found();
@@ -2114,6 +2163,25 @@ npm error path C:\Users\me\AppData\Local\npm-cache\_npx\d820eb7d96bc2600\node_mo
         assert_eq!(broken_npx_cache("npm error code E404 /Users/me/.npm/_npx/d820/node_modules"), None);
         assert_eq!(broken_npx_cache("ENOTEMPTY rename npm/_npx/d820/node_modules"), None);
         assert_eq!(broken_npx_cache("ENOTEMPTY /Users/me/.npm/_npx//node_modules"), None);
+    }
+
+    #[test]
+    fn finds_the_npx_cache_missing_its_native_binary() {
+        let root = std::env::temp_dir().join(format!("chat-npm-cache-{}", std::process::id()));
+        let write = |hash: &str, package: &str| {
+            let dir = root.join("_npx").join(hash);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("package.json"), format!(r#"{{"_npx":{{"packages":["{package}"]}}}}"#)).unwrap();
+        };
+        write("aaaa", "@openai/codex");
+        write("d820", CLAUDE_ACP_PACKAGE);
+        let [claude, codex] = AgentSpec::defaults().try_into().unwrap();
+        assert_eq!(npx_package(&claude), Some(CLAUDE_ACP_PACKAGE));
+        assert_eq!(npx_cache_for(CLAUDE_ACP_PACKAGE, std::slice::from_ref(&root)), Some(root.join("_npx").join("d820")));
+        assert_eq!(npx_cache_for(npx_package(&codex).unwrap(), std::slice::from_ref(&root)), None);
+        assert_eq!(npx_package(&AgentSpec::new("Mock", "/usr/bin/python3", &["agent.py"])), None);
+        assert_eq!(missing_native_binary(&claude, "Internal error: something else"), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// An agent whose npx cache is broken is started again once it's cleared.
