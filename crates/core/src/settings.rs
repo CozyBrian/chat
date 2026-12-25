@@ -82,6 +82,70 @@ pub enum Confetti {
     Off,
 }
 
+/// The chime dictation plays when it starts listening and when it stops.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VoiceSoundTheme {
+    #[default]
+    Marimba,
+    Pop,
+    Off,
+}
+
+impl VoiceSoundTheme {
+    pub const ALL: [Self; 3] = [Self::Marimba, Self::Pop, Self::Off];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Marimba => "Marimba",
+            Self::Pop => "Pop",
+            Self::Off => "Off",
+        }
+    }
+
+    pub const fn start_wav(self) -> Option<&'static [u8]> {
+        match self {
+            Self::Marimba => Some(include_bytes!("../../../assets/sounds/marimba_start.wav")),
+            Self::Pop => Some(include_bytes!("../../../assets/sounds/pop_start.wav")),
+            Self::Off => None,
+        }
+    }
+
+    pub const fn stop_wav(self) -> Option<&'static [u8]> {
+        match self {
+            Self::Marimba => Some(include_bytes!("../../../assets/sounds/marimba_stop.wav")),
+            Self::Pop => Some(include_bytes!("../../../assets/sounds/pop_stop.wav")),
+            Self::Off => None,
+        }
+    }
+}
+
+/// What turns dictated speech into text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VoiceEngine {
+    /// Handy's local engine when it's installed with a downloaded model,
+    /// otherwise Apple's on-device SpeechAnalyzer.
+    #[default]
+    Auto,
+    /// Handy's local `--transcribe-worker` (Parakeet / Qwen3 / Fluid GGUF).
+    Handy,
+    /// Apple's on-device SpeechAnalyzer (`chat-voice`).
+    Apple,
+}
+
+impl VoiceEngine {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Handy, Self::Apple];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (Handy → Apple)",
+            Self::Handy => "Handy Local",
+            Self::Apple => "Apple Speech",
+        }
+    }
+}
+
 /// A project on the rail: its main folder (where agents run and threads are
 /// filed), the name it goes by, and any further folders it spans.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -264,6 +328,13 @@ pub struct Settings {
     pub missions: Option<bool>,
     /// Whether a push that lands throws confetti, and where.
     pub confetti: Confetti,
+    /// What turns dictation into text (`auto`, `handy`, or `apple`).
+    pub voice_engine: VoiceEngine,
+    /// The chime dictation starts and stops with (`marimba`, `pop`, or `off`).
+    pub voice_sound: VoiceSoundTheme,
+    /// The Handy model file to run; `None` prefers a streaming Parakeet model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice_handy_model: Option<String>,
     /// Whether an image's change shows before above after rather than beside it.
     pub image_diff_stacked: bool,
     /// Language servers beside or instead of the defaults, matched by name.

@@ -93,13 +93,15 @@ pub enum Glyph {
     /// A model to keep at the top of the picker, and one that is kept there.
     Star,
     StarFilled,
+    /// Dictation, in the composer.
+    Mic,
 }
 
 const PREFIX: &str = "app-icons/";
 
 impl Glyph {
     #[cfg(test)]
-    pub const ALL: [Glyph; 69] = [
+    pub const ALL: [Glyph; 70] = [
         Self::Message,
         Self::Compose,
         Self::Branch,
@@ -169,6 +171,7 @@ impl Glyph {
         Self::ChevronsDownUp,
         Self::Star,
         Self::StarFilled,
+        Self::Mic,
     ];
     fn file(self) -> &'static str {
         match self {
@@ -241,6 +244,7 @@ impl Glyph {
             Self::ChevronsDownUp => "chevrons-down-up.svg",
             Self::Star => "star.svg",
             Self::StarFilled => "star-filled.svg",
+            Self::Mic => "mic.svg",
         }
     }
 }
@@ -384,6 +388,7 @@ fn svg(file: &str) -> Option<&'static str> {
             r#"<path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"/><circle cx="7.5" cy="7.5" r="1"/>"#
         }
         "smartphone.svg" => r#"<rect width="14" height="20" x="5" y="2" rx="2" ry="2"/><path d="M12 18h.01"/>"#,
+        "mic.svg" => r#"<path d="M12 19v3"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><rect x="9" y="2" width="6" height="13" rx="3"/>"#,
         "rows-2.svg" => r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 12h18"/>"#,
         "zap.svg" => {
             r#"<path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/>"#

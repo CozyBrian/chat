@@ -568,6 +568,103 @@ impl Workspace {
         )
     }
 
+    fn voice_engine_picker(&self, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let label = self.settings.voice_engine.label();
+        self.popover_trigger(
+            "pref-voice-engine",
+            picker(colors, "pref-voice-engine-button", crate::theme::ui_font(), label.into()),
+            Anchor::TopRight,
+            CONTROL,
+            None,
+            |s, weak, _| {
+                crate::settings::VoiceEngine::ALL
+                    .iter()
+                    .map(|&engine| {
+                        let weak = weak.clone();
+                        MenuEntry::Item(Item::new(engine.label()).checked(s.settings.voice_engine == engine).on_click(move |_, cx| {
+                            let _ = weak.update(cx, |s, cx| {
+                                s.settings.voice_engine = engine;
+                                let _ = s.settings.save();
+                                cx.notify();
+                            });
+                        }))
+                    })
+                    .collect()
+            },
+            cx,
+        )
+    }
+
+    fn voice_sound_picker(&self, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let label = self.settings.voice_sound.label();
+        self.popover_trigger(
+            "pref-voice-sound",
+            picker(colors, "pref-voice-sound-button", crate::theme::ui_font(), label.into()),
+            Anchor::TopRight,
+            CONTROL,
+            None,
+            |s, weak, _| {
+                crate::settings::VoiceSoundTheme::ALL
+                    .iter()
+                    .map(|&theme| {
+                        let weak = weak.clone();
+                        MenuEntry::Item(Item::new(theme.label()).checked(s.settings.voice_sound == theme).on_click(move |_, cx| {
+                            // A taste of the chime picked.
+                            if let Some(wav) = theme.start_wav() {
+                                crate::notify::play_wav(wav);
+                            }
+                            let _ = weak.update(cx, |s, cx| {
+                                s.settings.voice_sound = theme;
+                                let _ = s.settings.save();
+                                cx.notify();
+                            });
+                        }))
+                    })
+                    .collect()
+            },
+            cx,
+        )
+    }
+
+    fn voice_handy_model_picker(&self, models: Vec<crate::voice::handy::HandyModel>, cx: &mut Context<Self>) -> Div {
+        const AUTO: &str = "Auto (best streaming)";
+        let colors = palette(cx);
+        let label: SharedString = match self.settings.voice_handy_model.as_deref() {
+            Some(name) => models.iter().find(|m| m.filename == name).map_or_else(|| name.to_string(), |m| m.display_name()).into(),
+            None => AUTO.into(),
+        };
+        self.popover_trigger(
+            "pref-voice-handy-model",
+            picker(colors, "pref-voice-handy-model-button", crate::theme::ui_font(), label),
+            Anchor::TopRight,
+            CONTROL,
+            None,
+            move |s, weak, _| {
+                let pick = |model: Option<String>, label: String| {
+                    let checked = s.settings.voice_handy_model == model;
+                    let weak = weak.clone();
+                    MenuEntry::Item(Item::new(label).checked(checked).on_click(move |_, cx| {
+                        let model = model.clone();
+                        let _ = weak.update(cx, |s, cx| {
+                            s.settings.voice_handy_model = model;
+                            let _ = s.settings.save();
+                            cx.notify();
+                        });
+                    }))
+                };
+                std::iter::once(pick(None, AUTO.into()))
+                    .chain(models.iter().map(|m| {
+                        let label = if m.streaming_hint { format!("{} (streaming)", m.display_name()) } else { m.display_name() };
+                        pick(Some(m.filename.clone()), label)
+                    }))
+                    .collect()
+            },
+            cx,
+        )
+    }
+
     fn set_save_mode(&mut self, mode: SaveMode, cx: &mut Context<Self>) {
         self.settings.save_mode = mode;
         let _ = self.settings.save();
@@ -893,6 +990,40 @@ impl Workspace {
                     }))
                     .into_any_element(),
             ),
+        ]);
+        // Dictation runs on Apple's speech recognition, or Handy's models when it's installed.
+        if self.voice_helper.is_some() {
+            let handy = crate::voice::handy::find_handy_binary().is_some();
+            let models = if handy { crate::voice::handy::discover_models() } else { Vec::new() };
+            rows.push(row(
+                Chat,
+                "Voice",
+                "Speech to text",
+                if models.is_empty() {
+                    "Dictation (⌃Space or the mic) uses macOS speech recognition, on this Mac. Install Handy and download a model to use its local models instead."
+                } else {
+                    "Dictation (⌃Space or the mic) uses Handy's local models when it can, or macOS speech recognition, both on this Mac."
+                },
+                self.voice_engine_picker(cx).into_any_element(),
+            ));
+            if !models.is_empty() {
+                rows.push(row(
+                    Chat,
+                    "Voice",
+                    "Handy model",
+                    "Which downloaded Handy model dictation runs. Auto streams with Parakeet as you speak, then refines with Qwen3-ASR when you stop, if it's installed.",
+                    self.voice_handy_model_picker(models, cx).into_any_element(),
+                ));
+            }
+            rows.push(row(
+                Chat,
+                "Voice",
+                "Start and stop chime",
+                "A short sound when dictation starts listening and when it stops.",
+                self.voice_sound_picker(cx).into_any_element(),
+            ));
+        }
+        rows.extend([
             row(
                 Chat,
                 "Missions",

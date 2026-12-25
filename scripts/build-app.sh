@@ -20,6 +20,7 @@ app="build/Chat.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "target/$mode/chat" "$app/Contents/MacOS/chat"
+scripts/build-voice.sh "$app/Contents/MacOS"
 icon_key=""
 if [ -f assets/AppIcon.icns ]; then
   cp assets/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
@@ -46,6 +47,7 @@ $icon_key
 <key>CFBundleVersion</key><string>1</string>
 <key>LSMinimumSystemVersion</key><string>12.0</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>NSMicrophoneUsageDescription</key><string>Chat listens only while you're dictating a prompt.</string>
 <key>CFBundleDocumentTypes</key>
 <array>
   <dict>

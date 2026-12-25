@@ -12,6 +12,7 @@ use chat_widgets::{menu, theme};
 mod dialog;
 mod hot_reload;
 mod keep_awake;
+mod voice;
 mod workspace;
 use gpui::*;
 use gpui_component::{Root, TitleBar};
@@ -48,6 +49,14 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(shortcut("secondary-shift-t"), OpenTerminal, None),
         KeyBinding::new(shortcut("secondary-shift-b"), OpenBrowser, None),
         KeyBinding::new("enter", Submit, Some("Composer > Input")),
+        // Dictation: the key starts and ticks; Escape cancels while recording
+        // and otherwise passes on to the input.
+        KeyBinding::new("ctrl-space", ToggleVoice, Some("Composer > Input")),
+        KeyBinding::new("escape", CancelVoice, Some("Composer > Input")),
+        // While dictating, the composer is read-only: only these keys are bound.
+        KeyBinding::new("enter", Submit, Some("Composer > Dictation")),
+        KeyBinding::new("ctrl-space", ToggleVoice, Some("Composer > Dictation")),
+        KeyBinding::new("escape", CancelVoice, Some("Composer > Dictation")),
         // What an agent is waiting to be told: yes, or no. With nothing asked, ⌘. stops the turn.
         KeyBinding::new(shortcut("secondary-enter"), ApproveWaiting, None),
         KeyBinding::new(shortcut("secondary-enter"), ApproveWaiting, Some("Composer > Input")),

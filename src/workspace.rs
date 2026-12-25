@@ -61,6 +61,8 @@ mod tasks;
 mod threads;
 mod transcript;
 mod usage;
+mod voice;
+mod voice_view;
 mod working;
 use chat_widgets::surface_motion::Motion;
 pub use terminal::init_terminal_keys;
@@ -155,6 +157,8 @@ actions!(
         SearchDown,
         SearchPick,
         SearchReplaceAll,
+        ToggleVoice,
+        CancelVoice,
     ]
 );
 
@@ -661,6 +665,19 @@ pub struct Workspace {
     pointer_window: Option<AnyWindowHandle>,
     /// Which window each popover trigger was last painted in.
     anchor_windows: Rc<RefCell<HashMap<&'static str, AnyWindowHandle>>>,
+    /// Dictation: the helper (`None` when it isn't installed), the probe's
+    /// answer for it, the recording, its notice and its safety cap.
+    pub(crate) voice_helper: Option<PathBuf>,
+    voice_probe: Option<(Option<PathBuf>, Option<bool>)>,
+    pub(crate) voice: Option<voice::VoiceState>,
+    /// The notice, the thread it shows on, and when it went up.
+    pub(crate) voice_notice: Option<(voice::VoiceNotice, usize, Instant)>,
+    pub(crate) voice_cap: Duration,
+    /// Recordings started; also tells one session's events from a later one's.
+    voice_sessions: u64,
+    /// The composer was just refilled with another thread's draft: its change
+    /// isn't an edit, so it leaves a notice up.
+    voice_refilled: bool,
     _quit: Option<Subscription>,
 }
 
@@ -689,6 +706,9 @@ impl Workspace {
         .detach();
         cx.observe(&composer, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&composer, |s, input, event: &gpui_component::input::InputEvent, cx| {
+            if matches!(event, gpui_component::input::InputEvent::Change) {
+                s.voice_edited(cx);
+            }
             if s.settings.snow == Some(true) && matches!(event, gpui_component::input::InputEvent::Change) {
                 let input = input.read(cx);
                 let column = input.value().get(..input.cursor())
@@ -1014,6 +1034,13 @@ impl Workspace {
             popup_window: None,
             pointer_window: None,
             anchor_windows: Rc::default(),
+            voice_helper: crate::voice::helper_path(),
+            voice_probe: None,
+            voice: None,
+            voice_notice: None,
+            voice_cap: voice::VOICE_CAP,
+            voice_sessions: 0,
+            voice_refilled: false,
             _quit: None,
         };
         cx.spawn(async move |this, cx| {
@@ -1026,6 +1053,7 @@ impl Workspace {
         .detach();
         // Whatever hasn't been written yet is written on the way out.
         workspace._quit = Some(cx.on_app_quit(|s, cx| {
+            s.finish_voice(cx);
             if s.settings.save_mode != SaveMode::Manual {
                 s.save_all_edits(cx);
             }
@@ -1280,6 +1308,7 @@ impl Workspace {
     fn select_thread(&mut self, index: usize, cx: &mut Context<Self>) {
         self.close_dashboard(cx);
         let id = self.current_project().threads.get(index).map(|t| t.id);
+        self.voice_leaves_thread(id, cx);
         self.stash_transcript_place();
         if id != self.draft_owner {
             self.stash_draft(cx);
@@ -1374,6 +1403,10 @@ impl Workspace {
     fn delete_thread(&mut self, id: usize, cx: &mut Context<Self>) {
         // Both the project and the thread list can change while the prompt is up.
         let Some((p, i)) = self.thread_at(id) else { return };
+        // A recording losing its thread is a tick: the microphone stops.
+        if self.voice.as_ref().is_some_and(|v| v.thread == id) {
+            self.finish_voice(cx);
+        }
         let selected = self.current_thread().map(|t| t.id);
         let project = &mut self.projects[p];
         let root = project.threads[i].stored;
@@ -2189,7 +2222,11 @@ impl Workspace {
     }
     /// Send the composer's text, either steering the active turn or queueing a
     /// follow-up according to the saved preference.
-    fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
+    fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
+        // While dictating here, Enter is the tick: it finishes and sends nothing.
+        if self.voice_shown() {
+            return self.toggle_voice(&ToggleVoice, window, cx);
+        }
         let draft = self.composer.read(cx).content().trimmed();
         let title = composer_view::replace_file_mentions(&draft, composer_view::Mentions::Names);
         let shown = composer_view::replace_file_mentions(&draft, composer_view::Mentions::Chips);
@@ -2981,6 +3018,8 @@ impl Workspace {
         if window.focused(cx).is_none() {
             self.focus.focus(window, cx);
         }
+        // Starts the probe the composer's mic waits on; kept after the first answer.
+        self.voice_available(cx);
         self.prepare_ask_inputs(window, cx);
         // Thread links in what's drawn show each thread's name now.
         md::set_thread_names(self.projects.iter().flat_map(|p| &p.threads).filter_map(|t| Some((t.stored?, t.title.clone()))).collect());
@@ -2997,6 +3036,7 @@ impl Workspace {
         }
         if std::mem::take(&mut self.restore_draft) {
             let draft = self.draft_owner.and_then(|o| self.drafts.remove(&o)).unwrap_or_default();
+            self.voice_refilled = true;
             self.composer.update(cx, |s, cx| s.set_content(draft, cx));
         }
         if std::mem::take(&mut self.restore_project_inputs) {
@@ -3086,6 +3126,8 @@ impl Workspace {
             .on_action(cx.listener(Self::new_window))
             .on_action(cx.listener(Self::add_project))
             .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::toggle_voice))
+            .on_action(cx.listener(Self::cancel_voice_action))
             .on_action(cx.listener(Self::approve_waiting))
             .on_action(cx.listener(|s, _: &ToggleEffort, _, cx| s.toggle_effort(cx)))
             .on_action(cx.listener(Self::decline_or_stop))
@@ -3186,7 +3228,10 @@ impl Workspace {
                     }
                     return;
                 }
-                let typing_here = (s.focus.is_focused(window) || s.files_focus.is_focused(window)) && matches!(s.tabs[s.active].kind, TabKind::Chat);
+                // Not while dictating: the composer is read-only until the words are in.
+                let typing_here = (s.focus.is_focused(window) || s.files_focus.is_focused(window))
+                    && matches!(s.tabs[s.active].kind, TabKind::Chat)
+                    && !s.voice_shown();
                 if typing_here && key == "v" && only_secondary {
                     cx.stop_propagation();
                     s.composer.update(cx, |c, cx| c.focus(window, cx));

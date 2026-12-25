@@ -87,6 +87,18 @@ counting against its limits. No API key, Codex CLI or other install is involved.
 This uses OpenAI's "Sign in with ChatGPT" for locally run, open-source apps, which
 is in preview.
 
+### Voice dictation
+
+On an Apple silicon Mac with macOS 26 or later, press **⌃Space** or click the
+mic in the composer and speak your prompt. The words show as you talk;
+**Return** or the tick puts them in the composer, **Esc** throws them away, and
+nothing is sent until you send it. A small Swift helper, `chat-voice`, turns
+speech into text on the Mac with Apple's SpeechAnalyzer, and runs only while
+you dictate. If Handy is installed with a downloaded model, Chat can use its
+local models instead (**Settings → Chat → Voice**). `install-app.sh` builds the
+helper into Chat.app; for `cargo run`, run `scripts/build-voice.sh target/debug`
+first. Without Xcode's `swiftc`, the mic is hidden.
+
 ### Project servers
 
 Open **Servers** in the right sidebar, or press **⌘5**. Chat finds `dev`, `start`,

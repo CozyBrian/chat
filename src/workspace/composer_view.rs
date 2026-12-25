@@ -500,6 +500,12 @@ impl Workspace {
             .child(model)
             .when_some(effort, |s, effort| s.child(dot()).child(effort));
 
+        // While dictating, the live words stand in for the input and the
+        // recording row for the controls.
+        let voice = self.voice_on(thread.id);
+        let mic = self.voice_mic(colors, cx);
+        let notice = self.voice_notice_line(thread.id, colors);
+        let field_top = if notice.is_some() { 8. } else { 14. };
         let bounds = self.composer_bounds.clone();
         let composer = col()
             .relative()
@@ -532,13 +538,22 @@ impl Workspace {
                 .absolute()
                 .inset_0(),
             )
+            .children(notice)
             .child(
-                div().key_context("Composer").flex_1().px(px(16.)).pt(px(14.)).pb(px(6.)).child(
-                    self.composer.clone(),
-                ),
+                div()
+                    .key_context("Composer")
+                    .px(px(16.))
+                    .pt(px(field_top))
+                    // The live words take the height they need, so the recording row stays in view.
+                    .map(|s| if voice.is_some() { s.w_full().flex_shrink_0().pb(px(12.)) } else { s.flex_1().pb(px(6.)) })
+                    .child(match voice {
+                        Some(voice) => self.voice_live(voice, colors, window, cx).into_any_element(),
+                        None => self.composer.clone().into_any_element(),
+                    }),
             )
-            .child(
-                row()
+            .child(match voice {
+                Some(voice) => self.voice_row(voice, colors, cx).into_any_element(),
+                None => row()
                     .px(px(14.))
                     .pb(px(8.))
                     .gap(px(8.))
@@ -558,10 +573,16 @@ impl Workspace {
                                 s.child(row().h(px(28.)).gap(px(5.)).text_size(px(crate::theme::scaled_ui(11.5))).text_color(rgb(colors.quiet)).child(spinner(colors)).child("Connecting…"))
                             }),
                     )
-                    .child(row().flex_shrink_0().gap(px(4.)).children(stop).child(send)),
-            );
-        let composer = self.with_command_menu(composer, colors, window, cx);
-        let composer = self.with_mention_menu(composer, colors, window, cx);
+                    .child(row().flex_shrink_0().gap(px(4.)).children(mic).children(stop).child(send))
+                    .into_any_element(),
+            });
+        // While dictating, no menu can take Enter or edit the hidden text.
+        let composer = if voice.is_some() {
+            composer
+        } else {
+            let composer = self.with_command_menu(composer, colors, window, cx);
+            self.with_mention_menu(composer, colors, window, cx)
+        };
         let composer = if self.settings.snow == Some(true) {
             self.anchor("composer-box", composer)
         } else {

@@ -208,6 +208,17 @@ impl Composer {
         self.doc.cursor()
     }
 
+    /// What's selected, in bytes; empty at the caret.
+    pub fn selection(&self) -> Range<usize> {
+        self.doc.selection()
+    }
+
+    /// Put the caret at `byte`, selecting nothing.
+    pub fn move_caret(&mut self, byte: usize, cx: &mut Context<Self>) {
+        self.doc.move_to(byte);
+        self.moved(cx);
+    }
+
     pub fn is_focused(&self, window: &Window) -> bool {
         self.focus.is_focused(window)
     }
