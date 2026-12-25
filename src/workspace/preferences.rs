@@ -3,6 +3,7 @@
 //! control. Searching lists the matching rows from every section.
 use super::ui::*;
 use super::*;
+use crate::build_cache::BuildProfile;
 use crate::{
     menu::{Entry as MenuEntry, Item},
     settings::ColorTheme,
@@ -26,12 +27,16 @@ const SUGGESTED_MONO: &[&str] = &[
     "Berkeley Mono",
     "IBM Plex Mono",
     "Cascadia Code",
+    "Cascadia Mono",
+    "Consolas",
     "Source Code Pro",
     "Geist Mono",
     "Commit Mono",
     "Iosevka",
     "Hack",
 ];
+/// The code font's entry when none is chosen.
+const DEFAULT_MONO_LABEL: &str = if cfg!(windows) { "Consolas (default)" } else { "Menlo (default)" };
 /// The page's width, and the control column inside it. Descriptions get what
 /// is left as a fixed width: wrapped text in a flex column is measured before
 /// the column has its width, and runs into the control.
@@ -200,6 +205,17 @@ fn picker(colors: Palette, id: &'static str, family: SharedString, label: Shared
         .child(icon(IconName::ChevronsUpDown).size(px(13.)).text_color(rgb(colors.muted)))
 }
 
+/// Chat's own Cargo caches as Settings shows them, by [`BuildProfile::index`]:
+/// their size once measured, a clear under way or one click from starting,
+/// and what went wrong last.
+#[derive(Default)]
+pub(super) struct BuildCaches {
+    sizes: [Option<u64>; 2],
+    clearing: [bool; 2],
+    armed: [bool; 2],
+    errors: [Option<String>; 2],
+}
+
 impl Workspace {
     pub(super) fn open_prefs(&mut self, _: &OpenPreferences, window: &mut Window, cx: &mut Context<Self>) {
         if self.prefs_open {
@@ -218,7 +234,110 @@ impl Workspace {
             input.set_value("", window, cx);
             input.focus(window, cx);
         });
+        self.build_caches.armed = [false; 2];
+        self.measure_build_caches(cx);
         cx.notify();
+    }
+
+    /// Size up Chat's own Cargo caches, off the UI thread: `du` takes a moment on gigabytes.
+    fn measure_build_caches(&mut self, cx: &mut Context<Self>) {
+        for profile in BuildProfile::ALL {
+            let at = profile.index();
+            if self.build_caches.clearing[at] {
+                continue;
+            }
+            cx.spawn(async move |this, cx| {
+                let measured = cx.background_executor().spawn(async move { crate::build_cache::measure(profile) }).await;
+                let _ = this.update(cx, |s, cx| {
+                    match measured {
+                        Ok(size) => {
+                            s.build_caches.sizes[at] = size;
+                            s.build_caches.errors[at] = None;
+                        }
+                        Err(e) => s.build_caches.errors[at] = Some(e.to_string()),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// The first click arms the button for a few seconds; the second clears.
+    fn clear_build_cache(&mut self, profile: BuildProfile, cx: &mut Context<Self>) {
+        let at = profile.index();
+        let caches = &mut self.build_caches;
+        if caches.clearing[at] {
+            return;
+        }
+        if !caches.armed[at] {
+            caches.armed = [false; 2];
+            caches.armed[at] = true;
+            caches.errors[at] = None;
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(4)).await;
+                let _ = this.update(cx, |s, cx| {
+                    if s.build_caches.armed[at] {
+                        s.build_caches.armed[at] = false;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+        caches.armed[at] = false;
+        caches.clearing[at] = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let cleared = cx.background_executor().spawn(async move { crate::build_cache::clear(profile) }).await;
+            let _ = this.update(cx, |s, cx| {
+                s.build_caches.clearing[at] = false;
+                match cleared {
+                    Ok(size) => s.build_caches.sizes[at] = size,
+                    Err(e) => {
+                        s.build_caches.errors[at] = Some(e.to_string());
+                        // Some of it may be gone: show what is left.
+                        s.measure_build_caches(cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The size, or why it can't be cleared, beside its Clear button.
+    fn build_cache_control(&self, profile: BuildProfile, cx: &mut Context<Self>) -> Div {
+        use gpui_component::button::ButtonVariants as _;
+        let colors = palette(cx);
+        let at = profile.index();
+        let caches = &self.build_caches;
+        let size = caches.sizes[at];
+        let (note, color) = match (&caches.errors[at], size) {
+            (Some(e), _) => (e.clone(), colors.red),
+            (None, Some(bytes)) => (crate::build_cache::format_bytes(bytes), colors.muted),
+            (None, None) => ("Not built here".to_string(), colors.quiet),
+        };
+        let label = if caches.clearing[at] {
+            "Clearing…"
+        } else if caches.armed[at] {
+            "Confirm"
+        } else {
+            "Clear"
+        };
+        let button = Button::new(SharedString::from(format!("clear-build-cache-{}", profile.dir_name())))
+            .label(label)
+            .small()
+            .disabled(caches.clearing[at] || size.is_none_or(|b| b == 0))
+            .on_click(cx.listener(move |s, _, _, cx| s.clear_build_cache(profile, cx)));
+        let button = if caches.armed[at] { button.danger() } else { button.outline() };
+        row()
+            .gap_3()
+            .justify_end()
+            .child(div().max_w(px(220.)).truncate().text_size(px(crate::theme::scaled_ui(12.))).text_color(rgb(color)).child(note))
+            .child(button)
     }
     pub(super) fn close_prefs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.prefs_open {
@@ -564,6 +683,103 @@ impl Workspace {
         )
     }
 
+    fn voice_engine_picker(&self, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let label = self.settings.voice_engine.label();
+        self.popover_trigger(
+            "pref-voice-engine",
+            picker(colors, "pref-voice-engine-button", crate::theme::ui_font(), label.into()),
+            Anchor::TopRight,
+            CONTROL,
+            None,
+            |s, weak, _| {
+                crate::settings::VoiceEngine::ALL
+                    .iter()
+                    .map(|&engine| {
+                        let weak = weak.clone();
+                        MenuEntry::Item(Item::new(engine.label()).checked(s.settings.voice_engine == engine).on_click(move |_, cx| {
+                            let _ = weak.update(cx, |s, cx| {
+                                s.settings.voice_engine = engine;
+                                let _ = s.settings.save();
+                                cx.notify();
+                            });
+                        }))
+                    })
+                    .collect()
+            },
+            cx,
+        )
+    }
+
+    fn voice_sound_picker(&self, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let label = self.settings.voice_sound.label();
+        self.popover_trigger(
+            "pref-voice-sound",
+            picker(colors, "pref-voice-sound-button", crate::theme::ui_font(), label.into()),
+            Anchor::TopRight,
+            CONTROL,
+            None,
+            |s, weak, _| {
+                crate::settings::VoiceSoundTheme::ALL
+                    .iter()
+                    .map(|&theme| {
+                        let weak = weak.clone();
+                        MenuEntry::Item(Item::new(theme.label()).checked(s.settings.voice_sound == theme).on_click(move |_, cx| {
+                            // A taste of the chime picked.
+                            if let Some(wav) = theme.start_wav() {
+                                crate::voice::chime(wav);
+                            }
+                            let _ = weak.update(cx, |s, cx| {
+                                s.settings.voice_sound = theme;
+                                let _ = s.settings.save();
+                                cx.notify();
+                            });
+                        }))
+                    })
+                    .collect()
+            },
+            cx,
+        )
+    }
+
+    fn voice_handy_model_picker(&self, models: Vec<crate::voice::handy::HandyModel>, cx: &mut Context<Self>) -> Div {
+        const AUTO: &str = "Auto (best streaming)";
+        let colors = palette(cx);
+        let label: SharedString = match self.settings.voice_handy_model.as_deref() {
+            Some(name) => models.iter().find(|m| m.filename == name).map_or_else(|| name.to_string(), |m| m.display_name()).into(),
+            None => AUTO.into(),
+        };
+        self.popover_trigger(
+            "pref-voice-handy-model",
+            picker(colors, "pref-voice-handy-model-button", crate::theme::ui_font(), label),
+            Anchor::TopRight,
+            CONTROL,
+            None,
+            move |s, weak, _| {
+                let pick = |model: Option<String>, label: String| {
+                    let checked = s.settings.voice_handy_model == model;
+                    let weak = weak.clone();
+                    MenuEntry::Item(Item::new(label).checked(checked).on_click(move |_, cx| {
+                        let model = model.clone();
+                        let _ = weak.update(cx, |s, cx| {
+                            s.settings.voice_handy_model = model;
+                            let _ = s.settings.save();
+                            cx.notify();
+                        });
+                    }))
+                };
+                std::iter::once(pick(None, AUTO.into()))
+                    .chain(models.iter().map(|m| {
+                        let label = if m.streaming_hint { format!("{} (streaming)", m.display_name()) } else { m.display_name() };
+                        pick(Some(m.filename.clone()), label)
+                    }))
+                    .collect()
+            },
+            cx,
+        )
+    }
+
     fn set_save_mode(&mut self, mode: SaveMode, cx: &mut Context<Self>) {
         self.settings.save_mode = mode;
         let _ = self.settings.save();
@@ -687,7 +903,7 @@ impl Workspace {
         };
         let (default, default_family, suggested) = match role {
             FontRole::Ui => ("System default", SYSTEM_UI, SUGGESTED_UI),
-            FontRole::Mono => ("Menlo (default)", DEFAULT_MONO, SUGGESTED_MONO),
+            FontRole::Mono => (DEFAULT_MONO_LABEL, DEFAULT_MONO, SUGGESTED_MONO),
             FontRole::Editor | FontRole::Terminal => ("Same as code font", self.settings.mono_font.as_deref().unwrap_or(DEFAULT_MONO), SUGGESTED_MONO),
         };
         let mut out = vec![item(default.into(), None, Some(default_family.into()))];
@@ -833,7 +1049,7 @@ impl Workspace {
                 Editor,
                 "Editing",
                 "Save edits",
-                "When a file you're editing is written to disk. ⌘ S saves at any time.",
+                chat_core::text!("When a file you're editing is written to disk. {} saves at any time.", keys("secondary-s")),
                 self.save_mode_picker(cx).into_any_element(),
             ),
         ];
@@ -889,12 +1105,60 @@ impl Workspace {
                     }))
                     .into_any_element(),
             ),
+        ]);
+        // Dictation runs on Apple's speech recognition, or Handy's models when it's installed.
+        if self.voice_helper.is_some() {
+            let handy = crate::voice::handy::find_handy_binary().is_some();
+            let models = if handy { crate::voice::handy::discover_models() } else { Vec::new() };
+            rows.push(row(
+                Chat,
+                "Voice",
+                "Speech to text",
+                if models.is_empty() {
+                    "Dictation (⌃Space or the mic) uses macOS speech recognition, on this Mac. Install Handy and download a model to use its local models instead."
+                } else {
+                    "Dictation (⌃Space or the mic) uses Handy's local models when it can, or macOS speech recognition, both on this Mac."
+                },
+                self.voice_engine_picker(cx).into_any_element(),
+            ));
+            if !models.is_empty() {
+                rows.push(row(
+                    Chat,
+                    "Voice",
+                    "Handy model",
+                    "Which downloaded Handy model dictation runs. Auto streams with Parakeet as you speak, then refines with Qwen3-ASR when you stop, if it's installed.",
+                    self.voice_handy_model_picker(models, cx).into_any_element(),
+                ));
+            }
+            rows.push(row(
+                Chat,
+                "Voice",
+                "Start and stop chime",
+                "A short sound when dictation starts listening and when it stops.",
+                self.voice_sound_picker(cx).into_any_element(),
+            ));
+        }
+        rows.extend([
             row(
                 Chat,
                 "Missions",
                 "Missions",
                 "Tiny memory games that arrive in the status bar's mail icon now and then while agents work, such as remembering a PIN until a few turns later.",
                 self.missions_switch(cx).into_any_element(),
+            ),
+            row(
+                Chat,
+                "Build cache",
+                "Debug build cache",
+                "What Cargo keeps in target/debug of Chat's source checkout to rebuild quickly. Clearing it frees the space and keeps the built app; the next cargo run compiles everything again.",
+                self.build_cache_control(BuildProfile::Debug, cx).into_any_element(),
+            ),
+            row(
+                Chat,
+                "Build cache",
+                "Release build cache",
+                "The same for target/release, which install-app.sh builds into. The installed app is untouched; the next install compiles everything again.",
+                self.build_cache_control(BuildProfile::Release, cx).into_any_element(),
             ),
         ]);
         // A switch for each provider on the agent list. The last one on can't be turned off.

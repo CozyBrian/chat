@@ -453,6 +453,7 @@ impl Workspace {
         let into = if dir { path.clone() } else { path.parent().map(Path::to_path_buf).unwrap_or_default() };
         // A project's own folder is removed from the rail, not thrown away.
         let trashable = !self.current_project().roots().contains(&path);
+        let pinned = self.file_pinned(&path);
         let build: crate::menu::Builder = Rc::new(move |_: &App| {
             let mut entries = new_file_entries(&weak, &into, position);
             entries.push(crate::menu::Entry::Separator);
@@ -466,6 +467,14 @@ impl Workspace {
                     }),
                 ));
             }
+            if !dir {
+                let (weak, path) = (weak.clone(), path.clone());
+                entries.push(crate::menu::Entry::Item(
+                    crate::menu::Item::new(if pinned { "Unpin tab" } else { "Pin tab" }).icon(Glyph::Pin).on_click(move |_, cx| {
+                        let _ = weak.update(cx, |s, cx| s.toggle_pin_file(path.clone(), cx));
+                    }),
+                ));
+            }
             entries.push(crate::menu::Entry::Separator);
             entries.extend(copy_path_entries(&path, relative.as_deref()));
             if !dir {
@@ -475,7 +484,7 @@ impl Workspace {
                 let (weak, path) = (weak.clone(), path.clone());
                 entries.push(crate::menu::Entry::Separator);
                 entries.push(crate::menu::Entry::Item(
-                    crate::menu::Item::new("Move to Trash").icon(IconName::Delete).detail("⌘⌫").on_click(move |window, cx| {
+                    crate::menu::Item::new(chat_core::text!("Move to {TRASH}")).icon(IconName::Delete).on_click(move |window, cx| {
                         let _ = weak.update(cx, |s, cx| s.confirm_trash(path.clone(), window, cx));
                     }),
                 ));
@@ -600,7 +609,7 @@ impl Workspace {
                     crate::menu::Item::new("Open in new window").icon(IconName::ExternalLink).on_click(act(Workspace::detach)),
                 ));
             }
-            if matches!(kind, TabKind::Terminal(_) | TabKind::Browser(_)) {
+            if matches!(kind, TabKind::Terminal(_) | TabKind::Browser(_) | TabKind::File(_)) {
                 entries.push(crate::menu::Entry::Item(
                     crate::menu::Item::new(if pinned { "Unpin" } else { "Pin" }).icon(Glyph::Pin).on_click(act(Workspace::toggle_pin)),
                 ));
@@ -643,11 +652,11 @@ impl Workspace {
                 }))
             };
             let mut entries = vec![
-                item("Cut", "⌘X", !selected, || Box::new(Cut)),
-                item("Copy", "⌘C", !selected, || Box::new(Copy)),
-                item("Paste", "⌘V", !pasteable, || Box::new(Paste)),
+                item("Cut", chat_core::text!("{}", menu_keys("secondary-x")), !selected, || Box::new(Cut)),
+                item("Copy", chat_core::text!("{}", menu_keys("secondary-c")), !selected, || Box::new(Copy)),
+                item("Paste", chat_core::text!("{}", menu_keys("secondary-v")), !pasteable, || Box::new(Paste)),
                 crate::menu::Entry::Separator,
-                item("Select All", "⌘A", false, || Box::new(SelectAll)),
+                item("Select All", chat_core::text!("{}", menu_keys("secondary-a")), false, || Box::new(SelectAll)),
                 crate::menu::Entry::Separator,
             ];
             entries.extend(paths);
@@ -681,11 +690,11 @@ impl Workspace {
                 )
             };
             vec![
-                item("Cut", "⌘X", !selected, |c, w, cx| c.cut(&gpui_component::input::Cut, w, cx)),
-                item("Copy", "⌘C", !selected, |c, w, cx| c.copy(&gpui_component::input::Copy, w, cx)),
-                item("Paste", "⌘V", !pasteable, |c, w, cx| c.paste(&gpui_component::input::Paste, w, cx)),
+                item("Cut", chat_core::text!("{}", menu_keys("secondary-x")), !selected, |c, w, cx| c.cut(&gpui_component::input::Cut, w, cx)),
+                item("Copy", chat_core::text!("{}", menu_keys("secondary-c")), !selected, |c, w, cx| c.copy(&gpui_component::input::Copy, w, cx)),
+                item("Paste", chat_core::text!("{}", menu_keys("secondary-v")), !pasteable, |c, w, cx| c.paste(&gpui_component::input::Paste, w, cx)),
                 crate::menu::Entry::Separator,
-                item("Select All", "⌘A", false, |c, w, cx| c.select_all(&gpui_component::input::SelectAll, w, cx)),
+                item("Select All", chat_core::text!("{}", menu_keys("secondary-a")), false, |c, w, cx| c.select_all(&gpui_component::input::SelectAll, w, cx)),
             ]
         });
         self.open_popover("composer-menu", position, Anchor::TopLeft, 180., None, build, window, cx);
@@ -728,8 +737,14 @@ impl Workspace {
                             .py(px(1.))
                             .rounded(px(5.))
                             .when(dashboard, |s| s.bg(rgb(colors.hover)))
+                            // A click, not part of the title bar Windows drags by.
+                            .occlude()
                             .hover(|s| s.bg(rgb(colors.hover)))
-                            .on_click(cx.listener(|s, _, _, cx| s.toggle_dashboard(cx)))
+                            .on_click(cx.listener(|s, _, window, cx| {
+                                // Occluded, the click doesn't reach the workspace to focus it.
+                                s.focus.focus(window, cx);
+                                s.toggle_dashboard(cx)
+                            }))
                             .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(if dashboard { "Back to threads" } else { "Usage dashboard" }).build(w, cx))
                             .child(icon(Glyph::Sparkle).text_color(rgb(colors.blue)))
                             .child(div().font_weight(FontWeight::MEDIUM).child("Chat")),
@@ -743,8 +758,14 @@ impl Workspace {
                     })
                     .child(div().flex_1())
                     .child(
-                        toggle(colors, "toggle-side", IconName::PanelRight, "Toggle side panel · ⌘ ⌥ B", self.side_open)
-                            .on_click(cx.listener(|s, _, _, cx| s.set_side_open(!s.side_open, cx))),
+                        // A click, not part of the title bar Windows drags by.
+                        div().occlude().child(
+                            toggle(colors, "toggle-side", IconName::PanelRight, chat_core::text!("Toggle side panel · {}", keys("secondary-alt-b")), self.side_open)
+                                .on_click(cx.listener(|s, _, window, cx| {
+                                    s.focus.focus(window, cx);
+                                    s.set_side_open(!s.side_open, cx);
+                                })),
+                        ),
                     ),
             )
             .into_any_element()
@@ -1047,7 +1068,7 @@ impl Workspace {
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
                     .child(icon(IconName::Plus))
-                    .tooltip(|w, cx| Tooltip::new("Add project · ⌘ O").build(w, cx))
+                    .tooltip(|w, cx| Tooltip::new(chat_core::text!("Add project · {}", keys("secondary-o"))).build(w, cx))
                     .when(self.new_project.is_some(), |s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
                     .on_click(cx.listener(|s, _, w, cx| s.add_project(&AddProject, w, cx))),
             )),
@@ -1113,7 +1134,7 @@ impl Workspace {
                         )
                         .child(div().mx(px(6.)).h(px(1.)).bg(rgb(colors.border)))
                         .child(
-                            rail_button(colors, "open-prefs", Glyph::Settings, false, 0, Some("Settings · ⌘ ,"), Cap::Bottom)
+                            rail_button(colors, "open-prefs", Glyph::Settings, false, 0, Some(chat_core::text!("Settings · {}", keys("secondary-,"))), Cap::Bottom)
                                 .on_click(cx.listener(|s, _, w, cx| s.open_prefs(&OpenPreferences, w, cx))),
                         ),
                 ),
@@ -1400,7 +1421,7 @@ impl Workspace {
                     )
                     .child(self.thread_sort_menu(colors, cx))
                     .child(
-                        icon_button("new-thread", IconName::Plus, "New thread · ⌘ N")
+                        icon_button("new-thread", IconName::Plus, chat_core::text!("New thread · {}", keys("secondary-n")))
                             .on_click(cx.listener(|s, _, w, cx| s.new_thread(&NewThread, w, cx))),
                     ),
             )
@@ -1576,7 +1597,7 @@ impl Workspace {
                                 .rounded(px(5.))
                                 .hover(|s| s.bg(rgb(colors.hover)))
                                 .child(icon(IconName::Close).size(px(12.)).text_color(rgb(colors.muted)))
-                                .tooltip(|window, cx| Tooltip::new("Close tab · ⌘ W").build(window, cx))
+                                .tooltip(|window, cx| Tooltip::new(chat_core::text!("Close tab · {}", keys("secondary-w"))).build(window, cx))
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     cx.stop_propagation();
                                     s.close(i, cx);
@@ -1636,7 +1657,7 @@ impl Workspace {
                     .gap(px(2.))
                     .child(self.anchor(
                         TERMINAL_BUTTON,
-                        icon_button(TERMINAL_BUTTON, Glyph::Terminal, "Terminal · ⌃ `").on_click(cx.listener(|s, _, window, cx| {
+                        icon_button(TERMINAL_BUTTON, Glyph::Terminal, chat_core::text!("Terminal · {}", keys("ctrl-`"))).on_click(cx.listener(|s, _, window, cx| {
                             // Mouse-down outside already closed the folder picker: the click only closes it.
                             if s.dismissed.take().is_some_and(|(a, at)| a == TERMINAL_BUTTON && at.elapsed() < Duration::from_millis(400)) {
                                 return;
@@ -1644,7 +1665,7 @@ impl Workspace {
                             s.open_terminal(window, cx)
                         })),
                     ))
-                    .child(icon_button("open-browser", Glyph::Globe, "Browser · ⌘ ⇧ B").on_click(cx.listener(|s, _, window, cx| {
+                    .child(icon_button("open-browser", Glyph::Globe, chat_core::text!("Browser · {}", keys("secondary-shift-b"))).on_click(cx.listener(|s, _, window, cx| {
                         s.open_browser(None, window, cx);
                     })))
                     .child(icon_button("new-tab", IconName::Plus, "Open a file").on_click(cx.listener(|s, _, _, cx| {
@@ -1740,7 +1761,7 @@ impl Workspace {
             .text_size(px(crate::theme::scaled_ui(12.)))
             .text_color(rgb(colors.muted))
             .child(
-                toggle(colors, "toggle-threads", IconName::PanelLeft, "Toggle threads · ⌘ B", self.threads_open)
+                toggle(colors, "toggle-threads", IconName::PanelLeft, chat_core::text!("Toggle threads · {}", keys("secondary-b")), self.threads_open)
                     .on_click(cx.listener(|s, _, window, cx| s.toggle_threads(window, cx))),
             )
             .when_some(self.mission_button(cx), |s, button| s.child(button))
@@ -1840,7 +1861,7 @@ impl Workspace {
     }
 }
 
-/// The apps `path` can be opened in, then Reveal in Finder.
+/// The apps `path` can be opened in, then the file manager's Reveal.
 pub(super) fn open_with_entries(editors: &crate::editors::Editors, path: &Path, dir: bool) -> Vec<crate::menu::Entry> {
     let mut entries = editor_entries(editors, path, dir);
     entries.push(crate::menu::Entry::Separator);
@@ -1913,7 +1934,7 @@ fn link_entries(weak: &WeakEntity<Workspace>, path: &Path, lines: Option<(usize,
 
 fn reveal_item(editors: &crate::editors::Editors, path: &Path) -> crate::menu::Entry {
     let target = path.to_path_buf();
-    let item = crate::menu::Item::new("Reveal in Finder").on_click(move |_, cx| cx.reveal_path(&target));
+    let item = crate::menu::Item::new(chat_core::platform::REVEAL).on_click(move |_, cx| cx.reveal_path(&target));
     crate::menu::Entry::Item(match &editors.finder {
         Some(png) => item.image(png.clone()),
         None => item.icon(IconName::FolderOpen),

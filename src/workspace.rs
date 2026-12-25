@@ -61,6 +61,8 @@ mod tasks;
 mod threads;
 mod transcript;
 mod usage;
+mod voice;
+mod voice_view;
 mod working;
 use chat_widgets::surface_motion::Motion;
 pub use terminal::init_terminal_keys;
@@ -155,6 +157,8 @@ actions!(
         SearchDown,
         SearchPick,
         SearchReplaceAll,
+        ToggleVoice,
+        CancelVoice,
     ]
 );
 
@@ -340,6 +344,8 @@ pub struct Workspace {
     /// Open web pages, by their tab's id. Pages of projects not showing
     /// stay here, hidden, so they keep their state.
     browsers: browser::Browsers,
+    /// Browser tabs whose page is still being made, by tab id.
+    opening: HashSet<usize>,
     /// Each project's prototyping canvases, by its folder, re-read as agents make them.
     prototypes: HashMap<Option<PathBuf>, Vec<browser::CanvasEntry>>,
     /// Dev servers each thread's agent started, by thread id, read while the Context panel shows.
@@ -659,6 +665,21 @@ pub struct Workspace {
     pointer_window: Option<AnyWindowHandle>,
     /// Which window each popover trigger was last painted in.
     anchor_windows: Rc<RefCell<HashMap<&'static str, AnyWindowHandle>>>,
+    /// Dictation: the helper (`None` when it isn't installed), the probe's
+    /// answer for it, the recording, its notice and its safety cap.
+    pub(crate) voice_helper: Option<PathBuf>,
+    voice_probe: Option<(Option<PathBuf>, Option<bool>)>,
+    pub(crate) voice: Option<voice::VoiceState>,
+    /// The notice, the thread it shows on, and when it went up.
+    pub(crate) voice_notice: Option<(voice::VoiceNotice, usize, Instant)>,
+    pub(crate) voice_cap: Duration,
+    /// Recordings started; also tells one session's events from a later one's.
+    voice_sessions: u64,
+    /// The composer was just refilled with another thread's draft: its change
+    /// isn't an edit, so it leaves a notice up.
+    voice_refilled: bool,
+    /// Chat's own Cargo caches, for Settings to measure and clear.
+    build_caches: preferences::BuildCaches,
     _quit: Option<Subscription>,
 }
 
@@ -687,6 +708,9 @@ impl Workspace {
         .detach();
         cx.observe(&composer, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&composer, |s, input, event: &gpui_component::input::InputEvent, cx| {
+            if matches!(event, gpui_component::input::InputEvent::Change) {
+                s.voice_edited(cx);
+            }
             if s.settings.snow == Some(true) && matches!(event, gpui_component::input::InputEvent::Change) {
                 let input = input.read(cx);
                 let column = input.value().get(..input.cursor())
@@ -827,6 +851,7 @@ impl Workspace {
             flash: None,
             terminals: HashMap::new(),
             browsers: HashMap::new(),
+            opening: HashSet::new(),
             agent_browsers: HashMap::new(),
             prototypes: HashMap::new(),
             project_servers: HashMap::new(),
@@ -1011,6 +1036,14 @@ impl Workspace {
             popup_window: None,
             pointer_window: None,
             anchor_windows: Rc::default(),
+            voice_helper: crate::voice::helper_path(),
+            voice_probe: None,
+            voice: None,
+            voice_notice: None,
+            voice_cap: voice::VOICE_CAP,
+            voice_sessions: 0,
+            voice_refilled: false,
+            build_caches: preferences::BuildCaches::default(),
             _quit: None,
         };
         cx.spawn(async move |this, cx| {
@@ -1023,6 +1056,7 @@ impl Workspace {
         .detach();
         // Whatever hasn't been written yet is written on the way out.
         workspace._quit = Some(cx.on_app_quit(|s, cx| {
+            s.finish_voice(cx);
             if s.settings.save_mode != SaveMode::Manual {
                 s.save_all_edits(cx);
             }
@@ -1277,6 +1311,7 @@ impl Workspace {
     fn select_thread(&mut self, index: usize, cx: &mut Context<Self>) {
         self.close_dashboard(cx);
         let id = self.current_project().threads.get(index).map(|t| t.id);
+        self.voice_leaves_thread(id, cx);
         self.stash_transcript_place();
         if id != self.draft_owner {
             self.stash_draft(cx);
@@ -1371,6 +1406,10 @@ impl Workspace {
     fn delete_thread(&mut self, id: usize, cx: &mut Context<Self>) {
         // Both the project and the thread list can change while the prompt is up.
         let Some((p, i)) = self.thread_at(id) else { return };
+        // A recording losing its thread is a tick: the microphone stops.
+        if self.voice.as_ref().is_some_and(|v| v.thread == id) {
+            self.finish_voice(cx);
+        }
         let selected = self.current_thread().map(|t| t.id);
         let project = &mut self.projects[p];
         let root = project.threads[i].stored;
@@ -2186,7 +2225,11 @@ impl Workspace {
     }
     /// Send the composer's text, either steering the active turn or queueing a
     /// follow-up according to the saved preference.
-    fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
+    fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
+        // While dictating here, Enter is the tick: it finishes and sends nothing.
+        if self.voice_shown() {
+            return self.toggle_voice(&ToggleVoice, window, cx);
+        }
         let draft = self.composer.read(cx).content().trimmed();
         let title = composer_view::replace_file_mentions(&draft, composer_view::Mentions::Names);
         let shown = composer_view::replace_file_mentions(&draft, composer_view::Mentions::Chips);
@@ -2439,7 +2482,7 @@ impl Workspace {
     fn open_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let roots = self.current_project().roots();
         if roots.len() < 2 {
-            let cwd = roots.into_iter().next().unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into())));
+            let cwd = roots.into_iter().next().unwrap_or_else(|| chat_core::paths::home().unwrap_or_else(|| PathBuf::from("/")));
             return self.open(TabKind::Terminal(cwd), cx);
         }
         let weak = cx.weak_entity();
@@ -2483,6 +2526,7 @@ impl Workspace {
         }
         if let TabKind::Browser(id) = &self.tabs[index].kind {
             self.browsers.remove(id);
+            self.opening.remove(id);
         }
         let kind = self.tabs.remove(index).kind;
         if let TabKind::File(path) | TabKind::Diff(path) | TabKind::GitDiff(path, _) = &kind {
@@ -2535,6 +2579,20 @@ impl Workspace {
             self.active = i;
         }
         cx.notify();
+    }
+    /// Whether `path` is open in a pinned tab.
+    pub(super) fn file_pinned(&self, path: &Path) -> bool {
+        self.tabs.iter().any(|t| t.pinned && matches!(&t.kind, TabKind::File(p) if p == path))
+    }
+    /// Pin `path`'s tab, opening it first if need be, or unpin it.
+    pub(super) fn toggle_pin_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let kind = TabKind::File(path);
+        if !self.tabs.iter().any(|t| t.kind == kind) {
+            self.open(kind.clone(), cx);
+        }
+        if let Some(i) = self.tabs.iter().position(|t| t.kind == kind) {
+            self.toggle_pin(i, cx);
+        }
     }
     fn cycle(&mut self, step: isize, cx: &mut Context<Self>) {
         let n = self.tabs.len() as isize;
@@ -2773,7 +2831,7 @@ impl Workspace {
 /// Instruction files agents conventionally read: the project's own, then the
 /// ones in your home folder that Claude Code and Codex read for every project.
 fn instruction_files(root: Option<&Path>) -> Vec<(PathBuf, &'static str)> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = chat_core::paths::home();
     let project = root.into_iter().flat_map(|r| {
         ["AGENTS.md", "CLAUDE.md", "CLAUDE.local.md", ".claude/CLAUDE.md", "GEMINI.md"].map(|name| (r.join(name), "project"))
     });
@@ -2891,7 +2949,7 @@ impl Workspace {
             }))
             .child(ui::label(colors, "Rename project").px_1())
             .child(gpui_component::Sizable::small(gpui_component::input::Input::new(&self.rename_input)))
-            .child(ui::label(colors, "↵ to save · esc to cancel").px_1().text_size(px(crate::theme::scaled_ui(11.))).text_color(rgb(colors.quiet)))
+            .child(ui::label(colors, chat_core::text!("{} to save · Esc to cancel", keys("enter"))).px_1().text_size(px(crate::theme::scaled_ui(11.))).text_color(rgb(colors.quiet)))
             .into_any_element()
     }
 }
@@ -2963,6 +3021,8 @@ impl Workspace {
         if window.focused(cx).is_none() {
             self.focus.focus(window, cx);
         }
+        // Starts the probe the composer's mic waits on; kept after the first answer.
+        self.voice_available(cx);
         self.prepare_ask_inputs(window, cx);
         // Thread links in what's drawn show each thread's name now.
         md::set_thread_names(self.projects.iter().flat_map(|p| &p.threads).filter_map(|t| Some((t.stored?, t.title.clone()))).collect());
@@ -2979,6 +3039,7 @@ impl Workspace {
         }
         if std::mem::take(&mut self.restore_draft) {
             let draft = self.draft_owner.and_then(|o| self.drafts.remove(&o)).unwrap_or_default();
+            self.voice_refilled = true;
             self.composer.update(cx, |s, cx| s.set_content(draft, cx));
         }
         if std::mem::take(&mut self.restore_project_inputs) {
@@ -3068,6 +3129,8 @@ impl Workspace {
             .on_action(cx.listener(Self::new_window))
             .on_action(cx.listener(Self::add_project))
             .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::toggle_voice))
+            .on_action(cx.listener(Self::cancel_voice_action))
             .on_action(cx.listener(Self::approve_waiting))
             .on_action(cx.listener(|s, _: &ToggleEffort, _, cx| s.toggle_effort(cx)))
             .on_action(cx.listener(Self::decline_or_stop))
@@ -3139,14 +3202,14 @@ impl Workspace {
             .on_action(cx.listener(|s, _: &GoToSymbolInFile, window, cx| s.open_launcher_with("@", window, cx)))
             .on_mouse_move(cx.listener(|s, _: &MouseMoveEvent, window, _| s.pointer_window = Some(window.window_handle())))
             // Letting go of ⌘ takes the link away from the word under the pointer.
-            .on_modifiers_changed(cx.listener(|s, e: &ModifiersChangedEvent, _, cx| s.lsp_modifiers(e.modifiers.platform, cx)))
+            .on_modifiers_changed(cx.listener(|s, e: &ModifiersChangedEvent, _, cx| s.lsp_modifiers(e.modifiers.secondary(cx), cx)))
             // A click is the natural way to get the keys back, so it always does.
             .capture_any_mouse_down(|_, window, _| browser::reclaim_keys(window))
             // Escape interrupts the agent, as the transcript says it will.
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, window, cx| {
                 let key = e.keystroke.key.as_str();
                 // ⌘ C copies the transcript's selection once a click there took focus from the composer.
-                if key == "c" && e.keystroke.modifiers.platform && s.focus.is_focused(window) {
+                if key == "c" && e.keystroke.modifiers.secondary(cx) && s.focus.is_focused(window) {
                     // What's selected in a hover card comes first: it was selected last.
                     let card = s.servers.card_selection.borrow().text().filter(|_| s.servers.hover.is_some());
                     if let Some(text) = card.or_else(|| s.code_text_selected()).or_else(|| s.selection.borrow().text()) {
@@ -3156,16 +3219,23 @@ impl Workspace {
                 }
                 // Typing or pasting with nothing else taking keys starts the message in the composer.
                 let m = e.keystroke.modifiers;
-                // ⌘ ⌫ on the Files page sends the row last clicked to the Trash.
-                if key == "backspace" && m.platform && !(m.control || m.alt || m.shift) && s.files_focus.is_focused(window) {
+                // ⌘ alone, or Ctrl alone off the Mac.
+                let only_secondary = m.secondary(cx) && !(m.alt || m.shift || m.function) && !(if cfg!(target_os = "macos") { m.control } else { m.platform });
+                // ⌘ ⌫ on the Files page sends the row last clicked to the Trash
+                // (Ctrl ⌫, or Delete, on Windows).
+                let trash_key = (key == "backspace" && only_secondary) || (cfg!(windows) && key == "delete" && !m.modified());
+                if trash_key && s.files_focus.is_focused(window) {
                     if let Some(path) = s.file_selected.clone() {
                         cx.stop_propagation();
                         s.confirm_trash(path, window, cx);
                     }
                     return;
                 }
-                let typing_here = (s.focus.is_focused(window) || s.files_focus.is_focused(window)) && matches!(s.tabs[s.active].kind, TabKind::Chat);
-                if typing_here && key == "v" && m.platform && !(m.control || m.alt || m.function || m.shift) {
+                // Not while dictating: the composer is read-only until the words are in.
+                let typing_here = (s.focus.is_focused(window) || s.files_focus.is_focused(window))
+                    && matches!(s.tabs[s.active].kind, TabKind::Chat)
+                    && !s.voice_shown();
+                if typing_here && key == "v" && only_secondary {
                     cx.stop_propagation();
                     s.composer.update(cx, |c, cx| c.focus(window, cx));
                     // The composer's own paste, so it behaves as if it had been focused.

@@ -20,6 +20,8 @@ type Handler = Rc<dyn Fn(&mut Window, &mut App)>;
 pub struct Item {
     label: SharedString,
     detail: Option<SharedString>,
+    /// Cut a detail that doesn't fit at its start, keeping its end.
+    detail_end: bool,
     description: Option<SharedString>,
     icon: Option<Icon>,
     /// A picture in place of the icon, such as an app's.
@@ -56,6 +58,7 @@ impl Item {
         Self {
             label: label.into(),
             detail: None,
+            detail_end: false,
             description: None,
             icon: None,
             image: None,
@@ -95,6 +98,12 @@ impl Item {
     }
     pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
         self.detail = Some(detail.into());
+        self
+    }
+    /// When the detail doesn't fit, keep its end and cut its start: for a
+    /// branch name, whose last part tells it from the others.
+    pub fn keep_detail_end(mut self) -> Self {
+        self.detail_end = true;
         self
     }
     /// A sentence about the item, on its own line under the label. Unlike
@@ -607,11 +616,16 @@ impl Menu {
                                 .flex_1()
                                 .min_w_0()
                                 // Beside a detail the label keeps its width; the detail gives way.
-                                .when(item.detail.is_some(), |s| s.flex_shrink_0())
+                                // (`flex_1` alone starts it from no width, which a long detail then takes.)
+                                .when(item.detail.is_some(), |s| s.flex_auto().flex_shrink_0())
                                 .when(item.description.is_some(), |s| s.py(px(5.)).gap(px(1.)))
                                 .child(
                                     div()
                                         .truncate()
+                                        .debug_selector({
+                                            let label = item.label.clone();
+                                            move || format!("menu-label {label}")
+                                        })
                                         .when_some(item.font, |s, f| s.font_family(f))
                                         .child(item.label),
                                 )
@@ -658,7 +672,9 @@ impl Menu {
                             s.child(
                                 div()
                                     .min_w_0()
-                                    .truncate()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .map(|s| if item.detail_end { s.text_ellipsis_start() } else { s.text_ellipsis() })
                                     .text_size(px(crate::theme::scaled_ui(12.)))
                                     .text_color(rgb(colors.muted))
                                     .child(d),

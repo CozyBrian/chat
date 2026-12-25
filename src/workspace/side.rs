@@ -772,6 +772,7 @@ impl Workspace {
             let active = open.as_ref() == Some(&entry.path);
             let selected = self.file_selected.as_ref() == Some(&entry.path);
             let lit = !whole && landing.as_ref().is_some_and(|d| entry.path.starts_with(d));
+            let pinned = !entry.dir && self.file_pinned(&entry.path);
             let status = if entry.dir { inside(&entry.path) } else { changed.get(&entry.path).copied() };
             let mark = status.map(|s| change_mark(colors, s));
             let (path, dir) = (entry.path.clone(), entry.dir);
@@ -812,6 +813,8 @@ impl Workspace {
                         icon(Icon::empty().path(glyph)).text_color(rgb(tint.color(colors)))
                     })
                     .child(one_line(entry.name.clone(), 18.).flex_1().min_w_0().when_some(mark, |s, (_, hue)| s.text_color(rgb(hue))))
+                    // Its tab is pinned beside the chat.
+                    .when(pinned, |s| s.child(icon(Glyph::Pin).size(px(11.)).flex_shrink_0().text_color(rgb(colors.quiet))))
                     .when_some(mark, |s, (letter, hue)| {
                         s.child(if dir {
                             // Folders get a dot: the letters are for the files inside.
@@ -933,7 +936,7 @@ impl Workspace {
         let mut strip = row().h(px(BAR)).flex_shrink_0().bg(colors.shell_bg());
         for (i, side) in Side::ALL.into_iter().enumerate() {
             let active = self.side == side;
-            let tip = format!("{} · ⌘ {}", side.title(), i + 1);
+            let tip = format!("{} · {}", side.title(), chat_core::platform::keys(&format!("secondary-{}", i + 1)));
             strip = strip.child(
                 row()
                     .id(("side-tab", i))
@@ -985,7 +988,7 @@ impl Workspace {
                             .on_click(cx.listener(|s, _, window, cx| s.new_file_here(window, cx))),
                     )
                     .child(
-                        icon_button("find-in-files", IconName::Search, "Go to file · ⌘ ⇧ O")
+                        icon_button("find-in-files", IconName::Search, chat_core::text!("Go to file · {}", keys("secondary-shift-o")))
                             .on_click(cx.listener(|s, _, window, cx| s.open_file_find(window, cx))),
                     )
                 }),

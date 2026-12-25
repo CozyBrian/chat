@@ -1311,7 +1311,7 @@ pub fn folder_name(path: &Path) -> String {
 
 /// `~/…` for paths under the home directory.
 pub fn tilde(path: &Path) -> String {
-    match std::env::var_os("HOME").and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf)) {
+    match crate::paths::home().and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf)) {
         Some(rest) => format!("~/{}", rest.display()),
         None => path.display().to_string(),
     }

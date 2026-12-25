@@ -77,7 +77,7 @@ fn rank(mut found: Vec<Suggestion>) -> Vec<Suggestion> {
     let mut seen_bytes = HashSet::new();
     found
         .into_iter()
-        .filter(|s| seen_paths.insert(s.path.canonicalize().unwrap_or_else(|_| s.path.clone())))
+        .filter(|s| seen_paths.insert(dunce::canonicalize(&s.path).unwrap_or_else(|_| s.path.clone())))
         .filter(|s| fingerprint(&s.path).is_none_or(|f| seen_bytes.insert(f)))
         .take(LIMIT)
         .collect()
@@ -462,7 +462,7 @@ mod tests {
     fn kinds(dir: &Path) -> Vec<(String, &'static str)> {
         suggest(&[dir.to_path_buf()])
             .into_iter()
-            .map(|s| (s.path.strip_prefix(dir).unwrap().to_string_lossy().into_owned(), s.kind))
+            .map(|s| (s.path.strip_prefix(dir).unwrap().to_string_lossy().replace('\\', "/"), s.kind))
             .collect()
     }
 

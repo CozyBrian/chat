@@ -33,6 +33,14 @@ pub fn withdraw(thread: usize) {
     let _ = thread;
 }
 
+/// Play a WAV built into the app, such as dictation's start and stop chimes.
+pub fn play_wav(wav: &'static [u8]) {
+    #[cfg(all(target_os = "macos", not(test)))]
+    mac::play_wav(wav);
+    #[cfg(any(not(target_os = "macos"), test))]
+    let _ = wav;
+}
+
 /// A notification's text for a reply: its first lines, without markdown's
 /// marks, cut to what a banner shows.
 pub fn excerpt(text: &str) -> String {
@@ -192,6 +200,55 @@ mod mac {
                 requestWithIdentifier: ident content: content trigger: nil];
             let _: () = msg_send![center, addNotificationRequest: request withCompletionHandler: nil];
             let _: () = msg_send![content, release];
+            pool.drain();
+        }
+    }
+
+    pub fn play_wav(bytes: &'static [u8]) {
+        use std::collections::HashMap;
+        use std::ffi::c_void;
+
+        static CACHED: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+        let Some(sound_class) = Class::get("NSSound") else {
+            return;
+        };
+        let Some(data_class) = Class::get("NSData") else {
+            return;
+        };
+        let key = bytes.as_ptr() as usize;
+        // SAFETY: `bytes` is `'static`, so `NSData` wraps it without copying or freeing;
+        // each `NSSound` is retained once in `CACHED` and restarted cleanly via `stop` + `play`.
+        unsafe {
+            let pool = NSAutoreleasePool::new(nil);
+            let cache = CACHED.get_or_init(|| Mutex::new(HashMap::new()));
+            let sound: id = if let Ok(mut map) = cache.lock() {
+                if let Some(&ptr) = map.get(&key) {
+                    ptr as id
+                } else {
+                    let data: id = msg_send![
+                        data_class,
+                        dataWithBytesNoCopy: bytes.as_ptr() as *mut c_void
+                        length: bytes.len()
+                        freeWhenDone: objc::runtime::NO
+                    ];
+                    if data == nil {
+                        pool.drain();
+                        return;
+                    }
+                    let alloc: id = msg_send![sound_class, alloc];
+                    let created: id = msg_send![alloc, initWithData: data];
+                    if created != nil {
+                        map.insert(key, created as usize);
+                    }
+                    created
+                }
+            } else {
+                nil
+            };
+            if sound != nil {
+                let _: () = msg_send![sound, stop];
+                let _: BOOL = msg_send![sound, play];
+            }
             pool.drain();
         }
     }

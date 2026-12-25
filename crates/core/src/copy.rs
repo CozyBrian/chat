@@ -53,10 +53,25 @@ pub fn free_name(dir: &Path, name: &Path) -> PathBuf {
         .expect("some number is free")
 }
 
+/// A link at `to` to what the link at `from` points to.
+#[cfg(unix)]
+fn symlink(target: &Path, _from: &Path, to: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(target, to)
+}
+/// Windows has two kinds of link, for files and folders; copy the kind `from` is.
+#[cfg(windows)]
+fn symlink(target: &Path, from: &Path, to: &Path) -> io::Result<()> {
+    if fs::metadata(from).is_ok_and(|m| m.is_dir()) {
+        std::os::windows::fs::symlink_dir(target, to)
+    } else {
+        std::os::windows::fs::symlink_file(target, to)
+    }
+}
+
 fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(from)?;
     if meta.file_type().is_symlink() {
-        std::os::unix::fs::symlink(fs::read_link(from)?, to)
+        symlink(&fs::read_link(from)?, from, to)
     } else if meta.is_dir() {
         fs::create_dir(to)?;
         for entry in fs::read_dir(from)? {

@@ -1564,6 +1564,8 @@ pub fn read_message(src: &str) -> (String, usize, Vec<crate::mention::Comment>) 
 mod tests {
     // Not `super::*`: gpui's own `test` attribute would shadow the built-in one.
     use super::{Breaks, Inline, Node, Style, ends_in_open_fence, fence_markup, mentioned_paths, path_spans, spaced_path, strip_tags};
+    // Spaced paths are found as Unix writes them, from `/` or `~/`; not yet `C:\`.
+    #[cfg(unix)]
     #[test]
     fn spaced_paths_in_code() {
         let dir = std::env::temp_dir().join("md spaced path");
@@ -1651,11 +1653,13 @@ mod tests {
 
     #[test]
     fn local_images_leave_the_text() {
-        let i = flatten("See ![chart](/tmp/chart.png) and ![remote](https://x.dev/a.png) and ![v](/tmp/a.mp4)", Breaks::Soft);
+        // An absolute path on this system.
+        let root = if cfg!(windows) { "C:/tmp" } else { "/tmp" };
+        let i = flatten(&format!("See ![chart]({root}/chart.png) and ![remote](https://x.dev/a.png) and ![v]({root}/a.mp4)"), Breaks::Soft);
         assert_eq!(
             i.images,
             [
-                ("/tmp/chart.png".to_string(), super::Picture::Local(std::path::PathBuf::from("/tmp/chart.png")), super::Sizing::default()),
+                (format!("{root}/chart.png"), super::Picture::Local(std::path::PathBuf::from(format!("{root}/chart.png"))), super::Sizing::default()),
                 ("https://x.dev/a.png".to_string(), super::Picture::Web("remote".to_string()), super::Sizing::default()),
             ]
         );

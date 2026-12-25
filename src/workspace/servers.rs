@@ -58,7 +58,7 @@ pub(super) fn bytes(n: u64) -> String {
 }
 
 /// The resident memory of `pid` and everything it started, from `ps -A -o pid=,ppid=,rss=`
-/// (kilobytes), in bytes. A TypeScript server's real work is in the `tsserver` it starts.
+/// or [`chat_core::reap::memory_table`] (kilobytes), in bytes. A TypeScript server's real work is in the `tsserver` it starts.
 pub(super) fn tree_rss(table: &str, pid: u32) -> Option<u64> {
     let rows: Vec<(u32, u32, u64)> = table
         .lines()
@@ -279,7 +279,7 @@ impl Workspace {
                 let table = cx
                     .background_executor()
                     .spawn(async {
-                        std::process::Command::new("ps").args(["-A", "-o", "pid=,ppid=,rss="]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                        chat_core::reap::memory_table()
                     })
                     .await;
                 let done = this.update(cx, |s, cx| {
