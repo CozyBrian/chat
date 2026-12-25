@@ -3,6 +3,7 @@
 //! control. Searching lists the matching rows from every section.
 use super::ui::*;
 use super::*;
+use crate::build_cache::BuildProfile;
 use crate::{
     menu::{Entry as MenuEntry, Item},
     settings::ColorTheme,
@@ -204,6 +205,17 @@ fn picker(colors: Palette, id: &'static str, family: SharedString, label: Shared
         .child(icon(IconName::ChevronsUpDown).size(px(13.)).text_color(rgb(colors.muted)))
 }
 
+/// Chat's own Cargo caches as Settings shows them, by [`BuildProfile::index`]:
+/// their size once measured, a clear under way or one click from starting,
+/// and what went wrong last.
+#[derive(Default)]
+pub(super) struct BuildCaches {
+    sizes: [Option<u64>; 2],
+    clearing: [bool; 2],
+    armed: [bool; 2],
+    errors: [Option<String>; 2],
+}
+
 impl Workspace {
     pub(super) fn open_prefs(&mut self, _: &OpenPreferences, window: &mut Window, cx: &mut Context<Self>) {
         if self.prefs_open {
@@ -222,7 +234,110 @@ impl Workspace {
             input.set_value("", window, cx);
             input.focus(window, cx);
         });
+        self.build_caches.armed = [false; 2];
+        self.measure_build_caches(cx);
         cx.notify();
+    }
+
+    /// Size up Chat's own Cargo caches, off the UI thread: `du` takes a moment on gigabytes.
+    fn measure_build_caches(&mut self, cx: &mut Context<Self>) {
+        for profile in BuildProfile::ALL {
+            let at = profile.index();
+            if self.build_caches.clearing[at] {
+                continue;
+            }
+            cx.spawn(async move |this, cx| {
+                let measured = cx.background_executor().spawn(async move { crate::build_cache::measure(profile) }).await;
+                let _ = this.update(cx, |s, cx| {
+                    match measured {
+                        Ok(size) => {
+                            s.build_caches.sizes[at] = size;
+                            s.build_caches.errors[at] = None;
+                        }
+                        Err(e) => s.build_caches.errors[at] = Some(e.to_string()),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// The first click arms the button for a few seconds; the second clears.
+    fn clear_build_cache(&mut self, profile: BuildProfile, cx: &mut Context<Self>) {
+        let at = profile.index();
+        let caches = &mut self.build_caches;
+        if caches.clearing[at] {
+            return;
+        }
+        if !caches.armed[at] {
+            caches.armed = [false; 2];
+            caches.armed[at] = true;
+            caches.errors[at] = None;
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(4)).await;
+                let _ = this.update(cx, |s, cx| {
+                    if s.build_caches.armed[at] {
+                        s.build_caches.armed[at] = false;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+        caches.armed[at] = false;
+        caches.clearing[at] = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let cleared = cx.background_executor().spawn(async move { crate::build_cache::clear(profile) }).await;
+            let _ = this.update(cx, |s, cx| {
+                s.build_caches.clearing[at] = false;
+                match cleared {
+                    Ok(size) => s.build_caches.sizes[at] = size,
+                    Err(e) => {
+                        s.build_caches.errors[at] = Some(e.to_string());
+                        // Some of it may be gone: show what is left.
+                        s.measure_build_caches(cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The size, or why it can't be cleared, beside its Clear button.
+    fn build_cache_control(&self, profile: BuildProfile, cx: &mut Context<Self>) -> Div {
+        use gpui_component::button::ButtonVariants as _;
+        let colors = palette(cx);
+        let at = profile.index();
+        let caches = &self.build_caches;
+        let size = caches.sizes[at];
+        let (note, color) = match (&caches.errors[at], size) {
+            (Some(e), _) => (e.clone(), colors.red),
+            (None, Some(bytes)) => (crate::build_cache::format_bytes(bytes), colors.muted),
+            (None, None) => ("Not built here".to_string(), colors.quiet),
+        };
+        let label = if caches.clearing[at] {
+            "Clearing…"
+        } else if caches.armed[at] {
+            "Confirm"
+        } else {
+            "Clear"
+        };
+        let button = Button::new(SharedString::from(format!("clear-build-cache-{}", profile.dir_name())))
+            .label(label)
+            .small()
+            .disabled(caches.clearing[at] || size.is_none_or(|b| b == 0))
+            .on_click(cx.listener(move |s, _, _, cx| s.clear_build_cache(profile, cx)));
+        let button = if caches.armed[at] { button.danger() } else { button.outline() };
+        row()
+            .gap_3()
+            .justify_end()
+            .child(div().max_w(px(220.)).truncate().text_size(px(crate::theme::scaled_ui(12.))).text_color(rgb(color)).child(note))
+            .child(button)
     }
     pub(super) fn close_prefs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.prefs_open {
@@ -1030,6 +1145,20 @@ impl Workspace {
                 "Missions",
                 "Tiny memory games that arrive in the status bar's mail icon now and then while agents work, such as remembering a PIN until a few turns later.",
                 self.missions_switch(cx).into_any_element(),
+            ),
+            row(
+                Chat,
+                "Build cache",
+                "Debug build cache",
+                "What Cargo keeps in target/debug of Chat's source checkout to rebuild quickly. Clearing it frees the space and keeps the built app; the next cargo run compiles everything again.",
+                self.build_cache_control(BuildProfile::Debug, cx).into_any_element(),
+            ),
+            row(
+                Chat,
+                "Build cache",
+                "Release build cache",
+                "The same for target/release, which install-app.sh builds into. The installed app is untouched; the next install compiles everything again.",
+                self.build_cache_control(BuildProfile::Release, cx).into_any_element(),
             ),
         ]);
         // A switch for each provider on the agent list. The last one on can't be turned off.

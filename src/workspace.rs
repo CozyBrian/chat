@@ -678,6 +678,8 @@ pub struct Workspace {
     /// The composer was just refilled with another thread's draft: its change
     /// isn't an edit, so it leaves a notice up.
     voice_refilled: bool,
+    /// Chat's own Cargo caches, for Settings to measure and clear.
+    build_caches: preferences::BuildCaches,
     _quit: Option<Subscription>,
 }
 
@@ -1041,6 +1043,7 @@ impl Workspace {
             voice_cap: voice::VOICE_CAP,
             voice_sessions: 0,
             voice_refilled: false,
+            build_caches: preferences::BuildCaches::default(),
             _quit: None,
         };
         cx.spawn(async move |this, cx| {

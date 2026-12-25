@@ -9,6 +9,7 @@ use chat_core::{
     settings, stats, store, task, thread_tool, worktree_tool,
 };
 use chat_widgets::{menu, theme};
+mod build_cache;
 mod dialog;
 mod hot_reload;
 mod keep_awake;
