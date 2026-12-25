@@ -236,6 +236,8 @@ impl Workspace {
             .border_t_1()
             .border_color(Hsla::from(rgb(colors.border)).opacity(if dark { 0.6 } else { 0.75 }))
             .bg(Hsla::from(rgb(colors.chrome)).opacity(if dark { 0.42 } else { 0.55 }))
+            // Flush with the bottom of the composer, inside its 16 px corners and 1 px border.
+            .rounded_b(px(15.))
             .child(
                 row()
                     .id("voice-cancel")

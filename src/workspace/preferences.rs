@@ -613,7 +613,7 @@ impl Workspace {
                         MenuEntry::Item(Item::new(theme.label()).checked(s.settings.voice_sound == theme).on_click(move |_, cx| {
                             // A taste of the chime picked.
                             if let Some(wav) = theme.start_wav() {
-                                crate::notify::play_wav(wav);
+                                crate::voice::chime(wav);
                             }
                             let _ = weak.update(cx, |s, cx| {
                                 s.settings.voice_sound = theme;

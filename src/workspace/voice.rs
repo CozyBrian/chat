@@ -220,7 +220,7 @@ impl Workspace {
         voice.session.stop();
         voice.session.kill_after(wait);
         if play_stop && let Some(wav) = self.settings.voice_sound.stop_wav() {
-            crate::notify::play_wav(wav);
+            crate::voice::chime(wav);
         }
         cx.notify();
     }
@@ -265,7 +265,7 @@ impl Workspace {
                         voice.preparing_progress = None;
                         voice.listened = true;
                         if let Some(wav) = start_wav {
-                            crate::notify::play_wav(wav);
+                            crate::voice::chime(wav);
                         }
                     }
                     continue;

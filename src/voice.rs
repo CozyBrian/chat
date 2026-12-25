@@ -122,6 +122,15 @@ pub fn probe(helper: &Path) -> Probe {
 }
 
 /// `chat-voice` next to this executable, if it is there and can run.
+/// Play a dictation chime. Silent in tests, which record for real against the
+/// stand-in helper: `chat-core`'s player is built without `cfg(test)` for them.
+pub fn chime(wav: &'static [u8]) {
+    #[cfg(not(test))]
+    crate::notify::play_wav(wav);
+    #[cfg(test)]
+    let _ = wav;
+}
+
 pub fn helper_path() -> Option<PathBuf> {
     // The helper is Swift on Apple's SpeechAnalyzer: there is none elsewhere.
     #[cfg(target_os = "macos")]
