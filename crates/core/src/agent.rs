@@ -2433,7 +2433,7 @@ npm error path C:\Users\me\AppData\Local\npm-cache\_npx\d820eb7d96bc2600\node_mo
         };
         write("aaaa", "@openai/codex");
         write("d820", CLAUDE_ACP_PACKAGE);
-        let [claude, codex] = AgentSpec::defaults().try_into().unwrap();
+        let [claude, codex, _chatgpt] = AgentSpec::defaults().try_into().unwrap();
         assert_eq!(npx_package(&claude), Some(CLAUDE_ACP_PACKAGE));
         assert_eq!(npx_cache_for(CLAUDE_ACP_PACKAGE, std::slice::from_ref(&root)), Some(root.join("_npx").join("d820")));
         assert_eq!(npx_cache_for(npx_package(&codex).unwrap(), std::slice::from_ref(&root)), None);
