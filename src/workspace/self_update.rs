@@ -8,8 +8,12 @@ use std::process::{Command, Stdio};
 /// Chat's own repository, as its `origin` remote names it (SSH or HTTPS).
 const ORIGINS: &[&str] = &["github.com:blackmann/chat", "github.com/blackmann/chat"];
 
-/// Whether `folder` is a checkout of Chat itself.
+/// Whether `folder` is a checkout of Chat itself. Only on the Mac, which the
+/// install script builds for.
 fn is_own_repo(folder: &Path) -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
     let Ok(out) = Command::new("git").arg("-C").arg(folder).args(["remote", "get-url", "origin"]).output() else { return false };
     if !out.status.success() {
         return false;

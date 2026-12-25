@@ -112,7 +112,7 @@ impl Workspace {
             return;
         }
         // Canonical, so `chat .` and `chat ~/code/app` name the same project.
-        let path = path.canonicalize().unwrap_or(path);
+        let path = dunce::canonicalize(&path).unwrap_or(path);
         self.add_or_select_project(vec![path], "", cx);
         cx.notify();
     }

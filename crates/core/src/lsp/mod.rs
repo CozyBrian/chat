@@ -54,7 +54,7 @@ mod tests {
             GotoDefinitionResponse::Array(ls) => (ls[0].uri.clone(), ls[0].range),
             GotoDefinitionResponse::Link(ls) => (ls[0].target_uri.clone(), ls[0].target_selection_range),
         };
-        assert_eq!(path(&first.0).unwrap().canonicalize().unwrap(), file.canonicalize().unwrap());
+        assert_eq!(dunce::canonicalize(path(&first.0).unwrap()).unwrap(), dunce::canonicalize(&file).unwrap());
         assert_eq!(first.1.start, Position::new(0, 4));
 
         // The other requests the panes make, at the same place.
@@ -123,7 +123,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let dir = base.join("site");
         std::fs::create_dir_all(dir.join("src/pages")).unwrap();
-        let dir = dir.canonicalize().unwrap();
+        let dir = dunce::canonicalize(&dir).unwrap();
         // SAFETY: the only test that sets it, and it's run on its own.
         unsafe { std::env::set_var("CHAT_CONFIG_DIR", base.join("config")) };
         let at = |file: &std::path::Path, line, col| TextDocumentPositionParams {

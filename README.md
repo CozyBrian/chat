@@ -8,6 +8,8 @@ A better vibecoding IDE.
 
 Clone with `git clone --recurse-submodules` (or run `git submodule update --init` in an existing clone), since the patched gpui-kit lives in the `vendor/gpui-kit` submodule. Then run `cargo run` for a dev build. To install on your Mac, `./scripts/install-app.sh`.
 
+On Windows, install [Rust](https://rustup.rs), [Git](https://git-scm.com/download/win), [Node.js](https://nodejs.org) and Visual Studio Build Tools with "Desktop development with C++" (on an ARM64 PC, also [LLVM](https://llvm.org) for clang), then run `.\scripts\install-windows.ps1` from PowerShell. Off the Mac, ⌘ shortcuts are on Ctrl; in a terminal, Ctrl and a letter goes to the shell, and copy and paste are Ctrl Shift C and V.
+
 ### OpenAI on your own ChatGPT plan
 
 Pick **OpenAI** from the agent menu by the composer, then **Continue with ChatGPT**

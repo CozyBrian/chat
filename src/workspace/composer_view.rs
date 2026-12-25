@@ -457,13 +457,13 @@ impl Workspace {
         let resume = empty && thread.interrupted();
         let queue = busy && (follow_up == FollowUpMode::Queue || !supports_steering);
         let (label, tip) = if resume {
-            ("Continue", "Continue · ↵")
+            ("Continue", chat_core::text!("Continue · {}", keys("enter")))
         } else if queue {
-            ("Queue", "Queue message · ↵")
+            ("Queue", chat_core::text!("Queue message · {}", keys("enter")))
         } else if busy {
-            ("Steer", "Steer agent · ↵")
+            ("Steer", chat_core::text!("Steer agent · {}", keys("enter")))
         } else {
-            ("Send", "Send · ↵")
+            ("Send", chat_core::text!("Send · {}", keys("enter")))
         };
         let send = row()
             .id("send")

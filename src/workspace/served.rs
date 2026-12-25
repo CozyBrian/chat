@@ -12,7 +12,12 @@ use std::{
 use wry::http::{Request, Response, StatusCode, header::CONTENT_TYPE};
 
 pub(super) const SCHEME: &str = "chat";
+/// WebView2 serves a custom scheme as `http://<scheme>.<host>` (see wry's
+/// `with_custom_protocol`); WebKit as the scheme itself.
+#[cfg(not(windows))]
 const PREFIX: &str = "chat://files";
+#[cfg(windows)]
+const PREFIX: &str = "http://chat.files";
 
 /// Folders a page may read from, and the files it has read since it started
 /// loading, shared with its protocol handler.
@@ -35,7 +40,7 @@ impl Allowed {
 
     /// Let the page read `dir` and what's in it.
     pub(super) fn allow(&self, dir: &Path) {
-        let Ok(dir) = dir.canonicalize() else { return };
+        let Ok(dir) = dunce::canonicalize(&dir) else { return };
         let mut dirs = self.dirs.lock().unwrap_or_else(|e| e.into_inner());
         if !dirs.iter().any(|d| dir.starts_with(d)) {
             dirs.retain(|d| !d.starts_with(&dir));
@@ -88,9 +93,10 @@ impl Allowed {
 /// An absolute path as the URL the browser tab opens it at.
 pub(super) fn local_url(path: &Path) -> String {
     let mut url = String::from(PREFIX);
-    for b in path.to_string_lossy().bytes() {
+    for (i, b) in chat_core::paths::to_url_path(path).bytes().enumerate() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => url.push(b as char),
+            b':' if cfg!(windows) && i == 2 => url.push(':'),
             _ => url.push_str(&format!("%{b:02X}")),
         }
     }
@@ -122,7 +128,7 @@ fn unescape(text: &str) -> String {
 pub(super) fn local_path(url: &str) -> Option<PathBuf> {
     let rest = url.strip_prefix(PREFIX).or_else(|| url.strip_prefix("file://"))?;
     let rest = rest.split(['?', '#']).next().unwrap_or_default();
-    let path = PathBuf::from(unescape(rest));
+    let path = chat_core::paths::from_url_path(&unescape(rest));
     (path.is_absolute() && !path.components().any(|c| c == Component::ParentDir)).then_some(path)
 }
 
@@ -197,7 +203,7 @@ fn listing(dir: &Path) -> String {
 pub(super) fn serve(allowed: &Allowed, request: Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
     let not_found = || respond(StatusCode::NOT_FOUND, "text/plain; charset=utf-8", b"Not found".to_vec());
     let url = format!("{PREFIX}{}", request.uri().path());
-    let Some(path) = local_path(&url).and_then(|p| p.canonicalize().ok()) else { return not_found() };
+    let Some(path) = local_path(&url).and_then(|p| dunce::canonicalize(&p).ok()) else { return not_found() };
     if !allowed.permits(&path) {
         return respond(StatusCode::FORBIDDEN, "text/plain; charset=utf-8", b"This page can't read files outside the folders opened in it.".to_vec());
     }
@@ -214,7 +220,7 @@ pub(super) fn serve(allowed: &Allowed, request: Request<Vec<u8>>) -> Response<Co
     let file = if path.is_dir() { path.join("index.html") } else { path.clone() };
     match std::fs::read(&file) {
         Ok(bytes) => {
-            allowed.served().insert(file.canonicalize().unwrap_or(file.clone()));
+            allowed.served().insert(dunce::canonicalize(&file).unwrap_or(file.clone()));
             respond(StatusCode::OK, mime(&file), bytes)
         }
         Err(_) if path.is_dir() => respond(StatusCode::OK, "text/html; charset=utf-8", listing(&path).into_bytes()),
@@ -233,6 +239,18 @@ mod tests {
         (response.status().as_u16(), kind, String::from_utf8_lossy(response.body()).into_owned())
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn urls_and_paths_round_trip() {
+        let path = Path::new(r"C:\tmp\a b\ü.html");
+        assert_eq!(local_url(path), "http://chat.files/C:/tmp/a%20b/%C3%BC.html");
+        assert_eq!(local_path(&local_url(path)).as_deref(), Some(path));
+        assert_eq!(local_path("file:///C:/tmp/x.html?v=1#top").as_deref(), Some(Path::new(r"C:\tmp\x.html")));
+        assert_eq!(local_path("http://chat.files/C:/tmp/../etc/passwd"), None);
+        assert_eq!(local_path("https://example.com/"), None);
+    }
+
+    #[cfg(not(windows))]
     #[test]
     fn urls_and_paths_round_trip() {
         let path = Path::new("/tmp/a b/ü.html");
@@ -252,7 +270,7 @@ mod tests {
         std::fs::write(base.join("site/index.html"), "<h1>hi</h1>").unwrap();
         std::fs::write(base.join("site/css/app.css"), "h1{}").unwrap();
         std::fs::write(base.join("secret/key"), "shh").unwrap();
-        let base = base.canonicalize().unwrap();
+        let base = dunce::canonicalize(&base).unwrap();
         let allowed = Allowed::default();
         allowed.allow_url(&local_url(&base.join("site/index.html")));
 

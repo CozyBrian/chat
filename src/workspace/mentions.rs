@@ -166,7 +166,7 @@ pub(super) struct Index {
 }
 
 /// Files under `root`: what Git tracks or would, or a plain walk outside a repository.
-fn files_in(root: &Path) -> Vec<PathBuf> {
+pub(super) fn files_in(root: &Path) -> Vec<PathBuf> {
     let listed = std::process::Command::new("git")
         .arg("-C")
         .arg(root)

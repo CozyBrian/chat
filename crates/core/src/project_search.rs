@@ -332,7 +332,7 @@ mod tests {
         let run = |q: Query| {
             let found = std::sync::Mutex::new(Vec::new());
             let summary = search(&[dir.clone()], &q, &Arc::new(AtomicBool::new(false)), |f| found.lock().unwrap().push(f)).unwrap();
-            let mut paths: Vec<String> = found.into_inner().unwrap().iter().map(|f| f.path.strip_prefix(&dir).unwrap().to_string_lossy().into_owned()).collect();
+            let mut paths: Vec<String> = found.into_inner().unwrap().iter().map(|f| f.path.strip_prefix(&dir).unwrap().to_string_lossy().replace('\\', "/")).collect();
             paths.sort();
             (summary, paths)
         };

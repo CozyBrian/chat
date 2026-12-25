@@ -26,18 +26,26 @@ fn sh(dir: &Path, args: &[&str]) {
 /// A Cargo project committed once, then edited, and a config folder that
 /// opens it with the stand-in agent.
 fn fixture() -> (PathBuf, PathBuf) {
-    let base = std::env::temp_dir().join(format!("chat-e2e-{}", std::process::id()));
+    // A folder of its own each time: on Windows the last test's folder can't
+    // always be removed while what it started lets go of its files, and a
+    // project left in it has nothing new to commit.
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!("chat-e2e-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let project = base.join("demo");
     std::fs::create_dir_all(project.join("src")).unwrap();
     // macOS reaches the temporary folder through a symlink; git and the
     // server report the real path, so the test uses it too.
-    let project = std::fs::canonicalize(&project).unwrap();
+    let project = dunce::canonicalize(&project).unwrap();
     std::fs::write(project.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
     std::fs::write(project.join("src/main.rs"), COMMITTED_MAIN).unwrap();
     std::fs::write(project.join("src/util.rs"), UTIL).unwrap();
     std::fs::write(project.join("notes.go"), "package main\n\nfunc main() {}\n").unwrap();
     sh(&project, &["git", "init", "-q"]);
+    // Its own committer, so merges the app makes don't need one set up on the machine.
+    sh(&project, &["git", "config", "user.name", "t"]);
+    sh(&project, &["git", "config", "user.email", "t@t"]);
     sh(&project, &["git", "add", "."]);
     sh(&project, &["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
     std::fs::write(project.join("src/main.rs"), MAIN).unwrap();
@@ -56,7 +64,8 @@ fn config_for(base: &Path, project: &Path) -> PathBuf {
     let mock = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/mock-agent.py");
     let settings = serde_json::json!({
         "projects": [project],
-        "agents": [{ "name": "Mock", "command": "python3", "args": [mock] }],
+        // Python on Windows is `python`; `python3` there is the Store's stand-in.
+        "agents": [{ "name": "Mock", "command": if cfg!(windows) { "python" } else { "python3" }, "args": [mock] }],
     });
     std::fs::write(config.join("settings.json"), settings.to_string()).unwrap();
     config
@@ -163,7 +172,10 @@ impl Driver<'_> {
     }
 
     fn keys(&mut self, keys: &str) {
-        self.cx.simulate_keystrokes(keys);
+        // The app's shortcuts are ⌘ on the Mac and Ctrl elsewhere. Tests
+        // write them as ⌘ and get the platform's key.
+        let keys = if cfg!(target_os = "macos") { keys.to_string() } else { keys.replace("cmd-", "ctrl-") };
+        self.cx.simulate_keystrokes(&keys);
         self.settle();
     }
 
@@ -198,8 +210,9 @@ impl Driver<'_> {
     }
 }
 
+/// The platform's shortcut modifier: ⌘ on the Mac, Ctrl elsewhere.
 fn cmd() -> Modifiers {
-    Modifiers::command()
+    if cfg!(target_os = "macos") { Modifiers::command() } else { Modifiers::control() }
 }
 
 #[gpui::test]
@@ -473,7 +486,7 @@ fn drives_code_review_with_rust_analyzer(cx: &mut TestAppContext) {
     assert!(d.read(|s| s.servers.hover.is_none()));
 
     // ── ⌘⇧-click lists references; Escape closes the list. ──────────────────
-    d.click(1, 8, Modifiers::command_shift());
+    d.click(1, 8, Modifiers { shift: true, ..cmd() });
     d.wait("the references list", 30, |d| d.read(|s| s.popup.is_some()));
     d.keys("escape");
     assert!(d.read(|s| s.popup.is_none()), "Escape closes the list");
@@ -482,7 +495,7 @@ fn drives_code_review_with_rust_analyzer(cx: &mut TestAppContext) {
     let mut landed = Vec::new();
     for k in 1..=3 {
         d.act(|s, cx| s.open(TabKind::File(util_rs.clone()), cx));
-        d.click(1, 8, Modifiers::command_shift());
+        d.click(1, 8, Modifiers { shift: true, ..cmd() });
         d.wait("the references list again", 30, |d| d.read(|s| s.popup.is_some()));
         d.act(|s, _| s.servers.at = None);
         d.keys(&format!("{}enter", "down ".repeat(k)));
@@ -668,7 +681,7 @@ fn installs_and_drives_typescript_and_json(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&base);
     let project = base.join("web");
     std::fs::create_dir_all(project.join("src")).unwrap();
-    let project = std::fs::canonicalize(&project).unwrap();
+    let project = dunce::canonicalize(&project).unwrap();
     let files = [
         ("package.json", "{\n  \"name\": \"web\",\n  \"version\": \"1.0.0\",\n  \"private\": true\n}\n"),
         ("tsconfig.json", "{\n  \"compilerOptions\": { \"strict\": true, \"target\": \"es2020\", \"module\": \"esnext\", \"moduleResolution\": \"bundler\" },\n  \"include\": [\"src\"]\n}\n"),
@@ -805,7 +818,7 @@ fn scrolls_the_terminal_with_its_bar(cx: &mut TestAppContext) {
     });
     let state = |d: &mut Driver| d.cx.update(|_, cx| term.read(cx).scroll_state());
     // Enough output to scroll back through.
-    d.cx.update(|_, cx| term.update(cx, |t, cx| t.type_text("seq 1 500\n", cx)));
+    d.cx.update(|_, cx| term.update(cx, |t, cx| t.type_text(if cfg!(windows) { "1..500\r" } else { "seq 1 500\n" }, cx)));
     d.wait("output with history", 30, |d| state(d).1 > 300);
     let (offset, history) = state(&mut d);
     assert_eq!(offset, 0, "it follows the output");
@@ -854,9 +867,10 @@ fn finds_in_the_terminal(cx: &mut TestAppContext) {
         Some(Ok(t)) => t.clone(),
         _ => panic!("no terminal"),
     });
-    d.cx.update(|_, cx| term.update(cx, |t, cx| t.type_text("printf 'needle\\nhay\\nneedle\\n'\n", cx)));
+    d.cx.update(|_, cx| term.update(cx, |t, cx| t.type_text(if cfg!(windows) { "'needle','hay','needle'\r" } else { "printf 'needle\\nhay\\nneedle\\n'\n" }, cx)));
     d.settle();
-    d.keys("cmd-f");
+    // Off the Mac Ctrl F belongs to the shell; the terminal finds on Ctrl Shift F.
+    d.keys(if cfg!(target_os = "macos") { "cmd-f" } else { "ctrl-shift-f" });
     d.settle();
     assert!(!d.read(|s| s.thread_find_open), "⌘ F in the terminal opened the thread's find");
     assert!(d.cx.update(|_, cx| term.read(cx).find_state().is_some()), "the terminal's find didn't open");
@@ -937,7 +951,7 @@ fn offers_other_editors(cx: &mut TestAppContext) {
     d.settle();
     assert_eq!(d.read(|s| s.popup_anchor), Some(super::panes::OPEN_WITH));
     let (items, _) = labels(&mut d).expect("a list of editors");
-    assert_eq!(items, ["Coder [img]", "Jotter", "Reveal in Finder"]);
+    assert_eq!(items, ["Coder [img]", "Jotter", chat_core::platform::REVEAL]);
     d.keys("escape");
     assert!(d.read(|s| s.popup.is_none()));
 
@@ -960,7 +974,7 @@ fn offers_other_editors(cx: &mut TestAppContext) {
     };
     let at = right_click(&mut d, "notes.go");
     let (items, _) = labels(&mut d).expect("a menu on the file");
-    assert_eq!(items, ["New file…", "New folder…", "Open with", "Reveal in Finder", "Open in new window", "Copy Path", "Copy Relative Path", "Copy link", "Copy permalink", "Move to Trash"]);
+    assert_eq!(items, ["New file…", "New folder…", "Open with", chat_core::platform::REVEAL, "Open in new window", "Pin tab", "Copy Path", "Copy Relative Path", "Copy link", "Copy permalink", chat_core::text!("Move to {TRASH}")]);
     hover_first(&mut d, at);
     let (_, sub) = labels(&mut d).unwrap();
     assert_eq!(sub.expect("the submenu opens"), ["Coder [img]", "Jotter"]);
@@ -1701,6 +1715,8 @@ fn submodule_opens_from_its_row(cx: &mut TestAppContext) {
     std::fs::write(kit.join("lib.rs"), "two\n").unwrap();
     git(&kit, &["commit", "-qam", "two"]);
     git(&kit, &["checkout", "-q", "--detach"]);
+    // A branch too long for the repository menu's row.
+    git(&project, &["checkout", "-qb", "someone/a-branch-with-a-name-far-too-long-for-the-menu"]);
 
     let mut d = boot(cx, &config);
     d.settle();
@@ -1718,6 +1734,9 @@ fn submodule_opens_from_its_row(cx: &mut TestAppContext) {
     d.cx.simulate_click(button.center(), Modifiers::none());
     d.settle();
     assert_eq!(d.read(|s| s.popup_anchor), Some("repo"));
+    // The long branch gives way; the folder's name keeps its width.
+    let label = d.cx.debug_bounds("menu-label demo").expect("the folder is listed");
+    assert!(label.size.width >= px(24.), "the folder's name is cut short: {label:?}");
     d.keys("escape");
 
     d.cx.simulate_click(row.center(), Modifiers::none());
@@ -1762,7 +1781,7 @@ fn composer_chips_edit_as_one_piece(cx: &mut TestAppContext) {
     assert_eq!(state(&mut d), ("see # now".to_string(), 1));
 
     // Word moves treat the chip as a word.
-    d.keys("cmd-right alt-left alt-left alt-shift-right");
+    d.keys(if cfg!(target_os = "macos") { "cmd-right alt-left alt-left alt-shift-right" } else { "end ctrl-left ctrl-left ctrl-shift-right" });
     let selected = d.cx.update(|_, cx| composer.read(cx).selected());
     assert_eq!((selected.text.as_str(), selected.chips.len()), (super::composer::doc::OBJ_STR, 1), "the chip alone is selected");
 
@@ -2048,7 +2067,8 @@ fn syncs_and_settles_conflicts(cx: &mut TestAppContext) {
     assert_eq!((block.current.trim(), block.incoming.trim()), ("2 * x", "x + x"));
     let file = util.clone();
     d.act(move |s, cx| s.settle_conflict(file, 0, block, Take::Incoming, cx));
-    d.wait("their side to be written", 30, |_| std::fs::read_to_string(&util).unwrap() == UTIL.replace("x * 2", "x + x"));
+    // Git checks it out with Windows' line ends where it's set to, and settling keeps them.
+    d.wait("their side to be written", 30, |_| std::fs::read_to_string(&util).unwrap().replace("\r\n", "\n") == UTIL.replace("x * 2", "x + x"));
     d.wait("the view to follow", 30, |d| d.read(|s| matches!(s.git_diffs.get(&key), Some(Ok(Diff::Conflict { text: Some(t) })) if !t.contains("<<<<<<<"))));
     d.wait("git to be free", 30, |d| git_is(d, &|_| true));
     let file = util.clone();
@@ -2684,7 +2704,7 @@ fn searches_the_project_in_a_tab(cx: &mut TestAppContext) {
     let id = d.read(|s| s.current_project().id);
     let query = d.read(move |s| s.searches[&id].query.clone());
     let found = move |d: &mut Driver| {
-        d.read(move |s| s.searches[&id].results.iter().map(|f| (f.path.strip_prefix(&s.current_project().roots()[0]).unwrap().to_string_lossy().into_owned(), f.count)).collect::<Vec<_>>())
+        d.read(move |s| s.searches[&id].results.iter().map(|f| (f.path.strip_prefix(&s.current_project().roots()[0]).unwrap().to_string_lossy().replace('\\', "/"), f.count)).collect::<Vec<_>>())
     };
     d.cx.update(|window, cx| query.update(cx, |i, cx| typed(i, "twice", window, cx)));
     d.wait("the search", 10, move |d| {
@@ -3534,7 +3554,7 @@ fn trashes_files_from_the_files_page(cx: &mut TestAppContext) {
     d.settle();
     assert!(notes.is_file(), "Cancel keeps it");
     d.keys("cmd-backspace");
-    d.cx.simulate_prompt_answer("Move to Trash");
+    d.cx.simulate_prompt_answer(chat_core::text!("Move to {TRASH}"));
     d.settle();
     assert!(!notes.exists(), "the file is gone");
     assert!(d.read(|s| !s.tabs.iter().any(|t| t.kind == TabKind::File(notes.clone())) && !s.files.contains_key(&notes)), "and its tab");
@@ -3560,6 +3580,66 @@ fn trashes_files_from_the_files_page(cx: &mut TestAppContext) {
     d.cx.update(|window, cx| ws.update(cx, |s, cx| s.confirm_trash(root, window, cx)));
     assert!(!d.cx.has_pending_prompt());
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// A file tab can be pinned from the Files page: it moves up beside the chat,
+/// survives closing, and can still go to a window of its own.
+#[gpui::test]
+fn pins_files(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    let (notes, main) = (project.join("notes.go"), project.join("src/main.rs"));
+    let (first, second) = (notes.clone(), main.clone());
+    d.act(move |s, cx| {
+        s.open(TabKind::File(first), cx);
+        s.open(TabKind::File(second), cx);
+    });
+    d.settle();
+    let place = |d: &mut Driver, path: &PathBuf| {
+        let kind = TabKind::File(path.clone());
+        d.read(move |s| s.tabs.iter().position(|t| t.kind == kind))
+    };
+
+    // Pinning from the Files page moves the tab up beside the chat, and it stays shown.
+    let pin = main.clone();
+    d.act(move |s, cx| s.toggle_pin_file(pin, cx));
+    d.settle();
+    assert_eq!(place(&mut d, &main), Some(1), "pinned right after the chat");
+    assert!(d.read(|s| s.file_pinned(&main) && !s.file_pinned(&notes)));
+    assert_eq!(d.read(|s| s.active), 1, "the tab that was showing still is");
+
+    // A pinned tab isn't closed with the rest, or on its own.
+    d.act(|s, cx| s.close_others(0, cx));
+    d.settle();
+    assert_eq!(place(&mut d, &notes), None);
+    assert_eq!(place(&mut d, &main), Some(1), "close others keeps it");
+    d.act(|s, cx| s.close(1, cx));
+    assert_eq!(place(&mut d, &main), Some(1), "close leaves it be");
+
+    // A file that isn't open opens pinned.
+    let pin = notes.clone();
+    d.act(move |s, cx| s.toggle_pin_file(pin, cx));
+    d.settle();
+    assert_eq!(place(&mut d, &notes), Some(2), "it joins the end of the pinned run");
+    assert!(d.read(|s| s.file_pinned(&notes)));
+
+    // Unpinning lets it close again.
+    let unpin = main.clone();
+    d.act(move |s, cx| s.toggle_pin_file(unpin, cx));
+    d.settle();
+    assert!(d.read(|s| !s.file_pinned(&main)));
+    let at = place(&mut d, &main).unwrap();
+    d.act(move |s, cx| s.close(at, cx));
+    d.settle();
+    assert_eq!(place(&mut d, &main), None);
+
+    // A pinned file can still move to a window of its own.
+    let at = place(&mut d, &notes).unwrap();
+    d.act(move |s, cx| s.detach(at, cx));
+    d.settle();
+    assert_eq!(place(&mut d, &notes), None, "its tab goes");
+    assert!(d.read(|s| s.in_popout(&notes)), "into a window");
 }
 
 /// The rail's plus opens a popover beside it. The first folder picked names
@@ -3965,7 +4045,8 @@ fn launches_from_command_k(cx: &mut TestAppContext) {
     assert!(d.read(|s| !s.launcher.open));
     assert!(matches!(d.active(), TabKind::Terminal(_)), "{:?}", d.active());
 
-    d.keys("cmd-k");
+    // From a terminal: off the Mac, Ctrl K is the shell's and Ctrl Shift K opens it.
+    d.keys(if cfg!(target_os = "macos") { "cmd-k" } else { "ctrl-shift-k" });
     assert!(d.read(|s| s.launcher.open));
     d.keys("escape");
     assert!(d.read(|s| !s.launcher.open));
@@ -5133,6 +5214,7 @@ fn settings_show_and_edit_the_permission_rules(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
+#[cfg(unix)]
 /// An agent named `name` whose command is a file called `file`, so Chat takes
 /// it for the adapter of that name, but which runs the stand-in agent.
 fn stand_in(d: &mut Driver, project: &Path, name: &str, file: &str) -> usize {
@@ -5295,6 +5377,7 @@ fn creates_several_threads_at_once(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
+#[cfg(unix)]
 #[gpui::test]
 fn a_launched_thread_on_another_agent_starts_on_its_picks(cx: &mut TestAppContext) {
     use crate::model::{Block, Message};
@@ -5359,6 +5442,7 @@ fn launch_with_brief_context_carries_the_callers_digest(cx: &mut TestAppContext)
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
+#[cfg(unix)]
 #[gpui::test]
 fn picks_for_created_threads_are_not_saved_to_codex(cx: &mut TestAppContext) {
     use crate::model::{Block, Message};
@@ -5921,6 +6005,7 @@ fn a_parent_row_says_how_many_children_run(cx: &mut TestAppContext) {
 
 // ── From the review ─────────────────────────────────────────────────────────
 
+#[cfg(unix)]
 /// A thread with no session is ranked by the mode it would reopen in: the one
 /// in its picks. With nothing to go on, only a full-access caller may touch it.
 #[gpui::test]
@@ -5960,6 +6045,7 @@ fn a_thread_without_a_session_is_ranked_by_the_mode_it_reopens_in(cx: &mut TestA
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
+#[cfg(unix)]
 /// A child whose agent doesn't offer the mode Chat chose for it never runs.
 #[gpui::test]
 fn a_child_whose_agent_lacks_its_mode_never_runs(cx: &mut TestAppContext) {

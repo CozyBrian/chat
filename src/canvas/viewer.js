@@ -367,14 +367,18 @@
   };
   const load = async () => {
     const before = board?.platform;
+    const wasEmpty = !board?.artboards?.length;
     try {
       board = await (await fetch(boardUrl, { cache: "no-store" })).json();
     } catch (e) {
       board = { name: "Canvas", platform: "mobile", frames: [], artboards: [], problems: [`Couldn't read the canvas: ${e}`] };
     }
     render();
-    // Another platform resizes every screen: show them all again.
-    if (!view || (before && before !== board.platform)) fit(); else apply();
+    // Another platform resizes every screen: show them all again. So do the
+    // first screens on a board that had none (a new canvas, as the agent
+    // fills it), rather than keeping the empty board's view of nothing.
+    const firstScreens = wasEmpty && board.artboards?.length;
+    if (!view || firstScreens || (before && before !== board.platform)) fit(); else apply();
   };
 
   // ── Annotating inside screens ───────────────────────────────────────────

@@ -325,8 +325,8 @@ pub(super) fn normalize(input: &str, root: Option<&Path>) -> String {
         return format!("http://localhost:{port}");
     }
     let path = if let Some(rest) = text.strip_prefix("~/") {
-        std::env::var("HOME").ok().map(|home| PathBuf::from(home).join(rest))
-    } else if text.starts_with('/') {
+        chat_core::paths::home().map(|home| home.join(rest))
+    } else if text.starts_with('/') || Path::new(text).is_absolute() {
         Some(PathBuf::from(text))
     } else {
         root.map(|r| r.join(text)).filter(|p| p.exists())
@@ -351,8 +351,26 @@ pub(super) fn normalize(input: &str, root: Option<&Path>) -> String {
 /// The native view, and what its handlers report.
 type Built = (wry::WebView, futures::channel::mpsc::UnboundedReceiver<Event>);
 
-/// Make the native view, laid into `window`.
-fn build(url: &str, allowed: Allowed, window: &Window) -> anyhow::Result<Built> {
+/// The window a page is laid into, by its native handle: what making the
+/// view needs, without holding the window (and so the app) while it's made.
+struct Parent(wry::raw_window_handle::RawWindowHandle);
+
+impl Parent {
+    fn of(window: &Window) -> anyhow::Result<Self> {
+        // The trait's, not Window's own `window_handle` (GPUI's handle to it).
+        Ok(Parent(wry::raw_window_handle::HasWindowHandle::window_handle(window)?.as_raw()))
+    }
+}
+
+impl wry::raw_window_handle::HasWindowHandle for Parent {
+    fn window_handle(&self) -> Result<wry::raw_window_handle::WindowHandle<'_>, wry::raw_window_handle::HandleError> {
+        // The window is alive: it was asked for its handle just before, in the same task.
+        Ok(unsafe { wry::raw_window_handle::WindowHandle::borrow_raw(self.0) })
+    }
+}
+
+/// Make the native view, laid into `parent`.
+fn build(url: &str, allowed: Allowed, parent: &Parent) -> anyhow::Result<Built> {
         let (send, events) = futures::channel::mpsc::unbounded::<Event>();
         let (title, started, finished, page) = (send.clone(), send.clone(), send.clone(), send);
         let raw = wry::WebViewBuilder::new()
@@ -373,7 +391,7 @@ fn build(url: &str, allowed: Allowed, window: &Window) -> anyhow::Result<Built> 
                     let _ = page.unbounded_send(Event::Page(message));
                 }
             })
-            .build_as_child(window)?;
+            .build_as_child(parent)?;
         Ok((raw, events))
 }
 
@@ -445,7 +463,7 @@ impl BrowserView {
             room: Rc::default(),
             viewport_trigger: Rc::default(),
             canvas_platform: served::local_path(url)
-                .and_then(|p| p.canonicalize().ok())
+                .and_then(|p| dunce::canonicalize(&p).ok())
                 .and_then(|dir| crate::canvas::load(&dir).ok())
                 .map(|c| c.platform),
             allowed,
@@ -482,6 +500,10 @@ impl BrowserView {
                     let _ = waiting.send(());
                 }
                 self.read_canvas();
+                if self.canvas_dir().is_some() {
+                    let css = serde_json::to_string(&page_theme(cx)).unwrap_or_default();
+                    self.eval(&format!("window.__canvas && __canvas.theme({css})"), cx);
+                }
                 self.watch_page(cx);
                 // A new page has a new script: pick up where the last one was.
                 if self.annotating {
@@ -617,7 +639,7 @@ impl BrowserView {
 
     /// The canvas the page shows, if it's a canvas: its folder, resolved.
     pub(super) fn canvas_dir(&self) -> Option<PathBuf> {
-        let dir = served::local_path(&self.url)?.canonicalize().ok()?;
+        let dir = dunce::canonicalize(served::local_path(&self.url)?).ok()?;
         dir.join(crate::canvas::MANIFEST).is_file().then_some(dir)
     }
 
@@ -731,7 +753,8 @@ impl BrowserView {
         result
     }
 
-    /// A picture of the page, or of `rect` in it, `width` points wide if given: TIFF bytes.
+    /// A picture of the page, or of `rect` in it, `width` points wide if given:
+    /// TIFF bytes from WebKit, PNG from WebView2 (see `png_from_picture`).
     /// WebKit won't picture a hidden view: one that's hidden is shown out of
     /// sight for the picture, and hidden again after.
     pub(super) fn picture(&mut self, rect: Option<Rect>, width: Option<f64>, cx: &mut Context<Self>) -> futures::channel::oneshot::Receiver<Option<Vec<u8>>> {
@@ -808,7 +831,7 @@ impl BrowserView {
         cx.spawn(async move |this, cx| {
             let tiff = taken.await.ok().flatten();
             let image = match tiff {
-                Some(tiff) => cx.background_executor().spawn(async move { png_from_tiff(&tiff).and_then(|png| crate::agent::store_image(&png, "png")) }).await,
+                Some(tiff) => cx.background_executor().spawn(async move { png_from_picture(&tiff).and_then(|png| crate::agent::store_image(&png, "png")) }).await,
                 None => None,
             };
             let _ = this.update(cx, |s, cx| {
@@ -932,6 +955,11 @@ fn bare_button(id: &'static str, name: impl Into<Icon>) -> Button {
     Button::new(id).icon(name).ghost().small()
 }
 
+/// Pages the app makes look like the app, light or dark as it is: its look as CSS.
+fn page_theme(cx: &App) -> String {
+    super::canvas_view::theme_css(&palette(cx), &crate::theme::ui_font(), &crate::theme::mono(), crate::theme::ui_size())
+}
+
 impl Render for BrowserView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::hot_reload::render(|| self.render_browser(cx))
@@ -941,8 +969,7 @@ impl Render for BrowserView {
 impl BrowserView {
     fn render_browser(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let colors = palette(cx);
-        // Pages the app makes look like the app, light or dark as it is.
-        let theme = super::canvas_view::theme_css(&colors, &crate::theme::ui_font(), &crate::theme::mono(), crate::theme::ui_size());
+        let theme = page_theme(cx);
         if self.allowed.set_theme(&theme) && self.canvas_dir().is_some() {
             let css = serde_json::to_string(&theme).unwrap_or_default();
             self.eval(&format!("window.__canvas && __canvas.theme({css})"), cx);
@@ -1073,6 +1100,98 @@ pub(super) fn reclaim_keys(window: &Window) {
 #[cfg(not(target_os = "macos"))]
 pub(super) fn reclaim_keys(_: &Window) {}
 
+/// Elsewhere (Linux) there's no picture to ask for yet.
+#[cfg(not(any(target_os = "macos", windows)))]
+fn snapshot(_: &wry::WebView, _: Option<Rect>, _: Option<f64>, done: impl FnOnce(Option<Vec<u8>>) + 'static) {
+    done(None)
+}
+
+/// Windows: WebView2's picture of the view (a PNG of all of it, at the
+/// screen's pixels), cut to `rect` and scaled to `width` points as WebKit's
+/// snapshot is on a Mac.
+#[cfg(windows)]
+fn snapshot(webview: &wry::WebView, rect: Option<Rect>, width: Option<f64>, done: impl FnOnce(Option<Vec<u8>>) + 'static) {
+    use webview2_com::{CapturePreviewCompletedHandler, Microsoft::Web::WebView2::Win32::*};
+    use windows::core::Interface as _;
+    use wry::WebViewExtWindows as _;
+    let controller = webview.controller();
+    // Pixels per point on this screen, and per CSS pixel with the page's zoom.
+    let (mut scale, mut zoom) = (1f64, 1f64);
+    unsafe {
+        let _ = controller.cast::<ICoreWebView2Controller3>().and_then(|c| c.RasterizationScale(&mut scale));
+        let _ = controller.ZoomFactor(&mut zoom);
+    }
+    // Told once: by the handler, or here if WebView2 won't take the request.
+    let done = std::rc::Rc::new(std::cell::Cell::new(Some(done)));
+    let answer = done.clone();
+    let asked = (|| unsafe {
+        let view = controller.CoreWebView2()?;
+        let stream = windows::Win32::UI::Shell::SHCreateMemStream(None).ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))?;
+        let read = stream.clone();
+        let handler = CapturePreviewCompletedHandler::create(Box::new(move |result: windows::core::Result<()>| {
+            let picture = result.ok().and_then(|()| stream_bytes(&read)).and_then(|png| cut_picture(&png, rect, width, scale * zoom, scale));
+            if let Some(done) = answer.take() {
+                done(picture);
+            }
+            Ok(())
+        }));
+        view.CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, &stream, &handler)
+    })();
+    if asked.is_err()
+        && let Some(done) = done.take()
+    {
+        done(None);
+    }
+}
+
+/// All that's been written to a stream, from its start.
+#[cfg(windows)]
+fn stream_bytes(stream: &windows::Win32::System::Com::IStream) -> Option<Vec<u8>> {
+    use windows::Win32::System::Com::STREAM_SEEK_SET;
+    unsafe { stream.Seek(0, STREAM_SEEK_SET, None) }.ok()?;
+    let mut bytes = Vec::new();
+    let mut chunk = vec![0u8; 256 * 1024];
+    loop {
+        let mut read = 0u32;
+        let result = unsafe { stream.Read(chunk.as_mut_ptr().cast(), chunk.len() as u32, Some(&mut read)) };
+        if result.is_err() || read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..read as usize]);
+    }
+    (!bytes.is_empty()).then_some(bytes)
+}
+
+/// A picture of a whole view cut down to `rect` (in the page's CSS pixels,
+/// `pixels` to each in the picture) and scaled to `width` points (`scale`
+/// pixels to each), never up: PNG bytes.
+#[cfg(any(windows, test))]
+fn cut_picture(picture: &[u8], rect: Option<Rect>, width: Option<f64>, pixels: f64, scale: f64) -> Option<Vec<u8>> {
+    let mut image = image::load_from_memory(picture).ok()?;
+    if let Some(r) = rect {
+        let (w, h) = (f64::from(image.width()), f64::from(image.height()));
+        let left = (r.x * pixels).clamp(0., w);
+        let top = (r.y * pixels).clamp(0., h);
+        let right = ((r.x + r.width) * pixels).clamp(left, w);
+        let bottom = ((r.y + r.height) * pixels).clamp(top, h);
+        if right - left < 1. || bottom - top < 1. {
+            return None;
+        }
+        image = image.crop_imm(left as u32, top as u32, (right - left).round() as u32, (bottom - top).round() as u32);
+    }
+    if let Some(width) = width {
+        let target = (width * scale).round().max(1.) as u32;
+        if target < image.width() {
+            let height = (f64::from(image.height()) * f64::from(target) / f64::from(image.width())).round().max(1.) as u32;
+            image = image.resize_exact(target, height, image::imageops::FilterType::Triangle);
+        }
+    }
+    let mut png = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut png, image::ImageFormat::Png).ok()?;
+    Some(png.into_inner())
+}
+
+#[cfg(target_os = "macos")]
 fn snapshot(webview: &wry::WebView, rect: Option<Rect>, width: Option<f64>, done: impl FnOnce(Option<Vec<u8>>) + 'static) {
     use objc2_app_kit::NSImage;
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
@@ -1101,8 +1220,12 @@ fn snapshot(webview: &wry::WebView, rect: Option<Rect>, width: Option<f64>, done
     unsafe { view.takeSnapshotWithConfiguration_completionHandler(Some(&config), &block) };
 }
 
-pub(super) fn png_from_tiff(tiff: &[u8]) -> Option<Vec<u8>> {
-    let image = image::load_from_memory_with_format(tiff, image::ImageFormat::Tiff).ok()?;
+/// A picture as PNG: WebKit's are TIFF, WebView2's already PNG.
+pub(super) fn png_from_picture(picture: &[u8]) -> Option<Vec<u8>> {
+    if picture.starts_with(&[0x89, b'P', b'N', b'G']) {
+        return Some(picture.to_vec());
+    }
+    let image = image::load_from_memory(picture).ok()?;
     let mut png = std::io::Cursor::new(Vec::new());
     image.write_to(&mut png, image::ImageFormat::Png).ok()?;
     Some(png.into_inner())
@@ -1184,19 +1307,27 @@ pub(super) fn annotation_mention(note: &Note, root: Option<&Path>) -> FileMentio
 /// Open pages, by their tab's id, or why one couldn't open.
 pub(super) type Browsers = HashMap<usize, Result<Entity<BrowserView>, SharedString>>;
 
+/// A page being made: it, once it is, or why it couldn't be.
+pub(super) type Making = Task<Result<Entity<BrowserView>, String>>;
+
+const WINDOW_CLOSED: &str = "The app's window closed before the page opened.";
+
 impl Workspace {
     /// Open a page in a new tab: `url`, or a blank one to type an address into.
     pub(super) fn open_browser(&mut self, url: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> usize {
         let url = url.unwrap_or_else(|| "about:blank".into());
         let project = self.current_project();
         let (roots, root) = (project.roots(), project.path.clone());
-        let id = self.new_browser(&url, roots, root, window, cx);
+        let (id, made) = self.new_browser(&url, roots, root, window, cx);
         self.tabs.push(Tab { id, kind: TabKind::Browser(id), pinned: false, preview: false });
         self.active = self.tabs.len() - 1;
-        if url == "about:blank"
-            && let Some(Ok(b)) = self.browsers.get(&id)
-        {
-            b.read(cx).address.read(cx).focus_handle(cx).focus(window, cx);
+        if url == "about:blank" {
+            cx.spawn_in(window, async move |_, cx| {
+                if let Ok(b) = made.await {
+                    let _ = cx.update(|window, cx| b.read(cx).address.read(cx).focus_handle(cx).focus(window, cx));
+                }
+            })
+            .detach();
         }
         cx.notify();
         id
@@ -1204,48 +1335,98 @@ impl Workspace {
 
     /// A page that's never shown, laid out at `width`×`height` out of sight:
     /// for picturing a canvas's screen at exactly its frame's size.
-    pub(super) fn offscreen_page(&mut self, url: &str, roots: Vec<PathBuf>, (width, height): (f64, f64), window: &mut Window, cx: &mut Context<Self>) -> Result<Entity<BrowserView>, String> {
+    pub(super) fn offscreen_page(&mut self, url: &str, roots: Vec<PathBuf>, (width, height): (f64, f64), window: &mut Window, cx: &mut Context<Self>) -> Making {
         let allowed = Allowed::new(roots.clone());
         allowed.allow_url(url);
-        let built = build(url, allowed.clone(), window).map_err(|e| e.to_string())?;
-        let view = cx.new(|cx| BrowserView::new(built, url, None, roots, allowed, window, cx));
-        view.update(cx, |b, cx| {
-            b.parked = Some((width, height));
-            b.set_shown(false, cx);
-            b.park(cx);
+        allowed.set_theme(&page_theme(cx));
+        let url = url.to_string();
+        let made = self.build_later(url.clone(), allowed.clone(), window, cx, move |_, built, window, cx| {
+            let built = built?;
+            let view = cx.new(|cx| BrowserView::new(built, &url, None, roots, allowed, window, cx));
+            view.update(cx, |b, cx| {
+                b.parked = Some((width, height));
+                b.set_shown(false, cx);
+                b.park(cx);
+            });
+            Ok(view)
         });
-        Ok(view)
+        cx.spawn(async move |_, _| made.await.unwrap_or_else(|| Err(WINDOW_CLOSED.into())))
     }
 
-    /// Make a page for a tab, which the caller puts somewhere: its tab's id.
-    /// Its local pages may read the project's folders (`roots`) and the folder
-    /// `url` is in; paths typed are read against `root`.
-    pub(super) fn new_browser(&mut self, url: &str, roots: Vec<PathBuf>, root: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> usize {
+    /// Make the native view for a page, then hand it to `then` in an update
+    /// of the workspace.
+    ///
+    /// It's made outside any update, on purpose. WebView2 waits for the view
+    /// by pumping the thread's messages, and GPUI runs its queued tasks from
+    /// those messages: one that touches the app while an update has it
+    /// borrowed panics, inside a window procedure, which aborts the app (a
+    /// text cursor blinking is enough). Made from a task of its own, with
+    /// nothing borrowed, whatever runs meanwhile just runs.
+    fn build_later<R: 'static>(
+        &self,
+        url: String,
+        allowed: Allowed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, Result<Built, String>, &mut Window, &mut Context<Self>) -> R + 'static,
+    ) -> Task<Option<R>> {
+        cx.spawn_in(window, async move |this, cx| {
+            // Asked in an update that's over before the view is made.
+            let parent = cx.update(|window, _| Parent::of(window)).ok()?;
+            let built = parent.and_then(|parent| build(&url, allowed, &parent)).map_err(|e| e.to_string());
+            this.update_in(cx, |s, window, cx| then(s, built, window, cx)).ok()
+        })
+    }
+
+    /// Make a page for a tab, which the caller puts somewhere: its tab's id,
+    /// and the page once it's made. Its local pages may read the project's
+    /// folders (`roots`) and the folder `url` is in; paths typed are read
+    /// against `root`. Until it's made, the tab says it's opening.
+    pub(super) fn new_browser(&mut self, url: &str, roots: Vec<PathBuf>, root: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> (usize, Making) {
         let id = self.next_tab;
         self.next_tab += 1;
-        // One that failed to build is kept as the reason, shown in its tab.
+        self.opening.insert(id);
         let allowed = Allowed::new(roots.clone());
         allowed.allow_url(url);
-        let view = build(url, allowed.clone(), window)
-            .map(|built| cx.new(|cx| BrowserView::new(built, url, root, roots, allowed, window, cx)))
-            .map_err(|e| SharedString::from(e.to_string()));
-        if let Ok(view) = &view {
-            cx.subscribe_in(view, window, |s, browser, event: &BrowserEvent, window, cx| match event {
-                BrowserEvent::Annotated(note) => {
-                    let root = s.current_project().path.clone();
-                    s.place_mention(annotation_mention(note, root.as_deref()), window, cx)
-                }
-                BrowserEvent::OpenChat => {
-                    s.active = 0;
-                    s.composer.update(cx, |c, cx| c.focus(window, cx));
-                    cx.notify();
-                }
-                BrowserEvent::Viewports(at) => s.viewport_menu(browser, *at, window, cx),
-            })
-            .detach();
-        }
-        self.browsers.insert(id, view);
-        id
+        // A canvas is served with the app's look from its first request.
+        allowed.set_theme(&page_theme(cx));
+        let (send, made) = futures::channel::oneshot::channel();
+        let url = url.to_string();
+        self.build_later(url.clone(), allowed.clone(), window, cx, move |s, built, window, cx| {
+            // The tab was closed while its page was being made.
+            if !s.opening.remove(&id) {
+                let _ = send.send(Err("The tab was closed before its page opened.".to_string()));
+                return;
+            }
+            // One that failed to build is kept as the reason, shown in its tab.
+            let view = built.map(|built| cx.new(|cx| BrowserView::new(built, &url, root, roots, allowed, window, cx)));
+            if let Ok(view) = &view {
+                s.watch_browser(view, window, cx);
+            }
+            s.browsers.insert(id, view.clone().map_err(SharedString::from));
+            cx.notify();
+            let _ = send.send(view);
+        })
+        // Made whether or not anyone waits for it.
+        .detach();
+        (id, cx.spawn(async move |_, _| made.await.unwrap_or_else(|_| Err(WINDOW_CLOSED.into()))))
+    }
+
+    /// Hear what a tab's page has to tell the workspace.
+    fn watch_browser(&mut self, view: &Entity<BrowserView>, window: &mut Window, cx: &mut Context<Self>) {
+        cx.subscribe_in(view, window, |s, browser, event: &BrowserEvent, window, cx| match event {
+            BrowserEvent::Annotated(note) => {
+                let root = s.current_project().path.clone();
+                s.place_mention(annotation_mention(note, root.as_deref()), window, cx)
+            }
+            BrowserEvent::OpenChat => {
+                s.active = 0;
+                s.composer.update(cx, |c, cx| c.focus(window, cx));
+                cx.notify();
+            }
+            BrowserEvent::Viewports(at) => s.viewport_menu(browser, *at, window, cx),
+        })
+        .detach();
     }
 
     /// The screens a page can be laid out at, and turning it on its side.
@@ -1344,7 +1525,7 @@ impl Workspace {
 
     /// Show a canvas: the tab already showing it, or a new one.
     pub(super) fn open_canvas(&mut self, dir: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let dir = dunce::canonicalize(&dir).unwrap_or_else(|_| dir.to_path_buf());
         let showing = self.tabs.iter().position(|t| match &t.kind {
             TabKind::Browser(id) => self.browsers.get(id).and_then(|b| b.as_ref().ok()).is_some_and(|b| b.read(cx).canvas_dir().as_deref() == Some(dir.as_path())),
             _ => false,
@@ -1365,6 +1546,7 @@ impl Workspace {
         match self.browsers.get(&id) {
             Some(Ok(browser)) => browser.clone().into_any_element(),
             Some(Err(error)) => empty(colors, Glyph::Globe, "Could not open the page", error.clone()).into_any_element(),
+            None if self.opening.contains(&id) => empty(colors, Glyph::Globe, "Browser", "Opening…").into_any_element(),
             None => empty(colors, Glyph::Globe, "Browser", "This page has closed.").into_any_element(),
         }
     }
@@ -1389,6 +1571,34 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::{Annotation, Note, PRESETS, Rect, Size, Viewport, annotation_mention, crop, normalize, short_selector};
+
+    /// A view 200×100 points at 2 pixels each: red on the left, blue on the right.
+    fn two_halves() -> Vec<u8> {
+        let image = image::RgbImage::from_fn(400, 200, |x, _| if x < 200 { image::Rgb([255, 0, 0]) } else { image::Rgb([0, 0, 255]) });
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        png.into_inner()
+    }
+
+    #[test]
+    fn cuts_and_scales_a_view_picture() {
+        let read = |png: Vec<u8>| image::load_from_memory(&png).unwrap().to_rgb8();
+        let full = two_halves();
+        // The right half, in the page's pixels, at the screen's 2 to each.
+        let right = read(super::cut_picture(&full, Some(Rect { x: 100., y: 0., width: 100., height: 100. }), None, 2., 2.).unwrap());
+        assert_eq!(right.dimensions(), (200, 200));
+        assert!(right.pixels().all(|p| p.0 == [0, 0, 255]));
+        // Scaled down to 50 points wide, but never up.
+        assert_eq!(read(super::cut_picture(&full, None, Some(50.), 2., 2.).unwrap()).dimensions(), (100, 50));
+        assert_eq!(read(super::cut_picture(&full, None, Some(1280.), 2., 2.).unwrap()).dimensions(), (400, 200));
+        // A page zoomed to 150% has 3 pixels to its CSS pixel: the same element, the same half.
+        let zoomed = read(super::cut_picture(&full, Some(Rect { x: 0., y: 0., width: 200. / 3., height: 10. }), None, 3., 2.).unwrap());
+        assert!(zoomed.pixels().all(|p| p.0 == [255, 0, 0]));
+        // Out of the picture altogether: nothing.
+        assert!(super::cut_picture(&full, Some(Rect { x: 500., y: 0., width: 10., height: 10. }), None, 2., 2.).is_none());
+        // Already PNG: passed on as it is.
+        assert_eq!(super::png_from_picture(&full).as_deref(), Some(full.as_slice()));
+    }
     use super::served::local_url;
     use std::path::Path;
 
@@ -1409,8 +1619,13 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("index.html"), "<p>hi</p>").unwrap();
         assert_eq!(normalize("index.html", Some(&dir)), local_url(&dir.join("index.html")));
-        assert_eq!(normalize("file:///a%20b/c.html", None), "chat://files/a%20b/c.html");
-        assert!(local_url(Path::new("/a b/c.html")).ends_with("/a%20b/c.html"));
+        if cfg!(windows) {
+            assert_eq!(normalize("file:///C:/a%20b/c.html", None), "http://chat.files/C:/a%20b/c.html");
+            assert!(local_url(Path::new(r"C:\a b\c.html")).ends_with("/a%20b/c.html"));
+        } else {
+            assert_eq!(normalize("file:///a%20b/c.html", None), "chat://files/a%20b/c.html");
+            assert!(local_url(Path::new("/a b/c.html")).ends_with("/a%20b/c.html"));
+        }
     }
 
     fn annotation() -> Annotation {
@@ -1476,8 +1691,9 @@ mod tests {
 
     #[test]
     fn names_the_canvas_screen_an_annotation_is_in() {
-        let root = std::path::Path::new("/work/app");
-        let page = local_url(&root.join(".chat/canvases/recipes/screens/recipe.html"));
+        let root = std::path::Path::new(if cfg!(windows) { r"C:\work\app" } else { "/work/app" });
+        let page = local_url(&root.join(".chat").join("canvases").join("recipes").join("screens").join("recipe.html"));
+        let file = if cfg!(windows) { r".chat\canvases\recipes\screens\recipe.html" } else { ".chat/canvases/recipes/screens/recipe.html" };
         let a = Annotation {
             url: page,
             title: "Recipe".into(),
@@ -1490,10 +1706,10 @@ mod tests {
         let m = annotation_mention(&Note { annotation: a, image: None, n: 1 }, Some(root));
         assert_eq!(m.reference, "Annotation 1 on Recipe › button.cta — Make this bigger…");
         for part in [
-            "Annotation 1 on the “Recipe” screen (@.chat/canvases/recipes/screens/recipe.html) of the canvas “Recipe app”",
-            "Box: 120×48 at (40, 300) in a 393×852 screen",
+            format!("Annotation 1 on the “Recipe” screen (@{file}) of the canvas “Recipe app”"),
+            "Box: 120×48 at (40, 300) in a 393×852 screen".to_string(),
         ] {
-            assert!(m.sent.contains(part), "missing {part:?} in:\n{}", m.sent);
+            assert!(m.sent.contains(part.as_str()), "missing {part:?} in:\n{}", m.sent);
         }
         assert!(!m.sent.contains("chat://"), "{}", m.sent);
     }

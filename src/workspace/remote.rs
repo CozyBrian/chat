@@ -165,7 +165,7 @@ fn media_path(written: &str, folders: &[PathBuf]) -> Option<PathBuf> {
     if written.contains("://") && !written.starts_with("file://") {
         return None;
     }
-    let written = written.strip_prefix("file://").map(|w| w.replace("%20", " ")).unwrap_or_else(|| written.to_string());
+    let written = written.strip_prefix("file://").map(|w| chat_core::paths::from_url_path(&w.replace("%20", " ")).to_string_lossy().into_owned()).unwrap_or_else(|| written.to_string());
     let path = PathBuf::from(&written);
     super::media::kind(&path)?;
     if let Some(rest) = written.strip_prefix("~/") {
@@ -482,7 +482,7 @@ impl Workspace {
             cx.activate(true);
             return;
         }
-        self.remote_send(conn, json!({"type": "rejected", "reason": "This phone isn't paired with this Mac."}));
+        self.remote_send(conn, json!({"type": "rejected", "reason": format!("This phone isn't paired with this {}.", chat_core::platform::COMPUTER)}));
         if let Some(server) = &self.remote.server {
             server.close(conn);
         }
@@ -529,7 +529,7 @@ impl Workspace {
             self.remote_send(request.conn, json!({"type": "paired", "mac": self.remote.mac_name}));
             self.remote_tick(cx);
         } else {
-            self.remote_send(request.conn, json!({"type": "rejected", "reason": "Pairing was declined on the Mac."}));
+            self.remote_send(request.conn, json!({"type": "rejected", "reason": format!("Pairing was declined on the {}.", chat_core::platform::COMPUTER)}));
             if let Some(server) = &self.remote.server {
                 server.close(request.conn);
             }
@@ -543,7 +543,7 @@ impl Workspace {
         let gone: Vec<ConnId> = self.remote.conns.iter().filter(|(_, c)| c.device == id).map(|(k, _)| *k).collect();
         for conn in gone {
             self.remote.conns.remove(&conn);
-            self.remote_send(conn, json!({"type": "rejected", "reason": "This phone was removed on the Mac."}));
+            self.remote_send(conn, json!({"type": "rejected", "reason": format!("This phone was removed on the {}.", chat_core::platform::COMPUTER)}));
             if let Some(server) = &self.remote.server {
                 server.close(conn);
             }
@@ -598,7 +598,7 @@ impl Workspace {
             }
             Request::NewThread { project, text, files } => {
                 let Some(p) = self.projects.iter().position(|pr| project_key(pr) == project) else {
-                    return self.remote_send(conn, json!({"type": "error", "message": "That project isn't open on the Mac."}));
+                    return self.remote_send(conn, json!({"type": "error", "message": format!("That project isn't open on the {}.", chat_core::platform::COMPUTER)}));
                 };
                 self.next_thread += 1;
                 let agent = self.starting_agent(p);
@@ -949,7 +949,7 @@ impl Workspace {
                 }),
                 Block::Ask(ask) => ask_json(index, ask),
                 Block::Notice(text) => json!({"kind": "notice", "index": index, "text": text}),
-                Block::SignIn { agent, .. } => json!({"kind": "notice", "index": index, "text": format!("{agent} needs you to sign in on the Mac.")}),
+                Block::SignIn { agent, .. } => json!({"kind": "notice", "index": index, "text": format!("{agent} needs you to sign in on the {}.", chat_core::platform::COMPUTER)}),
                 Block::TurnEnded { at, worked_ms } => json!({"kind": "ended", "index": index, "at": at, "worked_ms": worked_ms}),
                 Block::Handoff { from, to, .. } => json!({"kind": "notice", "index": index, "text": format!("Handed off from {from} to {to}.")}),
             });
@@ -1019,7 +1019,7 @@ impl Workspace {
 
     /// The folders a thread works in: each of its project's, or the worktree
     /// the agent said it uses for one.
-    fn thread_folders(&self, p: usize, i: usize) -> Vec<PathBuf> {
+    pub(super) fn thread_folders(&self, p: usize, i: usize) -> Vec<PathBuf> {
         let t = &self.projects[p].threads[i];
         self.projects[p].roots().into_iter().map(|root| t.worktrees.get(&root).cloned().unwrap_or(root)).collect()
     }
@@ -1142,7 +1142,7 @@ impl Workspace {
                     .pb(px(6.))
                     .text_size(small)
                     .text_color(rgb(colors.muted))
-                    .child("Off. Paired phones can't reach this Mac until you turn it on."),
+                    .child(chat_core::text!("Off. Paired phones can't reach this {COMPUTER} until you turn it on.")),
             );
         }
         for (n, device) in self.remote.saved.devices.iter().enumerate() {
@@ -1214,7 +1214,7 @@ impl Workspace {
                     .pb(px(4.))
                     .text_size(px(crate::theme::scaled_ui(11.)))
                     .text_color(rgb(colors.quiet))
-                    .child("Paired devices can run agents on this Mac."),
+                    .child(chat_core::text!("Paired devices can run agents on this {COMPUTER}.")),
             )
     }
 
@@ -1402,7 +1402,11 @@ mod tests {
         let folders = [a.clone(), b.clone()];
         assert_eq!(media_path("out/demo.webm", &folders), Some(b.join("out/demo.webm")), "the folder that has it");
         assert_eq!(media_path("out/gone.mp4", &folders), Some(a.join("out/gone.mp4")), "else the first, to say it's gone");
-        assert_eq!(media_path("file:///tmp/My%20Shot.png", &folders), Some(PathBuf::from("/tmp/My Shot.png")));
+        if cfg!(windows) {
+            assert_eq!(media_path("file:///C:/tmp/My%20Shot.png", &folders), Some(PathBuf::from(r"C:\tmp\My Shot.png")));
+        } else {
+            assert_eq!(media_path("file:///tmp/My%20Shot.png", &folders), Some(PathBuf::from("/tmp/My Shot.png")));
+        }
         assert_eq!(media_path("<~/Movies/a.mov>", &folders), std::env::home_dir().map(|h| h.join("Movies/a.mov")));
         assert_eq!(media_path("src/main.rs", &folders), None, "not media");
         assert_eq!(media_path("https://x.dev/a.png", &folders), None, "not on this Mac");

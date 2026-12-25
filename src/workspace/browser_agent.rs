@@ -2,7 +2,7 @@
 //! page, reload it, look at it, read its console, run a script in it. Each
 //! thread has a tab of its own once it opens one; until then it borrows the
 //! project's last browser tab.
-use super::browser::{BrowserView, Rect, crop, normalize, png_from_tiff};
+use super::browser::{BrowserView, Making, Rect, crop, normalize, png_from_picture};
 use super::*;
 use crate::worktree_tool::{Answer, BrowserCall, BrowserReply};
 use futures::FutureExt;
@@ -137,36 +137,37 @@ impl Workspace {
     /// A new tab for the thread's agent, in its project: brought forward only
     /// when that thread is the one showing, so it never takes the screen from
     /// other work.
-    fn new_agent_browser(&mut self, thread: usize, project: usize, url: &str, window: &mut Window, cx: &mut Context<Self>) -> Result<Entity<BrowserView>, String> {
+    fn new_agent_browser(&mut self, thread: usize, project: usize, url: &str, window: &mut Window, cx: &mut Context<Self>) -> Making {
         if self.project_tabs(project).is_none() {
-            return Err("This thread's project isn't open in the app; ask the user to open it.".into());
+            return Task::ready(Err("This thread's project isn't open in the app; ask the user to open it.".into()));
         }
         let (roots, root) = (self.projects[project].roots(), self.projects[project].path.clone());
-        let id = self.new_browser(url, roots, root, window, cx);
+        let (id, made) = self.new_browser(url, roots, root, window, cx);
         let showing = project == self.project && self.current_thread().is_some_and(|t| t.id == thread);
         let tabs = self.project_tabs(project).expect("checked above");
         tabs.push(Tab { id, kind: TabKind::Browser(id), pinned: false, preview: false });
         let at = tabs.len() - 1;
         if showing {
             self.active = at;
-        } else if let Some(Ok(browser)) = self.browsers.get(&id) {
-            // Out of sight, but with room to lay the page out.
-            browser.update(cx, |b, cx| {
-                b.set_shown(false, cx);
-                b.park(cx);
-            });
         }
         self.agent_browsers.insert(thread, id);
         cx.notify();
-        match self.browsers.get(&id) {
-            Some(Ok(browser)) => Ok(browser.clone()),
-            Some(Err(why)) => Err(format!("Couldn't open a browser tab: {why}")),
-            None => Err("Couldn't open a browser tab.".into()),
-        }
+        cx.spawn(async move |_, cx| {
+            let browser = made.await.map_err(|why| format!("Couldn't open a browser tab: {why}"))?;
+            if !showing {
+                // Out of sight, but with room to lay the page out.
+                let _ = cx.update_entity(&browser, |b, cx| {
+                    b.set_shown(false, cx);
+                    b.park(cx);
+                });
+            }
+            Ok(browser)
+        })
     }
 
-    /// Load `url` in the thread's tab, or a new one: the page it's in.
-    fn agent_open(&mut self, thread: usize, project: usize, url: &str, new_tab: bool, window: &mut Window, cx: &mut Context<Self>) -> Result<Entity<BrowserView>, String> {
+    /// Load `url` in the thread's tab, or a new one: the page it's in, once
+    /// it's open.
+    fn agent_open(&mut self, thread: usize, project: usize, url: &str, new_tab: bool, window: &mut Window, cx: &mut Context<Self>) -> Making {
         match self.agent_browser(thread, project).filter(|_| !new_tab) {
             Some(browser) => {
                 // Taken as this thread's own from now on.
@@ -174,7 +175,7 @@ impl Workspace {
                     self.agent_browsers.insert(thread, *id);
                 }
                 browser.update(cx, |b, cx| b.load(url, window, cx));
-                Ok(browser)
+                Task::ready(Ok(browser))
             }
             None => self.new_agent_browser(thread, project, url, window, cx),
         }
@@ -189,7 +190,16 @@ impl Workspace {
             return fail("This thread's project has no folder for a canvas.".into());
         };
         let roots = self.projects[project].roots();
-        let shown_as = |dir: &Path| dir.strip_prefix(&root).map(|d| d.display().to_string()).unwrap_or_else(|_| dir.display().to_string());
+        // In the project, `/`-separated; a canvas found from the page is
+        // resolved (`\\?\C:\…` on Windows), so the project is compared resolved too.
+        let resolved = dunce::canonicalize(&root).ok();
+        let shown_as = |dir: &Path| {
+            let inside = dir.strip_prefix(&root).ok().or_else(|| dir.strip_prefix(resolved.as_deref()?).ok());
+            match inside {
+                Some(rel) => rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"),
+                None => dir.display().to_string(),
+            }
+        };
         let find = |which: &str| {
             crate::canvas::find(&root, which).ok_or_else(|| {
                 let names: Vec<String> = crate::canvas::list(&root).into_iter().map(|(folder, _)| folder).collect();
@@ -208,14 +218,15 @@ impl Workspace {
                     Err(e) => return fail(format!("Couldn't make the canvas: {e}")),
                 };
                 let url = super::served::local_url(&dir) + "/";
-                let browser = match self.agent_open(thread, project, &url, false, window, cx) {
-                    Ok(b) => b,
-                    Err(why) => return fail(why),
-                };
+                let opened = self.agent_open(thread, project, &url, false, window, cx);
                 let about = crate::canvas::describe(&dir, &shown_as(&dir));
                 cx.spawn(async move |_, cx| {
+                    let browser = match opened.await {
+                        Ok(b) => b,
+                        Err(why) => return drop(answer.send(BrowserReply::error(why))),
+                    };
                     let loaded = cx.update_entity(&browser, |b, _| b.loaded());
-                        within(cx, LOAD_WAIT, loaded).await;
+                    within(cx, LOAD_WAIT, loaded).await;
                     let text = format!(
                         "Made the canvas; it's open beside the chat.\n\n{about}\n\nFollow this framework for everything on it:\n\n{}",
                         crate::canvas::RULES
@@ -230,14 +241,15 @@ impl Workspace {
                     Err(why) => return fail(why),
                 };
                 let url = super::served::local_url(&dir) + "/";
-                let browser = match self.agent_open(thread, project, &url, false, window, cx) {
-                    Ok(b) => b,
-                    Err(why) => return fail(why),
-                };
+                let opened = self.agent_open(thread, project, &url, false, window, cx);
                 let shown = shown_as(&dir);
                 cx.spawn(async move |_, cx| {
+                    let browser = match opened.await {
+                        Ok(b) => b,
+                        Err(why) => return drop(answer.send(BrowserReply::error(why))),
+                    };
                     let loaded = cx.update_entity(&browser, |b, _| b.loaded());
-                        within(cx, LOAD_WAIT, loaded).await;
+                    within(cx, LOAD_WAIT, loaded).await;
                     // Described once it's open, so it's as current as what the user sees.
                     let _ = answer.send(BrowserReply::text(crate::canvas::describe(&dir, &shown)));
                 })
@@ -271,14 +283,15 @@ impl Workspace {
                         };
                         let frame = board.frame_of(a);
                         let url = super::served::local_url(&file);
-                        let page = match self.offscreen_page(&url, roots, (frame.width, frame.height), window, cx) {
-                            Ok(page) => page,
-                            Err(why) => return fail(format!("Couldn't render the screen: {why}")),
-                        };
+                        let made = self.offscreen_page(&url, roots, (frame.width, frame.height), window, cx);
                         let what = format!("{} ({}, {}×{})", a.name, frame.name, frame.width, frame.height);
                         cx.spawn(async move |_, cx| {
+                            let page = match made.await {
+                                Ok(page) => page,
+                                Err(why) => return drop(answer.send(BrowserReply::error(format!("Couldn't render the screen: {why}")))),
+                            };
                             let loaded = cx.update_entity(&page, |b, _| b.loaded());
-                                within(cx, LOAD_WAIT, loaded).await;
+                            within(cx, LOAD_WAIT, loaded).await;
                             // Fonts and styles settle after the load.
                             cx.background_executor().timer(Duration::from_millis(300)).await;
                             let reply = picture_reply(&page, None, Some(frame.width), format!("Screenshot of {what}."), cx).await;
@@ -289,18 +302,19 @@ impl Workspace {
                     }
                     None => {
                         let url = super::served::local_url(&dir) + "/";
-                        let showing = open.as_ref().is_some_and(|b| b.read(cx).canvas_dir().as_deref() == dir.canonicalize().ok().as_deref());
-                        let browser = match open.filter(|_| showing) {
-                            Some(b) => b,
-                            None => match self.agent_open(thread, project, &url, false, window, cx) {
-                                Ok(b) => b,
-                                Err(why) => return fail(why),
-                            },
+                        let showing = open.as_ref().is_some_and(|b| b.read(cx).canvas_dir().as_deref() == dunce::canonicalize(&dir).ok().as_deref());
+                        let opened = match open.filter(|_| showing) {
+                            Some(b) => Task::ready(Ok(b)),
+                            None => self.agent_open(thread, project, &url, false, window, cx),
                         };
                         let shown = shown_as(&dir);
                         cx.spawn(async move |_, cx| {
+                            let browser = match opened.await {
+                                Ok(b) => b,
+                                Err(why) => return drop(answer.send(BrowserReply::error(why))),
+                            };
                             let loaded = cx.update_entity(&browser, |b, _| b.loaded());
-                                within(cx, LOAD_WAIT, loaded).await;
+                            within(cx, LOAD_WAIT, loaded).await;
                             // The whole board in view, screens loaded and arrows drawn.
                             cx.background_executor().timer(Duration::from_millis(600)).await;
                             let fitted = cx.update_entity(&browser, |b, cx| b.run("document.getElementById('fit')?.click(); await new Promise((r) => setTimeout(r, 300)); return 1", cx));
@@ -328,20 +342,20 @@ impl Workspace {
             return self.canvas_call(thread, project, call, answer, window, cx);
         }
         let existing = self.agent_browser(thread, project);
-        let browser = match (&call, existing) {
+        let opened = match (&call, existing) {
             (BrowserCall::Open { url, new_tab }, _) => {
                 let root = self.projects[project].path.clone();
                 let url = normalize(url, root.as_deref());
-                match self.agent_open(thread, project, &url, *new_tab, window, cx) {
-                    Ok(browser) => browser,
-                    Err(why) => return reply(&answer, BrowserReply::error(why)),
-                }
+                self.agent_open(thread, project, &url, *new_tab, window, cx)
             }
-            (_, Some(browser)) => browser,
+            (_, Some(browser)) => Task::ready(Ok(browser)),
             (_, None) => return reply(&answer, BrowserReply::error("No page is open; use browser_open first.")),
         };
         cx.spawn(async move |_, cx| {
-            let outcome = run_call(&browser, call, cx).await;
+            let outcome = match opened.await {
+                Ok(browser) => run_call(&browser, call, cx).await,
+                Err(why) => BrowserReply::error(why),
+            };
             let _ = answer.send(outcome);
         })
         .detach();
@@ -352,10 +366,10 @@ impl Workspace {
 async fn picture_reply(browser: &Entity<BrowserView>, rect: Option<Rect>, width: Option<f64>, text: String, cx: &mut AsyncApp) -> BrowserReply {
     let taken = cx.update_entity(browser, |b, cx| b.picture(rect, width, cx));
     let Some(Ok(Some(tiff))) = within(cx, LOAD_WAIT, taken).await else {
-        return BrowserReply::error("WebKit couldn't take a picture of the page.");
+        return BrowserReply::error("Couldn't take a picture of the page.");
     };
-    let Some(png) = cx.background_executor().spawn(async move { png_from_tiff(&tiff) }).await else {
-        return BrowserReply::error("Couldn't read the picture WebKit took.");
+    let Some(png) = cx.background_executor().spawn(async move { png_from_picture(&tiff) }).await else {
+        return BrowserReply::error("Couldn't read the picture of the page.");
     };
     use base64::Engine;
     BrowserReply { text, image: Some(base64::engine::general_purpose::STANDARD.encode(png)), error: false }
@@ -439,10 +453,10 @@ async fn run_call(browser: &Entity<BrowserView>, call: BrowserCall, cx: &mut Asy
             };
             let taken = cx.update_entity(browser, |b, cx| b.picture(rect, width, cx));
             let Some(Ok(Some(tiff))) = within(cx, LOAD_WAIT, taken).await else {
-                return BrowserReply::error("WebKit couldn't take a picture of the page.");
+                return BrowserReply::error("Couldn't take a picture of the page.");
             };
-            let png = cx.background_executor().spawn(async move { png_from_tiff(&tiff) }).await;
-            let Some(png) = png else { return BrowserReply::error("Couldn't read the picture WebKit took.") };
+            let png = cx.background_executor().spawn(async move { png_from_picture(&tiff) }).await;
+            let Some(png) = png else { return BrowserReply::error("Couldn't read the picture of the page.") };
             use base64::Engine;
             let url = cx.read_entity(browser, |b, _| b.url.clone());
             BrowserReply {
